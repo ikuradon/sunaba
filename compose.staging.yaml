@@ -1,0 +1,392 @@
+name: sunaba-staging
+
+x-appview: &appview
+  image: ${STAGING_APPVIEW_IMAGE:?load env/staging-core.env}
+  pull_policy: never
+x-bsky-env: &bsky-env
+  DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD:?run scripts/init-staging}@postgres/appview
+  BSKY_PORT: "3000"
+  BSKY_SERVER_DID: did:web:api.staging.sunaba.network
+  BSKY_PUBLIC_URL: https://api.staging.sunaba.network
+  BSKY_DID_PLC_URL: https://plc.staging.sunaba.network
+  BSKY_DATAPLANE_URLS: http://dataplane:3000
+  BSKY_DATAPLANE_HTTP_VERSION: "1.1"
+  BSKY_BSYNC_URL: http://bsync:3000
+  BSKY_BSYNC_HTTP_VERSION: "1.1"
+  BSKY_BSYNC_API_KEY: ${BSYNC_API_KEY:?}
+  BSKY_SERVICE_SIGNING_KEY: ${BSKY_SERVICE_SIGNING_KEY:?}
+  BSKY_ADMIN_PASSWORD: ${BSKY_ADMIN_PASSWORD:?}
+  BSKY_DISABLE_SSRF_PROTECTION: "false"
+  BSKY_LABELS_FROM_ISSUER_DIDS: ${OZONE_DID:-}
+  MOD_SERVICE_DID: ${OZONE_DID:-did:web:mod.staging.sunaba.network}
+x-node-health: &node-health
+  test: [CMD, node, -e, "fetch('http://127.0.0.1:3000/xrpc/_health').then(r=>{if(!r.ok)process.exitCode=1})"]
+  interval: 5s
+  timeout: 4s
+  retries: 20
+
+services:
+  postgres:
+    mem_limit: 2g
+    image: ${STAGING_POSTGRES_IMAGE:?load env/staging-core.env}
+    pull_policy: never
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?}
+    volumes:
+      - postgres:/var/lib/postgresql/data
+      - ./config/createdb-staging.sh:/docker-entrypoint-initdb.d/createdb.sh:ro
+    healthcheck:
+      test: [CMD, pg_isready, -h, 127.0.0.1, -U, postgres]
+      interval: 5s
+      timeout: 4s
+      retries: 20
+  plc-postgres:
+    image: ${STAGING_POSTGRES_IMAGE:?load env/staging-core.env}
+    pull_policy: never
+    mem_limit: 512m
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${PLC_POSTGRES_PASSWORD:?}
+      POSTGRES_DB: plc
+    volumes:
+      - plc-postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: [CMD, pg_isready, -h, 127.0.0.1, -U, postgres, -d, plc]
+      interval: 5s
+      timeout: 4s
+      retries: 20
+  staging-plc:
+    networks:
+      default:
+        gw_priority: 1
+      ingress: {}
+    labels:
+      traefik.enable: "true"
+      traefik.docker.network: traefik_network
+      traefik.http.services.sunaba-staging-plc.loadbalancer.server.port: "3000"
+      traefik.http.routers.sunaba-staging-plc.rule: "Host(`plc.staging.sunaba.network`)"
+      traefik.http.routers.sunaba-staging-plc.entrypoints: "websecure"
+      traefik.http.routers.sunaba-staging-plc.service: "sunaba-staging-plc"
+      traefik.http.routers.sunaba-staging-plc.tls.certresolver: "resolver"
+    mem_limit: 512m
+    image: ${STAGING_PLC_IMAGE:?load env/staging-core.env}
+    pull_policy: never
+    depends_on:
+      plc-postgres: {condition: service_healthy}
+    environment:
+      ENABLE_MIGRATIONS: "true"
+      DB_CREDS_JSON: &plc-db '{"host":"plc-postgres","username":"postgres","password":"${PLC_POSTGRES_PASSWORD:?}","database":"plc"}'
+      DB_MIGRATE_CREDS_JSON: *plc-db
+    healthcheck:
+      <<: *node-health
+      test: [CMD, node, -e, "fetch('http://127.0.0.1:3000/_health').then(r=>{if(!r.ok)process.exitCode=1})"]
+  staging-pds:
+    networks:
+      default:
+        gw_priority: 1
+        aliases: [pds]
+      ingress: {}
+    labels:
+      traefik.enable: "true"
+      traefik.docker.network: traefik_network
+      traefik.http.services.sunaba-staging-pds.loadbalancer.server.port: "3000"
+      traefik.http.routers.sunaba-staging-pds.rule: "Host(`pds.staging.sunaba.network`) || HostRegexp(`^[a-z0-9-]+[.]pds[.]staging[.]sunaba[.]network$`)"
+      traefik.http.routers.sunaba-staging-pds.entrypoints: "websecure"
+      traefik.http.routers.sunaba-staging-pds.service: "sunaba-staging-pds"
+      traefik.http.routers.sunaba-staging-pds.tls.certresolver: "resolver"
+      traefik.http.routers.sunaba-staging-pds.tls.domains[0].main: "pds.staging.sunaba.network"
+      traefik.http.routers.sunaba-staging-pds.tls.domains[0].sans: "*.pds.staging.sunaba.network"
+    mem_limit: 1g
+    image: ${STAGING_PDS_IMAGE:?load env/staging-core.env}
+    pull_policy: never
+    depends_on:
+      staging-plc: {condition: service_healthy}
+    environment:
+      PDS_HOSTNAME: pds.staging.sunaba.network
+      PDS_DATA_DIRECTORY: /pds
+      PDS_BLOBSTORE_DISK_LOCATION: /pds/blobs
+      PDS_SERVICE_HANDLE_DOMAINS: .pds.staging.sunaba.network
+      PDS_DID_PLC_URL: https://plc.staging.sunaba.network
+      PDS_BSKY_APP_VIEW_URL: https://api.staging.sunaba.network
+      PDS_BSKY_APP_VIEW_DID: did:web:api.staging.sunaba.network
+      PDS_BSKY_APP_VIEW_CDN_URL_PATTERN: ${STAGING_CDN_URL_PATTERN:-}
+      PDS_MOD_SERVICE_URL: ${OZONE_DID:+https://mod.staging.sunaba.network}
+      PDS_MOD_SERVICE_DID: ${OZONE_DID:-did:web:mod.staging.sunaba.network}
+      PDS_REPORT_SERVICE_URL: ${OZONE_DID:+https://mod.staging.sunaba.network}
+      PDS_REPORT_SERVICE_DID: ${OZONE_DID:-}
+      PDS_CRAWLERS: https://relay.staging.sunaba.network
+      PDS_INVITE_REQUIRED: "true"
+      PDS_JWT_SECRET: ${PDS_JWT_SECRET:?}
+      PDS_ADMIN_PASSWORD: ${PDS_ADMIN_PASSWORD:?}
+      PDS_PLC_ROTATION_KEY_K256_PRIVATE_KEY_HEX: ${PDS_PLC_ROTATION_KEY:?}
+    volumes:
+      - pds:/pds
+    healthcheck: *node-health
+  staging-relay:
+    networks:
+      default:
+        gw_priority: 1
+        aliases: [relay]
+      ingress: {}
+    labels:
+      traefik.enable: "true"
+      traefik.docker.network: traefik_network
+      traefik.http.services.sunaba-staging-relay.loadbalancer.server.port: "2470"
+      traefik.http.routers.sunaba-staging-relay.rule: "Host(`relay.staging.sunaba.network`) && (Path(`/xrpc/_health`) || Path(`/xrpc/com.atproto.sync.subscribeRepos`))"
+      traefik.http.routers.sunaba-staging-relay.entrypoints: "websecure"
+      traefik.http.routers.sunaba-staging-relay.service: "sunaba-staging-relay"
+      traefik.http.routers.sunaba-staging-relay.tls.certresolver: "resolver"
+    mem_limit: 2g
+    image: ${STAGING_RELAY_IMAGE:?load env/staging-core.env}
+    pull_policy: never
+    depends_on:
+      postgres: {condition: service_healthy}
+    environment:
+      RELAY_DISABLE_REQUEST_CRAWL: "true"
+      RELAY_TRUSTED_DOMAINS: pds.staging.sunaba.network
+      RELAY_PLC_HOST: https://plc.staging.sunaba.network
+      RELAY_ADMIN_PASSWORD: ${RELAY_ADMIN_PASSWORD:?}
+      RELAY_PERSIST_DIR: /events
+      DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD:?}@postgres/relay?sslmode=disable
+    volumes:
+      - relay:/events
+    healthcheck:
+      test: [CMD, wget, -qO-, "http://127.0.0.1:2470/xrpc/_health"]
+      interval: 5s
+      timeout: 4s
+      retries: 20
+  tap:
+    mem_limit: 2g
+    image: ${STAGING_TAP_IMAGE:?load env/staging-core.env}
+    pull_policy: never
+    depends_on:
+      staging-relay: {condition: service_healthy}
+    environment:
+      TAP_DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD:?}@postgres/tap?sslmode=disable
+      TAP_PLC_URL: https://plc.staging.sunaba.network
+      TAP_RELAY_URL: https://relay.staging.sunaba.network
+      TAP_FULL_NETWORK: "true"
+      TAP_ADMIN_PASSWORD: ${TAP_ADMIN_PASSWORD:?}
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          wget -qO- --header="Authorization: Basic $$(printf %s "admin:$$TAP_ADMIN_PASSWORD" | base64 | tr -d "\n")"
+          http://127.0.0.1:2480/health
+      interval: 5s
+      timeout: 4s
+      retries: 20
+  bsync:
+    mem_limit: 512m
+    image: ${STAGING_BSYNC_IMAGE:?load env/staging-core.env}
+    pull_policy: never
+    depends_on:
+      postgres: {condition: service_healthy}
+    environment:
+      BSYNC_DB_POSTGRES_URL: postgres://postgres:${POSTGRES_PASSWORD:?}@postgres/bsync
+      BSYNC_DB_MIGRATE: "true"
+      BSYNC_API_KEYS: ${BSYNC_API_KEY}
+    healthcheck:
+      <<: *node-health
+      test: [CMD, node, -e, "fetch('http://127.0.0.1:3000/_health').then(r=>{if(!r.ok)process.exitCode=1})"]
+  dataplane:
+    mem_limit: 1g
+    <<: *appview
+    command: [node, dataplane.mjs]
+    depends_on:
+      bsync: {condition: service_healthy}
+    environment: *bsky-env
+    healthcheck:
+      <<: *node-health
+      test: [CMD, node, health-dataplane.mjs]
+  staging-api:
+    networks:
+      default:
+        gw_priority: 1
+      ingress: {}
+    labels:
+      traefik.enable: "true"
+      traefik.docker.network: traefik_network
+      traefik.http.services.sunaba-staging-api.loadbalancer.server.port: "3000"
+      traefik.http.routers.sunaba-staging-api.rule: "Host(`api.staging.sunaba.network`)"
+      traefik.http.routers.sunaba-staging-api.entrypoints: "websecure"
+      traefik.http.routers.sunaba-staging-api.service: "sunaba-staging-api"
+      traefik.http.routers.sunaba-staging-api.tls.certresolver: "resolver"
+      traefik.http.routers.sunaba-staging-cdn.rule: "Host(`cdn.staging.sunaba.network`) && PathPrefix(`/img/`)"
+      traefik.http.routers.sunaba-staging-cdn.entrypoints: "websecure"
+      traefik.http.routers.sunaba-staging-cdn.service: "sunaba-staging-api"
+      traefik.http.routers.sunaba-staging-cdn.tls.certresolver: "resolver"
+    mem_limit: 1g
+    <<: *appview
+    command: [node, api.mjs]
+    depends_on:
+      dataplane: {condition: service_healthy}
+    environment: *bsky-env
+    healthcheck: *node-health
+  ingest:
+    mem_limit: 512m
+    <<: *appview
+    command: [node, ingest.mjs]
+    depends_on:
+      dataplane: {condition: service_healthy}
+      tap: {condition: service_healthy}
+    restart: on-failure
+    environment:
+      <<: *bsky-env
+      TAP_URL: http://tap:2480
+      SUNABA_INLINE_AGGREGATES: "true"
+      TAP_ADMIN_PASSWORD: ${TAP_ADMIN_PASSWORD}
+    healthcheck:
+      <<: *node-health
+      test: [CMD, node, -e, "fetch('http://127.0.0.1:3000/health').then(r=>{if(!r.ok)process.exitCode=1})"]
+  staging-ozone:
+    networks:
+      default:
+        gw_priority: 1
+      ingress: {}
+    labels:
+      traefik.enable: "true"
+      traefik.docker.network: traefik_network
+      traefik.http.services.sunaba-staging-ozone.loadbalancer.server.port: "3000"
+      traefik.http.routers.sunaba-staging-mod-api.rule: "Host(`mod.staging.sunaba.network`) && (PathPrefix(`/xrpc/`) || Path(`/.well-known/ozone-metadata.json`))"
+      traefik.http.routers.sunaba-staging-mod-api.entrypoints: "websecure"
+      traefik.http.routers.sunaba-staging-mod-api.service: "sunaba-staging-ozone"
+      traefik.http.routers.sunaba-staging-mod-api.tls.certresolver: "resolver"
+      traefik.http.routers.sunaba-staging-mod-api.priority: "100"
+    mem_limit: 1g
+    profiles: [moderation]
+    image: ${STAGING_OZONE_IMAGE:?load env/staging-core.env}
+    pull_policy: never
+    depends_on:
+      staging-api: {condition: service_healthy}
+    environment:
+      OZONE_PORT: "3000"
+      OZONE_PUBLIC_URL: https://mod.staging.sunaba.network
+      OZONE_SERVER_DID: ${OZONE_DID:-}
+      OZONE_ADMIN_DIDS: ${OZONE_DID:-}
+      OZONE_ADMIN_PASSWORD: ${OZONE_ADMIN_PASSWORD}
+      OZONE_SIGNING_KEY_HEX: ${OZONE_SIGNING_KEY_HEX}
+      OZONE_DID_PLC_URL: https://plc.staging.sunaba.network
+      OZONE_APPVIEW_URL: https://api.staging.sunaba.network
+      OZONE_APPVIEW_DID: did:web:api.staging.sunaba.network
+      OZONE_DB_POSTGRES_URL: postgres://postgres:${POSTGRES_PASSWORD:?}@postgres/ozone
+      OZONE_DB_MIGRATE: "1"
+    healthcheck: *node-health
+  labels:
+    mem_limit: 512m
+    <<: *appview
+    profiles: [moderation]
+    command: [node, labels.mjs]
+    depends_on:
+      staging-ozone: {condition: service_healthy}
+    restart: on-failure
+    environment:
+      <<: *bsky-env
+      OZONE_URL: https://mod.staging.sunaba.network
+      OZONE_DID: ${OZONE_DID:-}
+    healthcheck:
+      <<: *node-health
+      test: [CMD, node, -e, "fetch('http://127.0.0.1:3000/health').then(r=>{if(!r.ok)process.exitCode=1})"]
+  staging-ozone-ui:
+    networks:
+      default:
+        gw_priority: 1
+      ingress: {}
+    labels:
+      traefik.enable: "true"
+      traefik.docker.network: traefik_network
+      traefik.http.services.sunaba-staging-ozone-ui.loadbalancer.server.port: "3000"
+      traefik.http.routers.sunaba-staging-mod-ui.rule: "Host(`mod.staging.sunaba.network`)"
+      traefik.http.routers.sunaba-staging-mod-ui.entrypoints: "websecure"
+      traefik.http.routers.sunaba-staging-mod-ui.service: "sunaba-staging-ozone-ui"
+      traefik.http.routers.sunaba-staging-mod-ui.tls.certresolver: "resolver"
+      traefik.http.routers.sunaba-staging-mod-ui.priority: "10"
+    mem_limit: 512m
+    profiles: [ozone-ui]
+    image: ${STAGING_OZONE_UI_IMAGE:-sunaba-staging/unbuilt:ui}
+    pull_policy: never
+    environment:
+      OZONE_PUBLIC_URL: https://mod.staging.sunaba.network
+      NEXT_PUBLIC_OZONE_PUBLIC_URL: https://mod.staging.sunaba.network
+      NEXT_PUBLIC_OZONE_SERVICE_DID: ${OZONE_DID:-}
+    healthcheck:
+      <<: *node-health
+      test: [CMD, node, -e, "fetch('http://127.0.0.1:3000/oauth-client.json').then(r=>{if(!r.ok)process.exitCode=1})"]
+  staging-social-app:
+    networks:
+      default:
+        gw_priority: 1
+      ingress: {}
+    labels:
+      traefik.enable: "true"
+      traefik.docker.network: traefik_network
+      traefik.http.services.sunaba-staging-social-app.loadbalancer.server.port: "8100"
+      traefik.http.routers.sunaba-staging-app.rule: "Host(`app.staging.sunaba.network`) || Host(`embed.staging.sunaba.network`)"
+      traefik.http.routers.sunaba-staging-app.entrypoints: "websecure"
+      traefik.http.routers.sunaba-staging-app.service: "sunaba-staging-social-app"
+      traefik.http.routers.sunaba-staging-app.tls.certresolver: "resolver"
+    mem_limit: 512m
+    profiles: [social-app]
+    image: ${STAGING_SOCIAL_APP_IMAGE:-sunaba-staging/unbuilt:ui}
+    pull_policy: never
+    environment:
+      ATP_APPVIEW_HOST: https://api.staging.sunaba.network
+      APP_ORIGIN: https://app.staging.sunaba.network
+      EMBED_ORIGIN: https://embed.staging.sunaba.network
+      BSKY_CANONICAL_INSTANCE: "false"
+      ROBOTS_DISALLOW_ALL: "true"
+    healthcheck:
+      test:
+        - CMD
+        - bash
+        - -ec
+        - >-
+          exec 3<>/dev/tcp/127.0.0.1/8100;
+          printf 'GET /_health HTTP/1.0\r\n\r\n' >&3;
+          read -r -u 3 version status rest;
+          [[ "$$status" == 200 ]]
+      interval: 5s
+      timeout: 4s
+      retries: 20
+  ops:
+    mem_limit: 768m
+    <<: *appview
+    profiles: [ops]
+    command: [sleep, infinity]
+    volumes:
+      - ./appview/local-xrpc.mjs:/app/services/sunaba-appview/local-xrpc.mjs:ro
+      - ./appview/register-relay.mjs:/app/services/sunaba-appview/register-relay.mjs:ro
+      - ./appview/setup-ozone.mjs:/app/services/sunaba-appview/setup-ozone.mjs:ro
+      - ./appview/verify.mjs:/app/services/sunaba-appview/verify.mjs:ro
+    environment:
+      <<: *bsky-env
+      SUNABA_STAGING_OPS: "1"
+      PDS_ADMIN_PASSWORD: ${PDS_ADMIN_PASSWORD:?}
+      PDS_URL: https://pds.staging.sunaba.network
+      RELAY_URL: https://relay.staging.sunaba.network
+      PLC_URL: https://plc.staging.sunaba.network
+      API_URL: https://api.staging.sunaba.network
+      OZONE_URL: https://mod.staging.sunaba.network
+      OZONE_DID: ${OZONE_DID:-}
+      PDS_PLC_ROTATION_KEY: ${PDS_PLC_ROTATION_KEY}
+      OZONE_SIGNING_KEY_HEX: ${OZONE_SIGNING_KEY_HEX}
+      OZONE_ACCOUNT_PASSWORD: ${OZONE_ACCOUNT_PASSWORD}
+      OZONE_ADMIN_PASSWORD: ${OZONE_ADMIN_PASSWORD}
+      RELAY_ADMIN_PASSWORD: ${RELAY_ADMIN_PASSWORD}
+      TAP_ADMIN_PASSWORD: ${TAP_ADMIN_PASSWORD}
+      TAP_URL: http://tap:2480
+      SUNABA_INLINE_AGGREGATES: "true"
+
+networks:
+  default:
+    driver: bridge
+  ingress:
+    external: true
+    name: traefik_network
+
+volumes:
+  postgres:
+  plc-postgres:
+  pds:
+  relay:

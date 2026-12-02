@@ -10,6 +10,19 @@ relay_rev=c6fa5eee6ba5edfd8f07f6e99ae9b27f39071a65
 plc_rev=9137bfec3c34d5003e35d26cabb7bb172610f2d8
 social_rev=82b0b9042f5a0f1bd2be2bee29037cd34d23b320
 ozone_rev=65d152e10eee2341fb76d7731590e57b38d8bed1
+target=${1:-core}
+if [[ $target == staging-ozone || $target == staging-social-app ]]; then
+  SUNABA_DOMAIN=staging.sunaba.network
+  OZONE_DID=${2:-}
+  [[ $OZONE_DID =~ ^did:plc:[a-z2-7]{24}$ ]] || { echo 'Pass the staging Ozone DID as the second argument' >&2; exit 1; }
+  ozone_public_url=https://mod.$SUNABA_DOMAIN
+  ozone_image=sunaba-staging/ozone-ui:$ozone_rev
+  social_image=sunaba-staging/social-app:$social_rev
+else
+  ozone_public_url=https://mod.oauth-local.sunaba.network
+  ozone_image=sunaba-ozone:$ozone_rev
+  social_image=sunaba-social-app:local
+fi
 mkdir -p "$cache"
 context=$(mktemp -d "$cache/context.XXXXXXXX")
 trap 'rm -rf -- "$context"' EXIT
@@ -28,7 +41,7 @@ checkout() {
   git -C "$cache/$name" archive "$sha" | tar -x -C "$context/$name"
 }
 
-case "${1:-core}" in
+case "$target" in
   core)
     docker build -f images/coredns.Dockerfile -t sunaba-coredns:986f04c2e15e147d00bdd51e8c51bcef3644b13ff806be7d2ff1b261d6dfbae1 images
     checkout plc https://github.com/did-method-plc/did-method-plc.git "$plc_rev"
@@ -49,24 +62,24 @@ case "${1:-core}" in
     python3 scripts/prepare-appview.py "$context/atproto"
     docker build --target bsky -f "$context/atproto/Dockerfile" -t "sunaba-appview:$app_rev" "$context/atproto"
     ;;
-  ozone)
-    source env/local.env
+  ozone|staging-ozone)
+    if [[ $target == ozone ]]; then source env/local.env; fi
     : "${OZONE_DID:?run scripts/setup-ozone first}"
     checkout ozone https://github.com/bluesky-social/ozone.git "$ozone_rev"
     patch --batch -d "$context/ozone" -p1 < images/ozone-local.patch
-    docker build -f images/ozone.Dockerfile -t "sunaba-ozone:$ozone_rev" \
+    docker build -f images/ozone.Dockerfile -t "$ozone_image" \
       --build-arg "NEXT_PUBLIC_SOCIAL_APP_URL=https://app.$SUNABA_DOMAIN" \
       --build-arg "NEXT_PUBLIC_HANDLE_RESOLVER_URL=https://pds.$SUNABA_DOMAIN" \
       --build-arg "NEXT_PUBLIC_PLC_DIRECTORY_URL=https://plc.$SUNABA_DOMAIN" \
       --build-arg "NEXT_PUBLIC_OZONE_SERVICE_DID=$OZONE_DID" \
-      --build-arg "NEXT_PUBLIC_OZONE_PUBLIC_URL=https://mod.oauth-local.sunaba.network" \
+      --build-arg "NEXT_PUBLIC_OZONE_PUBLIC_URL=$ozone_public_url" \
       "$context/ozone"
     ;;
-  social-app)
-    source env/local.env
+  social-app|staging-social-app)
+    if [[ $target == social-app ]]; then source env/local.env; fi
     [[ ${OZONE_DID:-} =~ ^did:plc:[a-z2-7]{24}$ ]] || { echo 'Run scripts/setup-ozone first' >&2; exit 1; }
     checkout social-app https://github.com/ikuradon/sunaba-social-app.git "$social_rev"
-    docker build --label "org.opencontainers.image.revision=$social_rev" -t sunaba-social-app:local \
+    docker build --label "org.opencontainers.image.revision=$social_rev" -t "$social_image" \
       --build-arg EXPO_PUBLIC_ENV=production \
       --build-arg "EXPO_PUBLIC_SERVICE_URL=https://pds.$SUNABA_DOMAIN" \
       --build-arg "EXPO_PUBLIC_APPVIEW_URL=https://api.$SUNABA_DOMAIN" \
@@ -81,5 +94,5 @@ case "${1:-core}" in
       --build-arg "EXPO_PUBLIC_DEFAULT_FEEDS_DID=did:web:feeds.$SUNABA_DOMAIN" \
       "$context/social-app"
     ;;
-  *) echo "usage: $0 [core|appview|ozone|social-app]" >&2; exit 2 ;;
+  *) echo "usage: $0 [core|appview|ozone|social-app|staging-ozone DID|staging-social-app DID]" >&2; exit 2 ;;
 esac

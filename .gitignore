@@ -7,3 +7,5 @@
 *.pem
 *.p12
 *.pfx
+
+/env/.staging-ozone.lock

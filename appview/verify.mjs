@@ -2,12 +2,13 @@ import assert from 'node:assert/strict'
 import { randomBytes } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
 import { Database } from '@atproto/bsky'
-import { basic, bearer, localOrigin, request, xrpc } from './local-xrpc.mjs'
+import { basic, bearer, relayAdminOrigin, stagingInvite, stagingRun, testOrigin, request, xrpc } from './local-xrpc.mjs'
 
-const pds = localOrigin('PDS_URL', 'pds')
-const api = localOrigin('API_URL', 'api')
-const relay = localOrigin('RELAY_URL', 'relay')
-const ozone = localOrigin('OZONE_URL', 'mod')
+const pds = testOrigin('PDS_URL', 'pds')
+const api = testOrigin('API_URL', 'api')
+const relay = testOrigin('RELAY_URL', 'relay')
+const ozone = testOrigin('OZONE_URL', 'mod')
+const pdsHost = new URL(pds).hostname
 const issuer = process.env.OZONE_DID
 assert.match(issuer, /^did:plc:[a-z2-7]{24}$/)
 assert.equal(process.env.TAP_URL, 'http://tap:2480')
@@ -38,8 +39,9 @@ const tag = randomBytes(4).toString('hex')
 async function createAccount(prefix) {
   const name = prefix + '-' + tag
   const account = await xrpc(pds, 'com.atproto.server.createAccount', null, { body: {
-    email: name + '@example.test', handle: name + '.pds.sunaba.test',
+    email: name + '@example.test', handle: name + '.' + pdsHost,
     password: randomBytes(18).toString('hex'),
+    ...await stagingInvite(pds),
   } })
   await xrpc(pds, 'com.atproto.repo.putRecord', null, {
     auth: bearer(account.accessJwt),
@@ -50,9 +52,10 @@ async function createAccount(prefix) {
 }
 
 const hosts = await until('relay active', async () => {
-  const result = await request(relay, '/admin/pds/list', { auth: basic(process.env.RELAY_ADMIN_PASSWORD) })
-  return result.some(host => host.Host === 'pds.sunaba.test' && host.HasActiveConnection) && result
+  const result = await request(relayAdminOrigin(), '/admin/pds/list', { auth: basic(process.env.RELAY_ADMIN_PASSWORD) })
+  return result.some(host => host.Host === pdsHost && host.HasActiveConnection) && result
 })
+if (stagingRun) await request(relay, '/xrpc/_health')
 const a = await createAccount('alice')
 const b = await createAccount('bob')
 const profile = (actor, viewer, options = {}) =>
@@ -61,6 +64,18 @@ const profile = (actor, viewer, options = {}) =>
   })
 const evidence = { accounts: [], hosts }
 for (const actor of [a, b]) {
+  if (stagingRun) {
+    assert(actor.handle.endsWith('.' + pdsHost))
+    const handle = await fetch('https://' + actor.handle + '/.well-known/atproto-did', {
+      redirect: 'error', signal: AbortSignal.timeout(7000),
+    })
+    assert.equal(handle.status, 200)
+    assert.equal((await handle.text()).trim(), actor.did)
+    const plc = testOrigin('PLC_URL', 'plc')
+    const doc = await request(plc, '/' + actor.did)
+    assert.equal(doc.id, actor.did)
+    assert(doc.service.some(service => service.id.endsWith('#atproto_pds') && service.serviceEndpoint === pds))
+  }
   const tap = await until(actor.handle + ' Tap active', async () => {
     const info = await request(process.env.TAP_URL, '/info/' + actor.did, { auth: basic(process.env.TAP_ADMIN_PASSWORD), allow404: true })
     return info?.state === 'active' && info
@@ -197,7 +212,7 @@ try {
   await ozoneDb.close()
 }
 
-const didWebProfile = await profile(a, b, { headers: { 'atproto-proxy': 'did:web:api.sunaba.test#bsky_notif' } })
+const didWebProfile = await profile(a, b, { headers: { 'atproto-proxy': 'did:web:' + new URL(api).hostname + '#bsky_notif' } })
 assert.equal(didWebProfile.handle, a.handle)
 evidence.didWebProfile = didWebProfile
 console.log(JSON.stringify(evidence, null, 2))

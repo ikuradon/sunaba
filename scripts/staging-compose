@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+env_files=(--env-file env/staging.env --env-file env/staging-core.env)
+if [[ -f env/staging-ui.env ]]; then
+  env_files+=(--env-file env/staging-ui.env)
+fi
+exec docker compose -p sunaba-staging -f compose.staging.yaml "${env_files[@]}" "$@"

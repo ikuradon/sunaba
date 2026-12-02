@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+umask 077
+scripts/staging-compose --profile moderation ps --format json --status running |
+  python3 -c '
+import json
+import sys
+expected = set("postgres plc-postgres staging-plc staging-pds staging-relay tap bsync dataplane staging-api ingest staging-ozone labels".split())
+healthy = {entry["Service"] for entry in map(json.loads, sys.stdin) if entry["Health"] == "healthy"}
+missing = expected - healthy
+if missing:
+    sys.exit("Missing healthy staging services: " + ", ".join(sorted(missing)))
+'
+mkdir -p artifacts
+output=$(mktemp artifacts/staging-api.XXXXXXXX.json)
+scripts/staging-compose run --rm -T --no-deps ops node verify.mjs > "$output"
+printf 'Staging API evidence written to %s\n' "$output"

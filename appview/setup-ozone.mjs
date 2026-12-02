@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict'
 import { Secp256k1Keypair } from '@atproto/crypto'
 import { cborEncode } from '@atproto/lex-cbor'
-import { bearer, localOrigin, request, xrpc } from './local-xrpc.mjs'
+import { bearer, stagingInvite, testOrigin, request, xrpc } from './local-xrpc.mjs'
 
-const pds = localOrigin('PDS_URL', 'pds')
-const plc = localOrigin('PLC_URL', 'plc')
-const ozone = localOrigin('OZONE_URL', 'mod')
-const handle = 'moderator.pds.sunaba.test'
+const pds = testOrigin('PDS_URL', 'pds')
+const plc = testOrigin('PLC_URL', 'plc')
+const ozone = testOrigin('OZONE_URL', 'mod')
+const handle = 'moderator.' + new URL(pds).hostname
 const password = process.env.OZONE_ACCOUNT_PASSWORD
 let session
 try {
@@ -14,7 +14,7 @@ try {
 } catch (error) {
   if (!['AuthenticationRequired', 'AuthMissing', 'InvalidRequest'].includes(error.code)) throw error
   session = await xrpc(pds, 'com.atproto.server.createAccount', null, {
-    body: { handle, password, email: 'moderator@example.test' },
+    body: { handle, password, email: 'moderator@example.test', ...await stagingInvite(pds) },
   })
 }
 
@@ -30,12 +30,12 @@ const { sig, ...operation } = last.operation
 if (operation.verificationMethods.atproto_label !== key.did() ||
   operation.services.atproto_labeler?.endpoint !== ozone) {
   const rotationKey = await Secp256k1Keypair.import(process.env.PDS_PLC_ROTATION_KEY)
-  assert(operation.rotationKeys.includes(rotationKey.did()), 'current PLC log does not authorize the local PDS rotation key')
+  assert(operation.rotationKeys.includes(rotationKey.did()), 'current PLC log does not authorize the PDS rotation key')
   operation.prev = last.cid
   operation.verificationMethods.atproto_label = key.did()
   operation.services.atproto_labeler = { type: 'AtprotoLabeler', endpoint: ozone }
   const signature = await rotationKey.sign(cborEncode(operation))
-  // The local PDS publishes the signed operation to the local PLC and
+  // The PDS publishes the signed operation to its configured PLC and
   // refreshes its DID cache before handling requests for the labeler service.
   await xrpc(pds, 'com.atproto.identity.submitPlcOperation', null, {
     auth: bearer(accessJwt),

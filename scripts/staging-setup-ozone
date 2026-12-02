@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+umask 077
+exec 9>env/.staging-ozone.lock
+flock 9
+did=$(scripts/staging-compose run --rm -T --no-deps ops node setup-ozone.mjs)
+if [[ ! $did =~ ^did:plc:[a-z2-7]{24}$ ]]; then
+  echo 'Expected a staging did:plc from setup-ozone' >&2
+  exit 1
+fi
+updated=$(mktemp env/.staging.XXXXXXXX.env)
+trap 'rm -f -- "$updated"' EXIT
+sed "s/^OZONE_DID=.*/OZONE_DID=$did/" env/staging.env > "$updated"
+mv -- "$updated" env/staging.env
+printf '%s\n' "$did"
