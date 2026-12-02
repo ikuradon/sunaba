@@ -27,6 +27,7 @@ checkout() {
 
 case "${1:-core}" in
   core)
+    docker build -f images/coredns.Dockerfile -t sunaba-coredns:986f04c2e15e147d00bdd51e8c51bcef3644b13ff806be7d2ff1b261d6dfbae1 images
     checkout plc https://github.com/did-method-plc/did-method-plc.git "$plc_rev"
     docker build -f images/plc.Dockerfile -t "sunaba-plc:$plc_rev" "$context/plc"
     checkout indigo https://github.com/bluesky-social/indigo.git "$relay_rev"

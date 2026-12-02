@@ -34,12 +34,18 @@ x-node-health: &node-health
 services:
   coredns:
     <<: *network
-    image: coredns/coredns@sha256:986f04c2e15e147d00bdd51e8c51bcef3644b13ff806be7d2ff1b261d6dfbae1
+    image: sunaba-coredns:986f04c2e15e147d00bdd51e8c51bcef3644b13ff806be7d2ff1b261d6dfbae1
+    pull_policy: never
     command: [-conf, /Corefile]
     volumes: [./config/Corefile:/Corefile:ro]
     networks:
       isolated:
         ipv4_address: 11.250.0.53
+    healthcheck:
+      test: [CMD-SHELL, "nslookup -type=A pds.sunaba.test 127.0.0.1 | grep -q 11.250.0.10"]
+      interval: 10s
+      timeout: 4s
+      retries: 10
   traefik:
     <<: *network
     image: traefik@sha256:aaf0f6185419a50c74651448c1a5bf4606bd2d2ddb7b8749eed505d55bf8b8ea
@@ -89,6 +95,7 @@ services:
     <<: *network
     image: ghcr.io/bluesky-social/pds@sha256:56a265473c54e76aa69902f73a6ec6eb44d90b49a40526a725bcf69ec3e22f93
     depends_on:
+      coredns: {condition: service_healthy}
       plc: {condition: service_healthy}
       traefik: {condition: service_healthy}
     environment:

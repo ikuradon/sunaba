@@ -9,7 +9,7 @@ Docker Engine 29 と Compose v5、Git、OpenSSL、Python 3、Bash を使用し�
    ```bash
    scripts/init-local
    scripts/build-images core
-   scripts/compose pull coredns traefik postgres pds tap bsync
+   scripts/compose pull traefik postgres pds tap bsync
    scripts/compose --profile moderation pull ozone
    docker pull busybox@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec
    ```
@@ -53,7 +53,9 @@ scripts/compose logs coredns
 
 API 検証は一意な A/B を作成し、両者の Tap が `active` かつ AppView 初期プロフィールが読めるまで待ちます。それからフォロー、投稿、返信、いいねを行い、表示と通知を URI で照合します。Ozone のラベル付与、期限、取り消し、定義の取得と発行元の陰性対照も検査します。ラベルの陰性対照はローカル Ozone の検証用 DB 行を購読に流し、cursor がその行を越えた後で AppView の保存と読み取りを検査します。結果は `artifacts/` に保存します。
 
-appview は同一コミットの workspace 依存を `pnpm deploy` で同梱します。API は上流と同じ `BskyAppView.create()` と署名鍵を使い、受け付けるラベラー DID だけを絞ります。dataplane の JSON RPC でヘルスを確認し、Tap レコードと集計は同じ DB トランザクションで確定します。Tap ingest は `processAll()` を待ってから ack し、再送は CID と既存インデックスで処理します。購読 worker の進捗は `scripts/compose logs ingest labels` で確認できます。ラベルは同じ発行元・URI・CID・値の最新状態を保存し、seq とラベルを一緒にコミットします。
+`scripts/verify-oauth` は Ozone の OAuth metadata と PDS の pushed authorization request を検査します。固定版 PDS は `.test` を discoverable client ID として拒否します。現在の `mod.sunaba.test` では Ozone UI のヘルスは確認でき、OAuth ログインはこの判定で止まります。
+
+AppView は同一コミットの workspace 依存を `pnpm deploy` で同梱します。API は上流と同じ `BskyAppView.create()` と署名鍵を使い、受け付けるラベラー DID だけを絞ります。dataplane の JSON RPC でヘルスを確認し、Tap レコードと集計は同じ DB トランザクションで確定します。Tap ingest は `processAll()` を待ってから ack し、再送は CID と既存インデックスで処理します。購読 worker の進捗は `scripts/compose logs ingest labels` で確認できます。ラベルは同じ発行元・URI・CID・値の最新状態を保存し、seq とラベルを一緒にコミットします。
 
 Ozone UI の starter pack 表示は公式 OG カードの画像を生成せず、ローカル social-app にリンクします。OAuth、ハンドル解決、PLC とアプリへのリンクはローカル URL をビルド時に埋め込みます。上流 UI にある手動遷移のリンクは、アカウントやレコードが含む外部 URL、外部サービスのヘルプ／設定リンクです。隔離内ではいずれも到達できません。
 

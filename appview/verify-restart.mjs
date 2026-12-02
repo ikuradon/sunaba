@@ -9,13 +9,13 @@ const db = new Database({ url: process.env.DATABASE_URL })
 const issuer = process.env.OZONE_DID
 assert.match(issuer, /^did:plc:[a-z2-7]{24}$/)
 const apiEvidence = JSON.parse(await new Response(process.stdin).text())
-const prior = apiEvidence.thread.thread.post
 const cursor = async () => (await db.db.selectFrom('sunaba_label_cursor')
   .select('seq').where('issuer', '=', issuer).executeTakeFirstOrThrow()).seq
 const indexed = uri => db.db.selectFrom('record').select('cid').where('uri', '=', uri).executeTakeFirst()
 
 try {
   if (process.argv[2] === 'write') {
+    const prior = apiEvidence.thread.thread.post
     const previousSeq = await cursor()
     const session = await xrpc(pds, 'com.atproto.server.createSession', null, { body: {
       identifier: 'moderator.pds.sunaba.test', password: process.env.OZONE_ACCOUNT_PASSWORD,
