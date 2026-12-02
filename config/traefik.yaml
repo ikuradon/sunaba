@@ -33,11 +33,11 @@ http:
       service: app
       tls: {}
     mod:
-      rule: 'Host(`mod.{{ env "SUNABA_DOMAIN" }}`)'
+      rule: 'Host(`mod.oauth-local.sunaba.network`)'
       service: mod
       tls: {}
     mod-api:
-      rule: 'Host(`mod.{{ env "SUNABA_DOMAIN" }}`) && PathPrefix(`/xrpc/`)'
+      rule: '(Host(`mod.{{ env "SUNABA_DOMAIN" }}`) || Host(`mod.oauth-local.sunaba.network`)) && (PathPrefix(`/xrpc/`) || Path(`/.well-known/ozone-metadata.json`))'
       service: mod-api
       tls: {}
   services:

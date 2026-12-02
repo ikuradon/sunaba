@@ -56,7 +56,7 @@ case "${1:-core}" in
       --build-arg "NEXT_PUBLIC_HANDLE_RESOLVER_URL=https://pds.$SUNABA_DOMAIN" \
       --build-arg "NEXT_PUBLIC_PLC_DIRECTORY_URL=https://plc.$SUNABA_DOMAIN" \
       --build-arg "NEXT_PUBLIC_OZONE_SERVICE_DID=$OZONE_DID" \
-      --build-arg "NEXT_PUBLIC_OZONE_PUBLIC_URL=https://mod.$SUNABA_DOMAIN" \
+      --build-arg "NEXT_PUBLIC_OZONE_PUBLIC_URL=https://mod.oauth-local.sunaba.network" \
       "$context/ozone"
     ;;
   *) echo "usage: $0 [core|appview|ozone]" >&2; exit 2 ;;

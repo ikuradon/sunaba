@@ -25,6 +25,7 @@
 | `OZONE_DEV_MODE=true` | API と daemon の IdResolver が通常の fetch を使用。`packages/ozone/src/context.ts:143–147`、`daemon/context.ts:61–65`。 |
 | 同上 | PDS クライアント作成時の HTTPS 必須チェックが緩み、safePdsFetch が通常の fetch に変わる。レコード取得とモデレーションのビュー・アクションがこの経路を使用。`packages/ozone/src/mod-service/util.ts:73–94`、`mod-service/views.ts:397–406`、`mod-service/index.ts:1674–1680`。 |
 | 同上 | ユーザー設定取得の PDS クライアントと、blob diversion が有効な場合の blob 取得が通常の fetch に変わる。blob diversion はローカルで無効。`packages/ozone/src/api/moderation/getAccountPreferences.ts:7–26`、`daemon/blob-diverter.ts:26–40`。 |
+| Ozone UI の OAuth 専用ホスト `mod.oauth-local.sunaba.network` | PDS OAuth は discoverable client ID と HTTPS callback の `.test` TLD を拒否する。隔離内の CoreDNS、CA の SAN、Traefik に 1 名だけ追加する。通常の公開 DNS は変えず、Ozone API と PLC のサービス URL は `mod.sunaba.test`。staging・本番では実際の Ozone ドメインを OAuth に使うため不要。atproto `packages/oauth/oauth-provider/src/client/client-utils.ts:17–28`、`client-manager.ts:564–568`。 |
 | 公開風サブネット、ローカル CA、試験用 CoreDNS | relay・Tap の public-only transport を変更せずにローカル DNS/TLS を使うための試験構成。本番では通常のドメインと公開証明書を使う。 |
 
 ## 2. ローカルで検証できない本番固有部

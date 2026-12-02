@@ -8,18 +8,6 @@ scripts/verify-isolation > artifacts/isolation-api.log 2>&1
 scripts/compose run --rm -T --no-deps ops node verify.mjs > artifacts/api-evidence.json
 scripts/compose --profile moderation --profile ozone-ui ps > artifacts/compose-ps.log
 scripts/compose logs --no-color --since "$started" coredns > artifacts/dns.log
-scripts/compose --profile '*' config --no-interpolate --format json | python3 -c '
-import json, re, sys
-services = set(json.load(sys.stdin)["services"])
-names = set()
-for line in open("artifacts/dns.log"):
-    match = re.search(r"\"\S+ IN (\S+) (?:udp|tcp) ", line)
-    if match:
-        names.add(match.group(1).rstrip(".").lower())
-assert "denied.invalid" in names
-unexpected = sorted(n for n in names if n not in services and n not in {"denied.invalid", "sunaba.test"}
-                    and not n.endswith(".sunaba.test"))
-assert not unexpected, unexpected
-print("DNS query names:", ", ".join(sorted(names)))
-' > artifacts/dns-audit.log
+scripts/compose --profile '*' config --no-interpolate --format json |
+  python3 scripts/audit-dns.py artifacts/dns.log > artifacts/dns-audit.log
 echo 'API evidence saved in artifacts/api-evidence.json'

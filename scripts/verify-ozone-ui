@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+umask 077
+mkdir -p artifacts/ozone-ui
+started=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+trap 'scripts/compose logs --no-color --since "$started" coredns > artifacts/ozone-ui-dns.log' EXIT
+scripts/verify-isolation > artifacts/isolation-ozone-ui.log 2>&1
+source env/local.env
+export OZONE_DID OZONE_ACCOUNT_PASSWORD
+SUNABA_POST_URI=$(python3 -c 'import json; print(json.load(open("artifacts/api-evidence.json"))["thread"]["thread"]["post"]["uri"])')
+export SUNABA_POST_URI
+pds=$(scripts/compose ps -q pds)
+network=$(docker inspect -f '{{range $name, $_ := .NetworkSettings.Networks}}{{$name}}{{end}}' "$pds")
+test "$(docker network inspect -f '{{.Internal}} {{.EnableIPv6}}' "$network")" = 'true false'
+docker run --rm --pull never --network "$network" --dns 11.250.0.53 --dns-search . \
+  --shm-size=256m -e OZONE_DID -e OZONE_ACCOUNT_PASSWORD -e SUNABA_POST_URI \
+  -e NODE_EXTRA_CA_CERTS=/ca.pem -v "$PWD/certs/ca.pem:/ca.pem:ro" \
+  -v "$PWD/tests/ozone-ui.mjs:/probe/verify.mjs:ro" -v "$PWD/artifacts/ozone-ui:/artifacts" \
+  sunaba-ozone-browser:playwright-1.57.0 sh -ec '
+    cat /proc/net/route
+    awk "\$2 == \"00000000\" { exit 1 }" /proc/net/route
+    mkdir -p "$HOME/.pki/nssdb"
+    certutil -N --empty-password -d "sql:$HOME/.pki/nssdb"
+    certutil -A -d "sql:$HOME/.pki/nssdb" -n sunaba-local -t "C,," -i /ca.pem
+    exec node verify.mjs
+  ' > artifacts/ozone-ui.log 2>&1
+
+scripts/compose logs --no-color --since "$started" coredns > artifacts/ozone-ui-dns.log
+trap - EXIT
+scripts/compose --profile '*' config --no-interpolate --format json |
+  python3 scripts/audit-dns.py artifacts/ozone-ui-dns.log > artifacts/ozone-ui-dns-audit.log

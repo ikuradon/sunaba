@@ -35,9 +35,11 @@ if (operation.verificationMethods.atproto_label !== key.did() ||
   operation.verificationMethods.atproto_label = key.did()
   operation.services.atproto_labeler = { type: 'AtprotoLabeler', endpoint: ozone }
   const signature = await rotationKey.sign(cborEncode(operation))
-  await request(plc, '/' + did, {
-    headers: { 'if-match': '"' + last.cid + '"' },
-    body: { ...operation, sig: Buffer.from(signature).toString('base64url') },
+  // The local PDS publishes the signed operation to the local PLC and
+  // refreshes its DID cache before handling requests for the labeler service.
+  await xrpc(pds, 'com.atproto.identity.submitPlcOperation', null, {
+    auth: bearer(accessJwt),
+    body: { operation: { ...operation, sig: Buffer.from(signature).toString('base64url') } },
   })
 }
 

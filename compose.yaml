@@ -257,7 +257,7 @@ services:
     pull_policy: never
     environment:
       OZONE_PUBLIC_URL: https://mod.${SUNABA_DOMAIN}
-      NEXT_PUBLIC_OZONE_PUBLIC_URL: https://mod.${SUNABA_DOMAIN}
+      NEXT_PUBLIC_OZONE_PUBLIC_URL: https://mod.oauth-local.sunaba.network
       NEXT_PUBLIC_OZONE_SERVICE_DID: ${OZONE_DID:-}
       NODE_EXTRA_CA_CERTS: /ca.pem
     volumes: [./certs/ca.pem:/ca.pem:ro]

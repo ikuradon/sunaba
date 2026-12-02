@@ -11,12 +11,14 @@ if [[ ! -e env/local.env ]]; then
     esac
   done < env/local.env.example > env/local.env
 fi
-if [[ ! -s certs/tls.pem ]]; then
+if [[ ! -s certs/ca.pem ]]; then
   openssl req -x509 -newkey rsa:3072 -nodes -days 365 \
     -subj '/CN=Sunaba local CA' -addext 'basicConstraints=critical,CA:TRUE' \
     -addext 'keyUsage=critical,keyCertSign,cRLSign' -keyout certs/ca.key -out certs/ca.pem
+fi
+if ! openssl verify -CAfile certs/ca.pem -verify_hostname mod.oauth-local.sunaba.network certs/tls.pem >/dev/null 2>&1; then
   openssl req -new -newkey rsa:2048 -nodes -subj /CN=sunaba.test -keyout certs/tls.key -out certs/tls.csr
-  printf '%s\n' 'subjectAltName=DNS:sunaba.test,DNS:*.sunaba.test,DNS:*.pds.sunaba.test' \
+  printf '%s\n' 'subjectAltName=DNS:sunaba.test,DNS:*.sunaba.test,DNS:*.pds.sunaba.test,DNS:mod.oauth-local.sunaba.network' \
     'extendedKeyUsage=serverAuth' > certs/tls.ext
   openssl x509 -req -in certs/tls.csr -CA certs/ca.pem -CAkey certs/ca.key \
     -CAcreateserial -days 360 -extfile certs/tls.ext -out certs/tls.pem

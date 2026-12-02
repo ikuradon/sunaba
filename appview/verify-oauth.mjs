@@ -3,7 +3,7 @@ import { createHash, generateKeyPairSync, randomBytes, randomUUID, sign } from '
 import { localOrigin, request } from './local-xrpc.mjs'
 
 const pds = localOrigin('PDS_URL', 'pds')
-const ozone = localOrigin('OZONE_URL', 'mod')
+const ozone = 'https://mod.oauth-local.sunaba.network'
 const clientId = ozone + '/oauth-client.json'
 const meta = await request(ozone, '/oauth-client.json')
 assert.equal(meta.client_id, clientId)

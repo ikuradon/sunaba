@@ -51,7 +51,10 @@ const assert = require("node:assert/strict")
 const { resolve4 } = require("node:dns/promises")
 ;(async () => {
   assert.deepEqual(await resolve4("pds.sunaba.test"), ["11.250.0.10"])
-  await assert.rejects(resolve4("denied.invalid"), { code: "ENOTFOUND" })
+  assert.deepEqual(await resolve4("mod.oauth-local.sunaba.network"), ["11.250.0.10"])
+  for (const denied of ["denied.invalid", "outside.oauth-local.sunaba.network", "extra.mod.oauth-local.sunaba.network"]) {
+    await assert.rejects(resolve4(denied), { code: "ENOTFOUND" })
+  }
   const response = await fetch("https://pds.sunaba.test/xrpc/_health", { redirect: "error" })
   assert.equal(response.status, 200)
   console.log("DNS A, NXDOMAIN, and local CA verified")

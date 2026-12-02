@@ -1,6 +1,6 @@
 # murasa でのローカル構築
 
-Docker Engine 29 と Compose v5、Git、OpenSSL、Python 3、Bash を使用します。イメージ取得とビルドにはネットワークを使います。稼働時の各サービスは単一の internal bridge に接続され、ホストへのポート公開もありません。CoreDNS は `sunaba.test` と配下の A 問い合わせを Traefik に解決し、それ以外のゾーンに NXDOMAIN を返します。Traefik は file provider を使うため Docker ソケットをマウントする必要がありません。
+Docker Engine 29 と Compose v5、Git、OpenSSL、Python 3、Bash を使用します。イメージ取得とビルドにはネットワークを使います。稼働時の各サービスは単一の internal bridge に接続され、ホストへのポート公開もありません。CoreDNS は `sunaba.test` と配下の A 問い合わせを Traefik に解決し、OAuth 専用の 1 名も同じ宛先に解決します。その他は NXDOMAIN を返します。Traefik は file provider を使うため Docker ソケットをマウントする必要がありません。
 
 ## 起動順序
 
@@ -21,7 +21,7 @@ Docker Engine 29 と Compose v5、Git、OpenSSL、Python 3、Bash を使用し�
    scripts/verify-isolation > artifacts/isolation.log
    ```
 
-3. relay の管理登録とローカルラベラーのセットアップを行います。セットアップは同じ volume と env で再実行できます。PLC 文書にローカル Ozone の鍵・サービスを保存し、PDS の `app.bsky.labeler.service/self` を確認してから DID を `env/local.env` へ保存します。
+3. relay の管理登録とローカルラベラーのセットアップを行います。セットアップは同じ volume と env で再実行できます。署名した操作をローカル PDS に渡します。PDS はローカル PLC へ公開して DID キャッシュを更新します。PLC 文書とPDS の `app.bsky.labeler.service/self` を確認してから DID を `env/local.env` へ保存します。
 
    ```bash
    scripts/register-relay > artifacts/relay-registration.json
@@ -38,7 +38,7 @@ Docker Engine 29 と Compose v5、Git、OpenSSL、Python 3、Bash を使用し�
    scripts/compose --profile moderation --profile ozone-ui --profile social-app up -d --wait
    ```
 
-   隔離内ブラウザから `https://app.sunaba.test`、`https://mod.sunaba.test` を開きます。ブラウザの信頼ストアには `certs/ca.pem` を追加してください。Ozone の管理ユーザーは `moderator.pds.sunaba.test`、パスワードは `env/local.env` の `OZONE_ACCOUNT_PASSWORD` です。ホストブラウザへの公開は任意の別プロファイルへ分離する想定で、ここでの合格対象は隔離プロファイルです。
+   隔離内ブラウザから `https://app.sunaba.test`、Ozone UI の `https://mod.oauth-local.sunaba.network` を開きます。Ozone API と PLC に記録するサービス URL は `https://mod.sunaba.test` です。ブラウザの信頼ストアには `certs/ca.pem` を追加してください。Ozone の管理ユーザーは `moderator.pds.sunaba.test`、パスワードは `env/local.env` の `OZONE_ACCOUNT_PASSWORD` です。ホストブラウザへの公開は任意の別プロファイルへ分離する想定で、ここでの合格対象は隔離プロファイルです。
 
 ## 検証とログ
 
@@ -53,7 +53,17 @@ scripts/compose logs coredns
 
 API 検証は一意な A/B を作成し、両者の Tap が `active` かつ AppView 初期プロフィールが読めるまで待ちます。それからフォロー、投稿、返信、いいねを行い、表示と通知を URI で照合します。Ozone のラベル付与、期限、取り消し、定義の取得と発行元の陰性対照も検査します。ラベルの陰性対照はローカル Ozone の検証用 DB 行を購読に流し、cursor がその行を越えた後で AppView の保存と読み取りを検査します。結果は `artifacts/` に保存します。
 
-`scripts/verify-oauth` は Ozone の OAuth metadata と PDS の pushed authorization request を検査します。固定版 PDS は `.test` を discoverable client ID として拒否します。現在の `mod.sunaba.test` では Ozone UI のヘルスは確認でき、OAuth ログインはこの判定で止まります。
+`scripts/verify-oauth` は OAuth metadata と PDS の pushed authorization request を確認します。Ozone UI で OAuth ログインとラベル付与を再現するには、上の `scripts/verify-api` が生成した試験投稿を使用します。Playwright は隔離ネットワークに接続し、ローカル CA を信頼してブラウザを起動します。
+
+```bash
+mkdir -p "$HOME/.cache/sunaba-build/docker-tmp"
+TMPDIR="$HOME/.cache/sunaba-build/docker-tmp" docker build \
+  -f images/ozone-browser.Dockerfile -t sunaba-ozone-browser:playwright-1.57.0 images
+scripts/verify-api
+scripts/verify-ozone-ui
+```
+
+ブラウザの要求先、認証済み XRPC、emitEvent の ID、AppView 上のラベルを `artifacts/ozone-ui.log` に保存します。
 
 AppView は同一コミットの workspace 依存を `pnpm deploy` で同梱します。API は上流と同じ `BskyAppView.create()` と署名鍵を使い、受け付けるラベラー DID だけを絞ります。dataplane の JSON RPC でヘルスを確認し、Tap レコードと集計は同じ DB トランザクションで確定します。Tap ingest は `processAll()` を待ってから ack し、再送は CID と既存インデックスで処理します。購読 worker の進捗は `scripts/compose logs ingest labels` で確認できます。ラベルは同じ発行元・URI・CID・値の最新状態を保存し、seq とラベルを一緒にコミットします。
 
