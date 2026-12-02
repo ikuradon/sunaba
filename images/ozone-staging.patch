@@ -1,0 +1,71 @@
+--- a/components/common/BlobListLightbox.tsx
++++ b/components/common/BlobListLightbox.tsx
+@@ -10,3 +10 @@
+-  const cdnUrl = appview?.endsWith('.bsky.app')
+-    ? 'https://cdn.bsky.app'
+-    : appview
++  const cdnUrl = appview
+--- a/components/common/profileLinks/ProfileLinks.tsx
++++ b/components/common/profileLinks/ProfileLinks.tsx
+@@ -44 +44 @@
+-              href={`https://go.bsky.app/redirect?u=${encodeURIComponent(link.url)}`}
++              href={url.href}
+--- a/components/repositories/DidHistory.tsx
++++ b/components/repositories/DidHistory.tsx
+@@ -28 +28 @@
+-const getDidPlcWebUrl = (did: string) => `https://web.plc.directory/did/${did}`
++const getDidPlcWebUrl = (did: string) => `${PLC_DIRECTORY_URL}/${did}/log/audit`
+--- a/components/team/MemberEditor.tsx
++++ b/components/team/MemberEditor.tsx
+@@ -138 +138 @@
+-              placeholder="member.bsky.social or did:plc:...."
++              placeholder="member.pds.staging.sunaba.network or did:plc:...."
+--- a/components/workspace/import.ts
++++ b/components/workspace/import.ts
+@@ -7,0 +8,2 @@
++
++import { SOCIAL_APP_URL } from '@/lib/constants'
+@@ -28 +30 @@
+-        url.host !== 'bsky.app' ||
++        url.host !== new URL(SOCIAL_APP_URL).host ||
+--- a/lib/util.ts
++++ b/lib/util.ts
+@@ -60 +60 @@
+-const blueSkyUrlMatcher = new RegExp('(https?://)?.*bsky.app')
++const blueSkyUrlMatcher = new RegExp('^' + SOCIAL_APP_URL.replaceAll('.', '[.]') + '(?=/|$)')
+--- a/components/config/Labeler.tsx
++++ b/components/config/Labeler.tsx
+@@ -3 +2,0 @@
+-import Link from 'next/link'
+@@ -228,12 +227 @@
+-          label={
+-            <>
+-              I have read the{' '}
+-              <Link
+-                href="https://bsky.social/about/support/community-guidelines#labeler"
+-                target="_blank"
+-                className="text-blue-500"
+-              >
+-                Bluesky Labeler Community Guidelines
+-              </Link>
+-            </>
+-          }
++          label="I have reviewed the staging labeler configuration"
+--- a/components/shell/ConfigurationFlow.tsx
++++ b/components/shell/ConfigurationFlow.tsx
+@@ -9 +8,0 @@
+-import Link from 'next/link'
+@@ -433,12 +432 @@
+-          label={
+-            <>
+-              I have read the{' '}
+-              <Link
+-                href="https://bsky.social/about/support/community-guidelines#labeler"
+-                target="_blank"
+-                className="text-blue-500"
+-              >
+-                Bluesky Labeler Community Guidelines
+-              </Link>
+-            </>
+-          }
++          label="I have reviewed the staging labeler configuration"

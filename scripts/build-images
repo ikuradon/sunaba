@@ -15,6 +15,7 @@ if [[ $target == staging-ozone || $target == staging-social-app ]]; then
   SUNABA_DOMAIN=staging.sunaba.network
   OZONE_DID=${2:-}
   [[ $OZONE_DID =~ ^did:plc:[a-z2-7]{24}$ ]] || { echo 'Pass the staging Ozone DID as the second argument' >&2; exit 1; }
+  [[ $OZONE_DID != did:plc:hjhlwomi2kwyrss5w5i5l7xq ]] || { echo 'Pass the staging Ozone DID' >&2; exit 1; }
   ozone_public_url=https://mod.$SUNABA_DOMAIN
   ozone_image=sunaba-staging/ozone-ui:$ozone_rev
   social_image=sunaba-staging/social-app:$social_rev
@@ -67,7 +68,14 @@ case "$target" in
     : "${OZONE_DID:?run scripts/setup-ozone first}"
     checkout ozone https://github.com/bluesky-social/ozone.git "$ozone_rev"
     patch --batch -d "$context/ozone" -p1 < images/ozone-local.patch
+    ozone_args=()
+    if [[ $target == staging-ozone ]]; then
+      patch --batch -d "$context/ozone" -p1 < images/ozone-staging.patch
+      install -m 0644 scripts/audit-staging-ui.mjs "$context/ozone/"
+      ozone_args+=(--build-arg SUNABA_STAGING_AUDIT=1)
+    fi
     docker build -f images/ozone.Dockerfile -t "$ozone_image" \
+      "${ozone_args[@]}" \
       --build-arg "NEXT_PUBLIC_SOCIAL_APP_URL=https://app.$SUNABA_DOMAIN" \
       --build-arg "NEXT_PUBLIC_HANDLE_RESOLVER_URL=https://pds.$SUNABA_DOMAIN" \
       --build-arg "NEXT_PUBLIC_PLC_DIRECTORY_URL=https://plc.$SUNABA_DOMAIN" \
@@ -79,6 +87,14 @@ case "$target" in
     if [[ $target == social-app ]]; then source env/local.env; fi
     [[ ${OZONE_DID:-} =~ ^did:plc:[a-z2-7]{24}$ ]] || { echo 'Run scripts/setup-ozone first' >&2; exit 1; }
     checkout social-app https://github.com/ikuradon/sunaba-social-app.git "$social_rev"
+    if [[ $target == staging-social-app ]]; then
+      patch --batch -d "$context/social-app" -p1 < images/social-app-staging.patch
+      install -m 0644 scripts/audit-staging-ui.mjs "$context/social-app/"
+      # Check the static files and templates in the same stage that embeds
+      # them in the release binary. A failed audit prevents the final image.
+      grep -Fxq 'RUN pnpm build-web' "$context/social-app/Dockerfile"
+      sed -i '/^RUN pnpm build-web$/a RUN node audit-staging-ui.mjs social-app "$EXPO_PUBLIC_MOD_PROXY_DID" bskyweb/static bskyweb/templates' "$context/social-app/Dockerfile"
+    fi
     docker build --label "org.opencontainers.image.revision=$social_rev" -t "$social_image" \
       --build-arg EXPO_PUBLIC_ENV=production \
       --build-arg "EXPO_PUBLIC_SERVICE_URL=https://pds.$SUNABA_DOMAIN" \

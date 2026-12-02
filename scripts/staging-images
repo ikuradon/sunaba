@@ -24,9 +24,14 @@ groups() {
 
 action=${1:-}
 group=${2:-}
-if [[ $action != prepare && $action != save ]] || ! entries=$(groups "$group"); then
-  echo "usage: $0 {prepare|save} {core|ui}" >&2
+if [[ $action != prepare && $action != save && $action != verify ]] || ! entries=$(groups "$group"); then
+  echo "usage: $0 {prepare|save} {core|ui}; verify also takes the prepared env path" >&2
   exit 2
+fi
+if [[ $action == verify ]]; then
+  expected=${3:?pass the prepared env path}
+  snapshot=$(mktemp)
+  trap 'rm -f -- "$snapshot"' EXIT
 fi
 
 tags=()
@@ -39,17 +44,30 @@ while read -r role source; do
     tag=$source
   fi
   if [[ $action == prepare ]]; then
-    image=$(docker image inspect --format '{{.Id}} {{.Os}}/{{.Architecture}}' "$source")
-    read -r digest platform <<< "$image"
-    [[ $digest =~ ^sha256:[a-f0-9]{64}$ && $platform == linux/amd64 ]]
     if [[ $tag != "$source" ]]; then
-      docker image tag "$digest" "$tag"
+      docker image tag "$source" "$tag"
     fi
-    printf 'STAGING_%s_IMAGE=%s\n' "$role" "$digest"
+  fi
+  if [[ $action != save ]]; then
+    # Image IDs differ between the containerd and classic stores. Ordered,
+    # uncompressed layer digests survive save/load across both stores.
+    layers=$(docker image inspect --platform linux/amd64 --format '{{json .RootFS.Layers}}' "$tag")
+    [[ $layers == '["sha256:'* ]]
+    checksum=$(printf '%s' "$layers" | sha256sum)
+    checksum=${checksum%% *}
+    if [[ $action == prepare ]]; then
+      printf 'STAGING_%s_IMAGE=%s\n# %s_ROOTFS_SHA256=%s\n' "$role" "$tag" "$role" "$checksum"
+    else
+      printf 'STAGING_%s_IMAGE=%s\n# %s_ROOTFS_SHA256=%s\n' "$role" "$tag" "$role" "$checksum" >> "$snapshot"
+    fi
   fi
   tags+=("$tag")
 done <<< "$entries"
 
 if [[ $action == save ]]; then
-  exec docker image save "${tags[@]}"
+  exec docker image save --platform linux/amd64 "${tags[@]}"
+fi
+if [[ $action == verify ]]; then
+  diff -u -- "$expected" "$snapshot"
+  printf 'Verified %s staging tags and layer digests (%s)\n' "${#tags[@]}" "$group"
 fi

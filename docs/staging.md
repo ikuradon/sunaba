@@ -42,13 +42,13 @@ Cloudflare の DNS レコードはオーナーが設定します。いずれも 
 
 `pds`、`plc`、`relay`、`api`、`cdn`、`mod`、`app`、`embed` は staging 配下の名前です。起動前にそれらと `check.pds.staging.sunaba.network` が suwako に解決することを確認します。apex に対応するアプリのルーターはありません。
 
-共有 Traefik の Docker provider、`websecure`、`resolver`（Cloudflare DNS-01）、`traefik_network` を使用します。PDS ルーターが `pds.staging.sunaba.network` と `*.pds.staging.sunaba.network` の証明書を要求し、ハンドルを HTTPS の `/.well-known/atproto-did` で検証します。ACME の DNS 書き込みが拒否された場合は、共有 resolver が `sunaba.network` ゾーンでチャレンジを作成できるかオーナーに確認します。ポートのホスト公開はありません。DB、Tap、ingest、dataplane、bsync、labels、ops は staging の bridge だけに接続します。公開 relay ルーターのパスはヘルスと firehose に限定し、PDS 登録は bridge 内から管理 API を使います。
+共有 Traefik の Docker provider、`websecure`、`resolver`（Cloudflare DNS-01）、`traefik_network` を使用します。PDS ルーターが `pds.staging.sunaba.network` と `*.pds.staging.sunaba.network` の証明書を要求し、ハンドルを HTTPS の `/.well-known/atproto-did` で検証します。DNS-01 は `_acme-challenge` の CNAME をたどり、既存の `coder.gsn.im` と `at.socl.is` と同様に、一時 TXT を `gsn.im` ゾーンの `suwako.srvr.gsn.im` に作成します。ポートのホスト公開はありません。DB、Tap、ingest、dataplane、bsync、labels、ops は staging の bridge だけに接続します。公開 relay ルーターはヘルス、firehose、Tap が使う `listRepos` を公開し、PDS 登録は bridge 内から管理 API を使います。
 
 PDS の crawler、Tap の upstream、PLC 参照は staging に固定します。登録する PDS は staging の 1 台で、relay の公開 requestCrawl は無効です。PDS が staging relay に送る自動 requestCrawl は HTTP 404 となる構成です。通常の DNS と公開 HTTPS を使う bridge には外向き通信経路があります。AppView と PDS の SSRF 保護を有効にし、公開 PDS は招待制にします。検証では staging 専用のアカウントと招待を使います。
 
 ## デプロイ
 
-1. murasa でレビュー済みの revision を checkout します。コアは local と同じ digest の配布イメージおよび同じ固定ソースで作られた PLC・relay・AppView を使います。手元にない配布イメージは `scripts/staging-images` 記載の digest を `docker pull` し、手元にない自前イメージは `scripts/build-images core` で作ります。転送タグは staging 専用で、実行時はタグから生成した完全なコンテンツ ID に固定します。
+1. murasa でレビュー済みの revision を checkout します。コアは local と同じ digest の配布イメージおよび同じ固定ソースで作られた PLC・relay・AppView を使います。手元にない配布イメージは `scripts/staging-images` 記載の digest を `docker pull` し、手元にない自前イメージは `scripts/build-images core` で作ります。Compose は転送した staging 専用タグを使います。`prepare` は linux/amd64 の順序付き `RootFS.Layers` の SHA-256 をタグと一緒に記録し、`verify` がロード後の値と照合します。照合に失敗した場合は起動を保留します。
 
    ```bash
    set -euo pipefail
@@ -59,6 +59,7 @@ PDS の crawler、Tap の upstream、PLC 参照は staging に固定します。
    git archive "$revision" | ssh root@suwako 'tar -x -C /srv/compose/sunaba-staging'
    scp artifacts/staging-core.env root@suwako:/srv/compose/sunaba-staging/env/
    scripts/staging-images save core | ssh root@suwako docker image load
+   ssh root@suwako 'cd /srv/compose/sunaba-staging && scripts/staging-images verify core env/staging-core.env'
    ```
 
 2. suwako で秘密を生成し、先に外向き接続の前提になる 3 サービスを立ち上げます。新規の場合は `init-staging` が 0600 の env を作成し、再実行時は既存の値を使用します。`config --quiet` を使い、秘密を含む展開済み構成の出力は作業ログに残さないでください。
@@ -85,7 +86,7 @@ PDS の crawler、Tap の upstream、PLC 参照は staging に固定します。
 
    TLS 発行待ちの場合は、suwako とコンテナ内の両方で公開 CA とホスト名の検証が成功するまで再確認します。Ozone セットアップは moderator の DID 文書とラベラー record を staging に登録し、公開 DID を env に保存します。検証は relay/PDS の active、Tap、PLC 文書とハンドルの HTTPS 解決、AppView の投稿・フォロー・返信・いいね・通知、Ozone の付与・取り消し・別発行者の除外を確認します。試験アカウントと投稿は staging DB に残り、証拠 JSON は `artifacts/` に保存します。
 
-3. 上で表示された**公開の** staging Ozone DID を murasa に持っていき、同じ revision から UI を再ビルドしてから転送します。コアや UI を更新する際も、イメージと対応する env ファイルをセットで配布します。
+3. 上で表示された**公開の** staging Ozone DID を murasa に持っていき、同じ revision から UI を再ビルドしてから転送します。両ビルドは `scripts/audit-staging-ui.mjs` を実行し、配布する social-app の静的アセットとテンプレート、Ozone UI の Next.js バンドルで staging URL と DID の存在、本番／公式の接続先がないことを検査します。固定版に含まれるパッケージ名、翻訳の代替テキスト、Lexicon の説明文は文字列の文脈を限定して除外します。監査失敗時はイメージを転送しません。コアや UI を更新する際も、イメージと対応する env ファイルをセットで配布します。
 
    ```bash
    set -euo pipefail
@@ -95,6 +96,7 @@ PDS の crawler、Tap の upstream、PLC 参照は staging に固定します。
    scripts/staging-images prepare ui > artifacts/staging-ui.env
    scripts/staging-images save ui | ssh root@suwako docker image load
    scp artifacts/staging-ui.env root@suwako:/srv/compose/sunaba-staging/env/
+   ssh root@suwako 'cd /srv/compose/sunaba-staging && scripts/staging-images verify ui env/staging-ui.env'
    ssh root@suwako 'cd /srv/compose/sunaba-staging && scripts/staging-compose --profile moderation --profile ozone-ui --profile social-app up -d --wait'
    ```
 

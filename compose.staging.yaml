@@ -133,7 +133,7 @@ services:
       traefik.enable: "true"
       traefik.docker.network: traefik_network
       traefik.http.services.sunaba-staging-relay.loadbalancer.server.port: "2470"
-      traefik.http.routers.sunaba-staging-relay.rule: "Host(`relay.staging.sunaba.network`) && (Path(`/xrpc/_health`) || Path(`/xrpc/com.atproto.sync.subscribeRepos`))"
+      traefik.http.routers.sunaba-staging-relay.rule: "Host(`relay.staging.sunaba.network`) && (Path(`/xrpc/_health`) || Path(`/xrpc/com.atproto.sync.subscribeRepos`) || Path(`/xrpc/com.atproto.sync.listRepos`))"
       traefik.http.routers.sunaba-staging-relay.entrypoints: "websecure"
       traefik.http.routers.sunaba-staging-relay.service: "sunaba-staging-relay"
       traefik.http.routers.sunaba-staging-relay.tls.certresolver: "resolver"
