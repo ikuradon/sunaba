@@ -1,6 +1,6 @@
 # murasa でのローカル構築
 
-Docker Engine 29 と Compose v5、Git、OpenSSL、Python 3、Bash、`patch`、`tar`、`mktemp` などの基本コマンド を使用します。イメージ取得とビルドにはネットワークを使います。稼働時の各サービスは単一の internal bridge に接続され、ホストへのポート公開もありません。CoreDNS は `sunaba.test` と配下の A 問い合わせを Traefik に解決し、OAuth 専用の 1 名も同じ宛先に解決します。その他は NXDOMAIN を返します。Traefik は file provider を使うため Docker ソケットをマウントする必要がありません。
+Docker Engine 29 と Compose v5、Git、OpenSSL、Python 3、Bash、`patch`、`tar`、`mktemp` などの基本コマンドを使用します。イメージ取得とビルドにはネットワークを使います。稼働時の各サービスは単一の internal bridge に接続され、ホストへのポート公開もありません。CoreDNS は `sunaba.test` と配下の A 問い合わせを Traefik に解決し、OAuth 専用の 1 名も同じ宛先に解決します。その他は NXDOMAIN を返します。Traefik は file provider を使うため Docker ソケットをマウントする必要がありません。
 
 ## 起動前の確認
 
@@ -48,12 +48,12 @@ test -z "$(docker volume ls -q --filter "label=com.docker.compose.project=$COMPO
    scripts/compose --profile moderation up -d --wait
    ```
 
-4. ローカル Ozone DID が確定した後に Ozone UI と social-app のイメージをビルドします。Ozone と social-app は同じ設定でビルドをやり直せます。social-app は fork の `docs/sunaba-build.md` に従って `sunaba-social-app:local` を用意します。Web listener は 8100 番です。
+4. ローカル Ozone DID が確定した後に Ozone UI と social-app のイメージをビルドします。Ozone と social-app は同じ設定でビルドをやり直せます。`scripts/build-images social-app` は fork の固定コミットを取得し、`env/local.env` に保存された Ozone DID を含む公開ビルド引数で `sunaba-social-app:local` を作ります。Web listener は 8100 番です。
 
    ```bash
    scripts/build-images ozone
    scripts/compose --profile moderation --profile ozone-ui up -d --wait
-   # fork の手順で sunaba-social-app:local をビルドした後
+   scripts/build-images social-app
    scripts/compose --profile moderation --profile ozone-ui --profile social-app up -d --wait
    ```
 
@@ -66,7 +66,7 @@ scripts/test-ingest
 scripts/verify-api
 scripts/verify-restart
 scripts/verify-oauth
-scripts/compose --profile moderation --profile ozone-ui ps
+scripts/compose --profile moderation --profile ozone-ui --profile social-app ps
 scripts/compose logs coredns
 ```
 
@@ -83,6 +83,14 @@ scripts/verify-ozone-ui
 ```
 
 ブラウザの要求先、認証済み XRPC、emitEvent の ID、AppView 上のラベルを `artifacts/ozone-ui.log` に保存します。
+
+social-app の UI テストは、上でビルドした Playwright イメージを使います。social-app 起動後に実行します。まず隔離を検査し、成人の生年月日を設定した試験用 A/B と保存済みラベラー購読を準備します。
+
+```bash
+scripts/verify-social-ui
+```
+
+スクリーンショット、ブラウザリクエスト、DNS ログ、Playwright trace・HAR・storageState は実行ごとの `artifacts/t3.*` に保存します。認証情報が含まれるため、実行ディレクトリごと共有対象から外してください。`embed.sunaba.test` は同じ bskyweb に接続します。専用の埋め込み配信サービス（embedr）は fork の Web イメージに含まれていません。
 
 AppView は同一コミットの workspace 依存を `pnpm deploy` で同梱します。API は上流と同じ `BskyAppView.create()` と署名鍵を使い、受け付けるラベラー DID だけを絞ります。dataplane の JSON RPC でヘルスを確認し、Tap レコードと集計は同じ DB トランザクションで確定します。Tap ingest は `processAll()` を待ってから ack し、再送は CID と既存インデックスで処理します。不正なレコードや status、DID が存在しないという確定応答は、イベント ID・DID・レコード URI・理由をログに残して ack します。DB 障害、通信エラー、解釈できない例外は未 ack のまま再試行します。有効なイベント ID を取得できないフレームも再試行扱いです。購読 worker の進捗は `scripts/compose logs ingest labels` で確認できます。ラベルは同じ発行元・URI・CID・値の最新状態を保存し、seq とラベルを一緒にコミットします。
 
