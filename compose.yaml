@@ -49,7 +49,12 @@ services:
   traefik:
     <<: *network
     image: traefik@sha256:aaf0f6185419a50c74651448c1a5bf4606bd2d2ddb7b8749eed505d55bf8b8ea
-    command: [--entrypoints.https.address=:443, --providers.file.filename=/routes.yaml, --ping=true]
+    command:
+      - --entrypoints.https.address=:443
+      - --providers.file.filename=/routes.yaml
+      - --ping=true
+      - --global.checknewversion=false
+      - --global.sendanonymoususage=false
     environment:
       SUNABA_DOMAIN: ${SUNABA_DOMAIN}
     volumes:
