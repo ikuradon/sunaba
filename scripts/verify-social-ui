@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+umask 077
+mkdir -p artifacts
+out=$(mktemp -d "$PWD/artifacts/t3.XXXXXXXX")
+echo "$out"
+started=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+fixture() {
+  scripts/compose run --rm -T --no-deps \
+    -v "$PWD/appview/social-fixture.mjs:/app/services/sunaba-appview/social-fixture.mjs:ro" \
+    ops node social-fixture.mjs "$@"
+}
+cleanup() {
+  local status=0
+  if [[ -s "$out/fixture.json" ]]; then
+    fixture cleanup < "$out/fixture.json" >> "$out/cleanup.log" 2>&1 || status=$?
+  fi
+  scripts/compose logs --no-color --since "$started" coredns > "$out/dns.log"
+  return "$status"
+}
+trap 'cleanup || true' EXIT
+scripts/verify-isolation > "$out/isolation.log" 2>&1
+if [[ -z $(scripts/compose --profile social-app ps --status running -q social-app) ]]; then
+  echo 'Start the social-app profile before running the browser test' >&2
+  exit 1
+fi
+fixture create > "$out/fixture.json" 2> "$out/fixture.log"
+source env/local.env
+export OZONE_DID OZONE_ADMIN_PASSWORD
+pds=$(scripts/compose ps -q pds)
+network=$(docker inspect -f '{{range $name, $_ := .NetworkSettings.Networks}}{{$name}}{{end}}' "$pds")
+test "$(docker network inspect -f '{{.Internal}} {{.EnableIPv6}}' "$network")" = 'true false'
+browser_status=0
+docker run --rm --pull never --network "$network" --dns 11.250.0.53 --dns-search . \
+  --shm-size=256m -e OZONE_DID -e OZONE_ADMIN_PASSWORD -e NODE_EXTRA_CA_CERTS=/ca.pem \
+  -v "$PWD/certs/ca.pem:/ca.pem:ro" -v "$PWD/tests/social-ui.mjs:/probe/verify.mjs:ro" \
+  -v "$out:/artifacts" sunaba-ozone-browser:playwright-1.57.0 sh -ec '
+    cat /proc/net/route
+    awk "\$2 == \"00000000\" { exit 1 }" /proc/net/route
+    mkdir -p "$HOME/.pki/nssdb"
+    certutil -N --empty-password -d "sql:$HOME/.pki/nssdb"
+    certutil -A -d "sql:$HOME/.pki/nssdb" -n sunaba-local -t "C,," -i /ca.pem
+    exec node verify.mjs
+  ' > "$out/browser.log" 2>&1 || browser_status=$?
+cleanup_status=0
+cleanup || cleanup_status=$?
+trap - EXIT
+dns_status=0
+scripts/compose --profile '*' config --no-interpolate --format json |
+  python3 scripts/audit-dns.py "$out/dns.log" > "$out/dns-audit.log" 2>&1 || dns_status=$?
+if (( browser_status != 0 )); then exit "$browser_status"; fi
+if (( cleanup_status != 0 )); then exit "$cleanup_status"; fi
+exit "$dns_status"

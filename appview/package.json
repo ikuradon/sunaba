@@ -1,0 +1,22 @@
+{
+  "name": "sunaba-appview",
+  "private": true,
+  "type": "module",
+  "files": [
+    "api.ts"
+  ],
+  "dependencies": {
+    "@atproto-labs/fetch-node": "workspace:^",
+    "@atproto/bsky": "workspace:^",
+    "@atproto/crypto": "workspace:^",
+    "@atproto/identity": "workspace:^",
+    "@atproto/syntax": "workspace:^",
+    "@atproto/tap": "workspace:^",
+    "@atproto/lex-data": "workspace:^",
+    "@atproto/lex-json": "workspace:^",
+    "@atproto/lex-cbor": "workspace:^",
+    "@atproto/repo": "workspace:^",
+    "@atproto/ws-client": "workspace:^",
+    "@atproto/lex-schema": "workspace:^"
+  }
+}

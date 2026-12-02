@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+exec scripts/compose run --rm -T --no-deps ops node verify-oauth.mjs

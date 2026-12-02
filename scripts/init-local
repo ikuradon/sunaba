@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+umask 077
+system_ca=${SUNABA_SYSTEM_CA_FILE:-/etc/ssl/certs/ca-certificates.crt}
+if [[ ! -r "$system_ca" || ! -s "$system_ca" ]]; then
+  printf 'System CA bundle unavailable: %s; set SUNABA_SYSTEM_CA_FILE to a readable PEM bundle\n' "$system_ca" >&2
+  exit 1
+fi
+mkdir -p certs artifacts
+if [[ ! -e env/local.env ]]; then
+  while IFS= read -r line; do
+    case "$line" in
+      *PASSWORD=|*SECRET=|*KEY=|*KEY_HEX=) printf '%s%s\n' "$line" "$(openssl rand -hex 32)" ;;
+      *) printf '%s\n' "$line" ;;
+    esac
+  done < env/local.env.example > env/local.env
+fi
+if [[ ! -s certs/ca.pem ]]; then
+  openssl req -x509 -newkey rsa:3072 -nodes -days 365 \
+    -subj '/CN=Sunaba local CA' -addext 'basicConstraints=critical,CA:TRUE' \
+    -addext 'keyUsage=critical,keyCertSign,cRLSign' -keyout certs/ca.key -out certs/ca.pem
+fi
+if ! openssl verify -CAfile certs/ca.pem -verify_hostname mod.oauth-local.sunaba.network certs/tls.pem >/dev/null 2>&1; then
+  openssl req -new -newkey rsa:2048 -nodes -subj /CN=sunaba.test -keyout certs/tls.key -out certs/tls.csr
+  printf '%s\n' 'subjectAltName=DNS:sunaba.test,DNS:*.sunaba.test,DNS:*.pds.sunaba.test,DNS:mod.oauth-local.sunaba.network' \
+    'extendedKeyUsage=serverAuth' > certs/tls.ext
+  openssl x509 -req -in certs/tls.csr -CA certs/ca.pem -CAkey certs/ca.key \
+    -CAcreateserial -days 360 -extfile certs/tls.ext -out certs/tls.pem
+fi
+cat "$system_ca" certs/ca.pem > certs/ca-bundle.pem
+# The certificates are public. The signing and TLS private keys stay owner-readable.
+chmod 644 certs/{ca,ca-bundle,tls}.pem

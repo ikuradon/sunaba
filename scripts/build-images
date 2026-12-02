@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+set -euo pipefail
+# Preserve read and execute permissions for non-root image users.
+umask 022
+cd "$(dirname "$0")/.."
+root=$PWD
+cache=${SUNABA_BUILD_CACHE:-$HOME/.cache/sunaba-build}
+app_rev=675396f349891c9a153a0046d35c86ec7032bc82
+relay_rev=c6fa5eee6ba5edfd8f07f6e99ae9b27f39071a65
+plc_rev=9137bfec3c34d5003e35d26cabb7bb172610f2d8
+social_rev=82b0b9042f5a0f1bd2be2bee29037cd34d23b320
+ozone_rev=65d152e10eee2341fb76d7731590e57b38d8bed1
+mkdir -p "$cache"
+context=$(mktemp -d "$cache/context.XXXXXXXX")
+trap 'rm -rf -- "$context"' EXIT
+export TMPDIR="$context/tmp"
+mkdir "$TMPDIR"
+
+checkout() {
+  local name=$1 url=$2 sha=$3
+  if [[ ! -d "$cache/$name/.git" ]]; then
+    git clone --no-checkout --filter=blob:none "$url" "$cache/$name"
+  fi
+  if ! git -C "$cache/$name" cat-file -e "$sha^{commit}"; then
+    git -C "$cache/$name" fetch origin "$sha"
+  fi
+  mkdir "$context/$name"
+  git -C "$cache/$name" archive "$sha" | tar -x -C "$context/$name"
+}
+
+case "${1:-core}" in
+  core)
+    docker build -f images/coredns.Dockerfile -t sunaba-coredns:986f04c2e15e147d00bdd51e8c51bcef3644b13ff806be7d2ff1b261d6dfbae1 images
+    checkout plc https://github.com/did-method-plc/did-method-plc.git "$plc_rev"
+    docker build -f images/plc.Dockerfile -t "sunaba-plc:$plc_rev" "$context/plc"
+    checkout indigo https://github.com/bluesky-social/indigo.git "$relay_rev"
+    docker build -f images/relay.Dockerfile -t "sunaba-relay:$relay_rev" "$context/indigo"
+    "$root/scripts/build-images" appview
+    ;;
+  appview)
+    checkout atproto https://github.com/bluesky-social/atproto.git "$app_rev"
+    service="$context/atproto/services/sunaba-appview"
+    mkdir "$service"
+    install -m 0644 appview/{package.json,tsconfig.json} "$service/"
+    mkdir "$context/atproto/sunaba-entrypoints"
+    install -m 0644 appview/*.mjs "$context/atproto/sunaba-entrypoints/"
+    cp "$context/atproto/services/bsky/api.ts" "$service/"
+    patch --batch -d "$context/atproto" -p1 < appview/indexing.patch
+    python3 scripts/prepare-appview.py "$context/atproto"
+    docker build --target bsky -f "$context/atproto/Dockerfile" -t "sunaba-appview:$app_rev" "$context/atproto"
+    ;;
+  ozone)
+    source env/local.env
+    : "${OZONE_DID:?run scripts/setup-ozone first}"
+    checkout ozone https://github.com/bluesky-social/ozone.git "$ozone_rev"
+    patch --batch -d "$context/ozone" -p1 < images/ozone-local.patch
+    docker build -f images/ozone.Dockerfile -t "sunaba-ozone:$ozone_rev" \
+      --build-arg "NEXT_PUBLIC_SOCIAL_APP_URL=https://app.$SUNABA_DOMAIN" \
+      --build-arg "NEXT_PUBLIC_HANDLE_RESOLVER_URL=https://pds.$SUNABA_DOMAIN" \
+      --build-arg "NEXT_PUBLIC_PLC_DIRECTORY_URL=https://plc.$SUNABA_DOMAIN" \
+      --build-arg "NEXT_PUBLIC_OZONE_SERVICE_DID=$OZONE_DID" \
+      --build-arg "NEXT_PUBLIC_OZONE_PUBLIC_URL=https://mod.oauth-local.sunaba.network" \
+      "$context/ozone"
+    ;;
+  social-app)
+    source env/local.env
+    [[ ${OZONE_DID:-} =~ ^did:plc:[a-z2-7]{24}$ ]] || { echo 'Run scripts/setup-ozone first' >&2; exit 1; }
+    checkout social-app https://github.com/ikuradon/sunaba-social-app.git "$social_rev"
+    docker build --label "org.opencontainers.image.revision=$social_rev" -t sunaba-social-app:local \
+      --build-arg EXPO_PUBLIC_ENV=production \
+      --build-arg "EXPO_PUBLIC_SERVICE_URL=https://pds.$SUNABA_DOMAIN" \
+      --build-arg "EXPO_PUBLIC_APPVIEW_URL=https://api.$SUNABA_DOMAIN" \
+      --build-arg "EXPO_PUBLIC_BLUESKY_PROXY_DID=did:web:api.$SUNABA_DOMAIN" \
+      --build-arg "EXPO_PUBLIC_PLC_URL=https://plc.$SUNABA_DOMAIN" \
+      --build-arg "EXPO_PUBLIC_APP_URL=https://app.$SUNABA_DOMAIN" \
+      --build-arg "EXPO_PUBLIC_EMBED_URL=https://embed.$SUNABA_DOMAIN" \
+      --build-arg "EXPO_PUBLIC_CDN_URL=https://cdn.$SUNABA_DOMAIN" \
+      --build-arg "EXPO_PUBLIC_MOD_PROXY_DID=$OZONE_DID" \
+      --build-arg "EXPO_PUBLIC_CHAT_PROXY_DID=did:web:chat.disabled.$SUNABA_DOMAIN" \
+      --build-arg "EXPO_PUBLIC_CHAT_URL=https://chat.disabled.$SUNABA_DOMAIN" \
+      --build-arg "EXPO_PUBLIC_DEFAULT_FEEDS_DID=did:web:feeds.$SUNABA_DOMAIN" \
+      "$context/social-app"
+    ;;
+  *) echo "usage: $0 [core|appview|ozone|social-app]" >&2; exit 2 ;;
+esac
