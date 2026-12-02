@@ -3,13 +3,14 @@ import { IdResolver } from '@atproto/identity'
 import { formatAdminAuthHeader } from '@atproto/tap'
 import { websocket } from '@atproto/ws-client'
 import { handleTapEvent, handleTapFrame, IngestDidResolver } from './ingest-event.mjs'
+import { identityFetch } from './identity-fetch.mjs'
 import { healthServer } from './worker-health.mjs'
 
 const db = new Database({ url: process.env.DATABASE_URL })
 const plcUrl = process.env.BSKY_DID_PLC_URL
 if (!plcUrl) throw new Error('BSKY_DID_PLC_URL is required')
-const idResolver = new IdResolver({ plcUrl, fetch })
-idResolver.did = new IngestDidResolver(plcUrl)
+const idResolver = new IdResolver({ plcUrl, fetch: identityFetch })
+idResolver.did = new IngestDidResolver(plcUrl, identityFetch)
 const subscription = new RepoSubscription({ service: '', db, idResolver, backgroundConcurrency: 1 })
 const authorization = formatAdminAuthHeader(process.env.TAP_ADMIN_PASSWORD)
 const tapUrl = process.env.TAP_URL
@@ -37,7 +38,8 @@ async function addRepos(dids) {
   }
 }
 
-const receive = handleTapFrame({ onEvent: handleTapEvent({ db, subscription, addRepos }) })
+const stats = {}
+const receive = handleTapFrame({ onEvent: handleTapEvent({ db, subscription, addRepos }), stats })
 const wsUrl = new URL('/channel', tapUrl)
 wsUrl.protocol = wsUrl.protocol === 'https:' ? 'wss:' : 'ws:'
 let sender
@@ -50,7 +52,7 @@ const stream = websocket(wsUrl.toString(), {
   onConnect: connected => { sender = connected },
   onDisconnect: () => { sender = undefined },
 })
-const health = healthServer(() => Boolean(sender) && !shutdown.signal.aborted)
+const health = healthServer(() => Boolean(sender) && !shutdown.signal.aborted, stats)
 process.once('SIGTERM', () => shutdown.abort())
 console.log('Tap ingest starting')
 try {

@@ -6,6 +6,7 @@
     "api.ts"
   ],
   "dependencies": {
+    "@atproto-labs/fetch-node": "workspace:^",
     "@atproto/bsky": "workspace:^",
     "@atproto/crypto": "workspace:^",
     "@atproto/identity": "workspace:^",

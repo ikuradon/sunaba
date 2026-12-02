@@ -76,6 +76,45 @@ test('backfill and redelivery after lost ack', async t => {
       await afterRestart(live, { ack: async () => {} })
       assert.equal(await count('notification', 'recordUri', liveUri), 1)
     })
+    await t.test('acknowledges a NUL post and continues after an unresolvable did:web', async () => {
+      const logger = { info() {}, warn(message, details) { rejected.push(details) } }
+      const idResolver = new IdResolver({ plcUrl: 'https://plc.sunaba.test' })
+      let lookups = 0
+      idResolver.did = new IngestDidResolver('https://plc.sunaba.test', async () => {
+        lookups++
+        throw new TypeError('fetch failed', {
+          cause: Object.assign(new Error('NXDOMAIN'), { code: 'ENOTFOUND' }),
+        })
+      })
+      const subscription = new RepoSubscription({ ...dbOptions, idResolver })
+      const receive = handleTapFrame({ onEvent: handleTapEvent({ db, subscription, addRepos, logger }), logger })
+      const acknowledgements = []
+      const sendAck = id => acknowledgements.push(id)
+      const recordFrame = async (id, text) => {
+        const collection = 'app.bsky.feed.post'
+        const record = { $type: collection, text, createdAt: new Date().toISOString() }
+        const rkey = randomUUID()
+        const body = { did, collection, rkey, rev: 'test', action: 'create', live: true,
+          cid: String(await cidForLex(record)), record }
+        await receive(JSON.stringify({ id, type: 'record', record: body }), sendAck)
+        return 'at://' + did + '/' + collection + '/' + rkey
+      }
+      const badUri = await recordFrame(20, 'bad\0post')
+      const deadDid = 'did:web:dead.invalid'
+      await receive(JSON.stringify({
+        id: 21, type: 'identity', identity: { did: deadDid, handle: 'dead.invalid', is_active: true, status: 'active' },
+      }), sendAck)
+      const goodUri = await recordFrame(22, 'next valid post')
+      assert.deepEqual(acknowledgements, [20, 21, 22])
+      assert.equal(await count('record', 'uri', badUri), 0)
+      assert.equal(await count('post', 'uri', badUri), 0)
+      assert.equal(await count('post', 'uri', goodUri), 1)
+      assert.deepEqual(rejected.slice(-2).map(item => [item.id, item.did, item.uri, item.sqlState]), [
+        [20, did, badUri, '22021'], [21, deadDid, undefined, undefined],
+      ])
+      assert.match(rejected.at(-1).reason, /after 3 attempts.*ENOTFOUND/)
+      assert.equal(lookups, 3)
+    })
   } finally {
     await db.db.schema.dropSchema('sunaba_ingest_test').ifExists().cascade().execute()
     await db.close()
@@ -117,23 +156,79 @@ test('an absent DID is acked, a database outage leaves its event unacked', async
   assert.equal(acks, 1)
   assert.match(warnings[0].reason, /Could not resolve DID/)
 
-  const outage = Object.assign(new Error('DB connection interrupted'), { code: 'ECONNRESET' })
-  indexingSvc.indexHandle = async () => { throw outage }
-  await assert.rejects(handler(event, { ack }), error => error === outage)
-  assert.equal(acks, 1)
-  assert.equal(warnings.length, 1)
+  for (const code of ['23502', '23514']) {
+    indexingSvc.indexHandle = async () => { throw Object.assign(new Error('Invalid data'), { code }) }
+    await handler(event, { ack })
+    assert.equal(warnings.at(-1).sqlState, code)
+  }
+  for (const code of ['ECONNRESET', '08006', '53300', '57P01', '23503', '23505']) {
+    const outage = Object.assign(new Error('Synthetic database failure'), { code })
+    indexingSvc.indexHandle = async () => { throw outage }
+    await assert.rejects(handler(event, { ack }), error => error === outage)
+  }
+  assert.equal(acks, 3)
+  assert.equal(warnings.length, 3)
 })
 
-test('did:web distinguishes an authoritative 404 from a temporary 503', async t => {
+test('did:web distinguishes an authoritative 404 from a 503 after bounded retries', async () => {
   let status = 404
   let body = null
-  t.mock.method(globalThis, 'fetch', async () => new Response(body, { status }))
-  const resolver = new IngestDidResolver('https://plc.sunaba.test')
+  let attempts = 0
+  const resolver = new IngestDidResolver('https://plc.sunaba.test', async () => {
+    attempts++
+    return new Response(body, { status })
+  })
   const did = 'did:web:api.sunaba.test'
   await assert.rejects(resolver.resolveAtprotoData(did), DidNotFoundError)
   status = 503
-  await assert.rejects(resolver.resolveAtprotoData(did), /HTTP 503/)
+  await assert.rejects(resolver.resolveAtprotoData(did), /after 3 attempts.*HTTP 503/)
+  assert.equal(attempts, 4)
   status = 200
   body = '{'
   await assert.rejects(resolver.resolveAtprotoData(did), /Invalid DID URL or document JSON/)
+
+  const brokenBody = new IngestDidResolver('https://plc.sunaba.test', async () => new Response(new ReadableStream({
+    start(controller) { controller.error(new TypeError('truncated response')) },
+  })))
+  await assert.rejects(brokenBody.resolveAtprotoData(did), /after 3 attempts: truncated response/)
+})
+
+test('counts malformed Tap events and alerts on sustained rejection', async () => {
+  const stats = {}
+  const alerts = []
+  const receive = handleTapFrame({
+    stats, onEvent: async (event, { ack }) => ack(),
+    logger: { warn() {}, error(message, context) { alerts.push(context) } },
+  })
+  const sendAck = () => {}
+  for (let id = 0; id < 21; id++) await receive(JSON.stringify({ id, type: 'unknown' }), sendAck)
+  assert.deepEqual(alerts, [{ parseRejected: 20, consecutiveParseRejected: 20 }])
+  await receive(JSON.stringify({
+    id: 21, type: 'identity', identity: {
+      did: 'did:plc:aaaaaaaaaaaaaaaaaaaaaaaa', handle: 'alice.pds.sunaba.test', is_active: true, status: 'active',
+    },
+  }), sendAck)
+  assert.deepEqual(stats, { parseRejected: 21, consecutiveParseRejected: 0 })
+})
+
+test('identity fetch enables the local exception only for explicit true', async t => {
+  let dispatched = 0
+  t.mock.method(globalThis, 'fetch', async () => {
+    dispatched++
+    return new Response(null, { status: 200 })
+  })
+  const previous = process.env.BSKY_DISABLE_SSRF_PROTECTION
+  try {
+    delete process.env.BSKY_DISABLE_SSRF_PROTECTION
+    const safe = await import('./identity-fetch.mjs?protected')
+    assert.notEqual(safe.identityFetch, globalThis.fetch)
+    await assert.rejects(safe.identityFetch('http://localhost/', { redirect: 'error' }))
+    assert.equal(dispatched, 0)
+    process.env.BSKY_DISABLE_SSRF_PROTECTION = 'true'
+    const local = await import('./identity-fetch.mjs?local')
+    assert.equal(local.identityFetch, globalThis.fetch)
+  } finally {
+    if (previous === undefined) delete process.env.BSKY_DISABLE_SSRF_PROTECTION
+    else process.env.BSKY_DISABLE_SSRF_PROTECTION = previous
+  }
 })

@@ -7,6 +7,9 @@
   ],
   "references": [
     {
+      "path": "../../packages/internal/fetch-node/tsconfig.build.json"
+    },
+    {
       "path": "../../packages/bsky/tsconfig.build.json"
     },
     {

@@ -1,3 +1,4 @@
+import { setTimeout as delay } from 'node:timers/promises'
 import {
   DidNotFoundError,
   DidResolver,
@@ -33,10 +34,16 @@ export function relatedDids(event) {
 }
 
 class RejectedTapEvent extends Error {}
+class DidRequestError extends Error {}
+
+const webAttempts = 3
+const parseAlertInterval = 20
 
 const activeStatuses = new Set(['active', 'deactivated', 'suspended', 'takendown'])
 
-export function handleTapFrame({ onEvent, logger = console }) {
+export function handleTapFrame({ onEvent, logger = console, stats = {} }) {
+  stats.parseRejected = 0
+  stats.consecutiveParseRejected = 0
   return async (frame, sendAck) => {
     const raw = JSON.parse(frame)
     if (!Number.isSafeInteger(raw?.id) || raw.id < 0) {
@@ -51,25 +58,37 @@ export function handleTapFrame({ onEvent, logger = console }) {
       const { did, collection, rkey } = raw.record ?? raw.identity ?? {}
       const uri = [did, collection, rkey].every(value => typeof value === 'string')
         ? `at://${did}/${collection}/${rkey}` : undefined
-      logger.warn('Tap event rejected', { id: raw.id, did, uri, reason: error.message })
+      stats.parseRejected++
+      stats.consecutiveParseRejected++
+      logger.warn('Tap event rejected', { id: raw.id, did, uri, reason: error.message, ...stats })
+      if (stats.consecutiveParseRejected % parseAlertInterval === 0) {
+        logger.error('Consecutive Tap parse rejections', { ...stats })
+      }
       await ack()
       return
     }
+    stats.consecutiveParseRejected = 0
     await onEvent(event, { ack })
   }
 }
 
 export class IngestDidResolver extends DidResolver {
-  constructor(plcUrl) {
+  constructor(plcUrl, fetchDid) {
     super({
       plcUrl,
       fetch: async (input, init) => {
-        const response = await fetch(input, init)
+        let response
+        try {
+          response = await fetchDid(input, init)
+        } catch (cause) {
+          const reason = cause?.cause?.code ?? cause?.code ?? cause?.message ?? String(cause)
+          throw new DidRequestError('DID document request failed (' + reason + ')', { cause })
+        }
         // Upstream did:web returns null for every non-OK response.
-        // Preserve 429/5xx and other failures for retry.
+        // Keep non-404 failures distinct from an authoritative absence.
         if (!response.ok && response.status !== 404) {
           await response.body?.cancel()
-          throw new Error('DID document request failed (HTTP ' + response.status + ')')
+          throw new DidRequestError('DID document request failed (HTTP ' + response.status + ')')
         }
         return response
       },
@@ -77,13 +96,22 @@ export class IngestDidResolver extends DidResolver {
   }
 
   async resolveNoCheck(did) {
-    try {
-      return await super.resolveNoCheck(did)
-    } catch (cause) {
-      if (cause instanceof SyntaxError || cause instanceof URIError || cause?.code === 'ERR_INVALID_URL') {
-        throw new RejectedTapEvent('Invalid DID URL or document JSON: ' + cause.message, { cause })
+    for (let attempt = 1; ; attempt++) {
+      try {
+        return await super.resolveNoCheck(did)
+      } catch (cause) {
+        if (cause instanceof SyntaxError || cause instanceof URIError || cause?.code === 'ERR_INVALID_URL') {
+          throw new RejectedTapEvent('Invalid DID URL or document JSON: ' + cause.message, { cause })
+        }
+        // A body read can fail after fetch has already returned headers.
+        const requestFailed = cause instanceof DidRequestError || cause instanceof TypeError ||
+          cause?.name === 'AbortError' || cause?.name === 'TimeoutError'
+        if (!did.startsWith('did:web:') || !requestFailed) throw cause
+        if (attempt === webAttempts) {
+          throw new RejectedTapEvent('did:web unresolved after ' + attempt + ' attempts: ' + cause.message, { cause })
+        }
+        await delay(250 * attempt)
       }
-      throw cause
     }
   }
 
@@ -147,13 +175,15 @@ export function handleTapEvent({ db, subscription, addRepos, logger = console })
         }
       }
     } catch (error) {
-      // Accept only explicit data errors. I/O, DB errors and unexpected
-      // exceptions escape without an ack, so Tap can redeliver on reconnect.
-      if (!(error instanceof RejectedTapEvent || error instanceof LexValidationError ||
+      // Class 22 is a data exception. A missing required field or a failed
+      // CHECK is row-local. Unique/FK conflicts may clear on replay.
+      const code = typeof error?.code === 'string' && error.code
+      const invalidRow = code && (/^22[A-Z0-9]{3}$/.test(code) || code === '23502' || code === '23514')
+      if (!(invalidRow || error instanceof RejectedTapEvent || error instanceof LexValidationError ||
         error instanceof DidNotFoundError || error instanceof PoorlyFormattedDidDocumentError ||
         error instanceof PoorlyFormattedDidError || error instanceof UnsupportedDidMethodError ||
         error instanceof UnsupportedDidWebPathError)) throw error
-      logger.warn('Tap event rejected', { ...context, reason: error.message })
+      logger.warn('Tap event rejected', { ...context, reason: error.message, ...(invalidRow && { sqlState: code }) })
       await ack()
       return
     }
