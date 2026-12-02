@@ -57,6 +57,15 @@ API 検証は一意な A/B を作成し、両者の Tap が `active` かつ AppV
 
 AppView は同一コミットの workspace 依存を `pnpm deploy` で同梱します。API は上流と同じ `BskyAppView.create()` と署名鍵を使い、受け付けるラベラー DID だけを絞ります。dataplane の JSON RPC でヘルスを確認し、Tap レコードと集計は同じ DB トランザクションで確定します。Tap ingest は `processAll()` を待ってから ack し、再送は CID と既存インデックスで処理します。購読 worker の進捗は `scripts/compose logs ingest labels` で確認できます。ラベルは同じ発行元・URI・CID・値の最新状態を保存し、seq とラベルを一緒にコミットします。
 
-Ozone UI の starter pack 表示は公式 OG カードの画像を生成せず、ローカル social-app にリンクします。OAuth、ハンドル解決、PLC とアプリへのリンクはローカル URL をビルド時に埋め込みます。上流 UI にある手動遷移のリンクは、アカウントやレコードが含む外部 URL、外部サービスのヘルプ／設定リンクです。隔離内ではいずれも到達できません。
+Ozone UI の starter pack 表示は公式 OG カードの画像を生成せず、ローカル social-app にリンクします。OAuth、ハンドル解決、PLC、アプリへのリンク、パスワード画面の初期 PDS URL にローカル設定を使います。
+
+上流 UI に残る手動遷移を以下に示します。アカウントや投稿から渡された URL も明示的なクリックで遷移します。
+
+| 項目 | 参照先とコード |
+|---|---|
+| ガイドライン | bsky.social。`components/shell/ConfigurationFlow.tsx:437`、`components/config/Labeler.tsx:232` |
+| DID 履歴の外部ビューア | web.plc.directory。`components/repositories/DidHistory.tsx:28` |
+| プロフィール外部リンク | go.bsky.app のリダイレクト。`components/common/profileLinks/ProfileLinks.tsx:44` |
+| 翻訳リンク | translate.google.com。`lib/locale/helpers.ts:92` |
 
 停止は `scripts/compose --profile moderation --profile ozone-ui --profile social-app down` で行います。名前付き volume は維持されます。試験データごと新しく作り直す場合は、保持が必要なデータをバックアップしてから、専用の空 volume から同じ手順を実行します。秘密、DB、CA 鍵、スクリーンショットや認証情報を含むログは公開リポジトリに置かないでください。
