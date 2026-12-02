@@ -6,6 +6,7 @@ cache=${SUNABA_BUILD_CACHE:-$HOME/.cache/sunaba-build}
 app_rev=675396f349891c9a153a0046d35c86ec7032bc82
 relay_rev=c6fa5eee6ba5edfd8f07f6e99ae9b27f39071a65
 plc_rev=9137bfec3c34d5003e35d26cabb7bb172610f2d8
+social_rev=4809a361bf0ac0e6e70826df4d27cf97370f55d7
 ozone_rev=65d152e10eee2341fb76d7731590e57b38d8bed1
 mkdir -p "$cache"
 context=$(mktemp -d "$cache/context.XXXXXXXX")
@@ -59,5 +60,25 @@ case "${1:-core}" in
       --build-arg "NEXT_PUBLIC_OZONE_PUBLIC_URL=https://mod.oauth-local.sunaba.network" \
       "$context/ozone"
     ;;
-  *) echo "usage: $0 [core|appview|ozone]" >&2; exit 2 ;;
+  social-app)
+    source env/local.env
+    [[ ${OZONE_DID:-} =~ ^did:plc:[a-z2-7]{24}$ ]] || { echo 'Run scripts/setup-ozone first' >&2; exit 1; }
+    checkout social-app https://github.com/ikuradon/sunaba-social-app.git "$social_rev"
+    docker build --label "org.opencontainers.image.revision=$social_rev" -t sunaba-social-app:local \
+      --build-arg EXPO_PUBLIC_ENV=production \
+      --build-arg "EXPO_PUBLIC_SERVICE_URL=https://pds.$SUNABA_DOMAIN" \
+      --build-arg "EXPO_PUBLIC_APPVIEW_URL=https://api.$SUNABA_DOMAIN" \
+      --build-arg "EXPO_PUBLIC_BLUESKY_PROXY_DID=did:web:api.$SUNABA_DOMAIN" \
+      --build-arg "EXPO_PUBLIC_PLC_URL=https://plc.$SUNABA_DOMAIN" \
+      --build-arg "EXPO_PUBLIC_APP_URL=https://app.$SUNABA_DOMAIN" \
+      --build-arg "EXPO_PUBLIC_EMBED_URL=https://embed.$SUNABA_DOMAIN" \
+      --build-arg "EXPO_PUBLIC_CDN_URL=https://cdn.$SUNABA_DOMAIN" \
+      --build-arg "EXPO_PUBLIC_MOD_PROXY_DID=$OZONE_DID" \
+      --build-arg "EXPO_PUBLIC_CHAT_PROXY_DID=did:web:chat.disabled.$SUNABA_DOMAIN" \
+      --build-arg "EXPO_PUBLIC_CHAT_URL=https://chat.disabled.$SUNABA_DOMAIN" \
+      --build-arg "EXPO_PUBLIC_OGCARD_URL=https://ogcard.$SUNABA_DOMAIN" \
+      --build-arg "EXPO_PUBLIC_DEFAULT_FEEDS_DID=did:web:feeds.$SUNABA_DOMAIN" \
+      "$context/social-app"
+    ;;
+  *) echo "usage: $0 [core|appview|ozone|social-app]" >&2; exit 2 ;;
 esac

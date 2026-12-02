@@ -26,11 +26,11 @@ http:
       tls: {}
     embed:
       rule: 'Host(`embed.{{ env "SUNABA_DOMAIN" }}`)'
-      service: embed
+      service: social-app
       tls: {}
     app:
       rule: 'Host(`app.{{ env "SUNABA_DOMAIN" }}`)'
-      service: app
+      service: social-app
       tls: {}
     mod:
       rule: 'Host(`mod.oauth-local.sunaba.network`)'
@@ -61,11 +61,7 @@ http:
       loadBalancer:
         servers:
           - url: http://api:3000
-    embed:
-      loadBalancer:
-        servers:
-          - url: http://social-app:8100
-    app:
+    social-app:
       loadBalancer:
         servers:
           - url: http://social-app:8100

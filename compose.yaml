@@ -271,8 +271,25 @@ services:
     pull_policy: never
     environment:
       ATP_APPVIEW_HOST: https://api.${SUNABA_DOMAIN}
+      APP_ORIGIN: https://app.${SUNABA_DOMAIN}
+      EMBED_ORIGIN: https://embed.${SUNABA_DOMAIN}
+      BSKY_CANONICAL_INSTANCE: "false"
+      ROBOTS_DISALLOW_ALL: "true"
       SSL_CERT_FILE: /ca-bundle.pem
     volumes: [./certs/ca-bundle.pem:/ca-bundle.pem:ro]
+    healthcheck:
+      test:
+        - CMD
+        - bash
+        - -ec
+        - >-
+          exec 3<>/dev/tcp/127.0.0.1/8100;
+          printf 'GET /_health HTTP/1.0\r\n\r\n' >&3;
+          read -r -u 3 version status rest;
+          [[ "$$status" == 200 ]]
+      interval: 5s
+      timeout: 4s
+      retries: 20
   ops:
     <<: *appview
     profiles: [ops]
