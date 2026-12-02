@@ -91,12 +91,16 @@ services:
       traefik.enable: "true"
       traefik.docker.network: traefik_network
       traefik.http.services.sunaba-staging-pds.loadbalancer.server.port: "3000"
-      traefik.http.routers.sunaba-staging-pds.rule: "Host(`pds.staging.sunaba.network`) || HostRegexp(`^[a-z0-9-]+[.]pds[.]staging[.]sunaba[.]network$`)"
+      traefik.http.routers.sunaba-staging-pds.rule: "Host(`pds.staging.sunaba.network`)"
       traefik.http.routers.sunaba-staging-pds.entrypoints: "websecure"
       traefik.http.routers.sunaba-staging-pds.service: "sunaba-staging-pds"
       traefik.http.routers.sunaba-staging-pds.tls.certresolver: "resolver"
       traefik.http.routers.sunaba-staging-pds.tls.domains[0].main: "pds.staging.sunaba.network"
-      traefik.http.routers.sunaba-staging-pds.tls.domains[0].sans: "*.pds.staging.sunaba.network"
+      traefik.http.routers.sunaba-staging-pds-handles.rule: "HostRegexp(`^[a-z0-9-]+[.]pds[.]staging[.]sunaba[.]network$`)"
+      traefik.http.routers.sunaba-staging-pds-handles.entrypoints: "websecure"
+      traefik.http.routers.sunaba-staging-pds-handles.service: "sunaba-staging-pds"
+      traefik.http.routers.sunaba-staging-pds-handles.tls.certresolver: "resolver"
+      traefik.http.routers.sunaba-staging-pds-handles.tls.domains[0].main: "*.pds.staging.sunaba.network"
     mem_limit: 1g
     image: ${STAGING_PDS_IMAGE:?load env/staging-core.env}
     pull_policy: never

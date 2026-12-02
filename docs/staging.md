@@ -42,7 +42,7 @@ Cloudflare の DNS レコードはオーナーが設定します。いずれも 
 
 `pds`、`plc`、`relay`、`api`、`cdn`、`mod`、`app`、`embed` は staging 配下の名前です。起動前にそれらと `check.pds.staging.sunaba.network` が suwako に解決することを確認します。apex に対応するアプリのルーターはありません。
 
-共有 Traefik の Docker provider、`websecure`、`resolver`（Cloudflare DNS-01）、`traefik_network` を使用します。PDS ルーターが `pds.staging.sunaba.network` と `*.pds.staging.sunaba.network` の証明書を要求し、ハンドルを HTTPS の `/.well-known/atproto-did` で検証します。DNS-01 は `_acme-challenge` の CNAME をたどり、既存の `coder.gsn.im` と `at.socl.is` と同様に、一時 TXT を `gsn.im` ゾーンの `suwako.srvr.gsn.im` に作成します。ポートのホスト公開はありません。DB、Tap、ingest、dataplane、bsync、labels、ops は staging の bridge だけに接続します。公開 relay ルーターはヘルス、firehose、Tap が使う `listRepos` を公開し、PDS 登録は bridge 内から管理 API を使います。
+共有 Traefik の Docker provider、`websecure`、`resolver`（Cloudflare DNS-01）、`traefik_network` を使用します。PDS 本体の `pds.staging.sunaba.network` とハンドル用の `*.pds.staging.sunaba.network` は、別のルーターで証明書を 1 枚ずつ要求します。両方の DNS-01 が同じ `_acme-challenge.pds.staging.sunaba.network` を使うため、初回は PDS 本体の証明書を確認してからワイルドカードのルーターを有効にします。ハンドルは HTTPS の `/.well-known/atproto-did` で検証します。DNS-01 は `_acme-challenge` の CNAME をたどり、既存の `coder.gsn.im` と `at.socl.is` と同様に、一時 TXT を `gsn.im` ゾーンの `suwako.srvr.gsn.im` に作成します。ポートのホスト公開はありません。DB、Tap、ingest、dataplane、bsync、labels、ops は staging の bridge だけに接続します。公開 relay ルーターはヘルス、firehose、Tap が使う `listRepos` を公開し、PDS 登録は bridge 内から管理 API を使います。
 
 PDS の crawler、Tap の upstream、PLC 参照は staging に固定します。登録する PDS は staging の 1 台で、relay の公開 requestCrawl は無効です。PDS が staging relay に送る自動 requestCrawl は HTTP 404 となる構成です。通常の DNS と公開 HTTPS を使う bridge には外向き通信経路があります。AppView と PDS の SSRF 保護を有効にし、公開 PDS は招待制にします。検証では staging 専用のアカウントと招待を使います。
 
@@ -68,10 +68,16 @@ PDS の crawler、Tap の upstream、PLC 参照は staging に固定します。
    cd /srv/compose/sunaba-staging
    scripts/init-staging
    scripts/staging-compose config --quiet
-   scripts/staging-compose up -d --wait staging-plc staging-pds staging-relay
+   scripts/staging-compose up -d --wait staging-plc staging-relay
    curl -fsS https://plc.staging.sunaba.network/_health
-   curl -fsS https://pds.staging.sunaba.network/xrpc/_health
    curl -fsS https://relay.staging.sunaba.network/xrpc/_health
+   pds_only=$(mktemp -p . compose.staging-pds.XXXXXXXX.yaml)
+   sed '/traefik\.http\.routers\.sunaba-staging-pds-handles\./d' compose.staging.yaml > "$pds_only"
+   docker compose -p sunaba-staging -f "$pds_only" --env-file env/staging.env --env-file env/staging-core.env \
+     up -d --wait --no-deps staging-pds
+   curl -fsS https://pds.staging.sunaba.network/xrpc/_health
+   scripts/staging-compose up -d --wait --no-deps staging-pds
+   rm -- "$pds_only"
    # 登録前は 404 でもよい。TLS の検証は必須。
    curl -sS -o /dev/null https://moderator.pds.staging.sunaba.network/.well-known/atproto-did
    scripts/staging-compose run --rm -T --no-deps ops node -e 'fetch("https://plc.staging.sunaba.network/_health").then(r=>{if(!r.ok)process.exitCode=1})'
