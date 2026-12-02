@@ -74,6 +74,12 @@ for (const actor of [a, b]) {
 const ref = ({ uri, cid }) => ({ uri, cid })
 const follow = await createRecord(b, 'app.bsky.graph.follow', { subject: a.did })
 const post = await createRecord(a, 'app.bsky.feed.post', { text: 'Sunaba ' + tag })
+// Tap preserves repo-local order. A's parent must be indexed before B replies
+// so the AppView can find its ancestor when generating the reply notification.
+await until('A parent post indexed', async () => {
+  const result = await xrpc(api, 'app.bsky.feed.getPosts', { uris: post.uri })
+  return result.posts.some(item => item.uri === post.uri && item.cid === post.cid)
+})
 const reply = await createRecord(b, 'app.bsky.feed.post', {
   text: 'Sunaba reply ' + tag, reply: { parent: ref(post), root: ref(post) },
 })
@@ -152,9 +158,32 @@ try {
   })
   const storedForeign = await appDb.db.selectFrom('label').select('src').where('src', '=', foreign).execute()
   assert.equal(storedForeign.length, 0)
-  const directlyRequested = await playback(api, foreign)
-  assert(!directlyRequested.some(label => label.src === foreign))
-  evidence.foreignLabel = { issuer: foreign, ozoneStreamSeq: row.id, storedInAppView: storedForeign.length, requestedLabels: directlyRequested }
+  evidence.foreignLabel = { issuer: foreign, ozoneStreamSeq: row.id, storedInAppView: storedForeign.length }
+
+  // Independently exercise the AppView API allowlist with a row already indexed.
+  // A direct dataplane request is the positive control for this exact row.
+  const fixture = { src: foreign, uri: post.uri, cid: post.cid, val: 'api-only-test', cts: new Date().toISOString() }
+  await appDb.db.insertInto('label').values({ ...fixture, neg: false, exp: null }).execute()
+  try {
+    const dataplane = await fetch('http://dataplane:3000/bsky.Service/GetLabels', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'connect-protocol-version': '1' },
+      body: JSON.stringify({ issuers: [foreign], subjects: [post.uri] }),
+      signal: AbortSignal.timeout(7000),
+    })
+    assert.equal(dataplane.status, 200)
+    const { labels } = await dataplane.json()
+    const decoded = labels.map(data => JSON.parse(Buffer.from(data, 'base64').toString()))
+    assert(decoded.some(label => label.src === foreign && label.uri === post.uri && label.val === fixture.val))
+    const requestedLabels = await playback(api, foreign)
+    const mixedLabels = await playback(api, foreign + ', ' + issuer)
+    assert(!requestedLabels.some(label => label.src === foreign))
+    assert(!mixedLabels.some(label => label.src === foreign))
+    assert(mixedLabels.some(label => label.src === issuer))
+    evidence.apiIssuerFilter = { issuer: foreign, dataplane: decoded, requestedLabels, mixedLabels }
+  } finally {
+    await appDb.db.deleteFrom('label').where(eb => eb.and(fixture)).execute()
+  }
   await emit([], positive)
   evidence.revokedLabels = await until('Ozone label negation', async () => {
     const labels = await playback(pds, issuer)
