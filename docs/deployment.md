@@ -9,7 +9,7 @@
 | PDS とハンドル | `pds.sunaba.test` と `*.pds.sunaba.test` | `pds.staging.sunaba.network` と `*.pds.staging.sunaba.network` |
 | 各サービス | `app/relay/api/cdn/embed/mod/plc.sunaba.test` | `app/relay/api/cdn/embed/mod/plc.staging.sunaba.network`、DID 文書の service endpoint と PDS/Ozone 設定も同時変更 |
 | ACME・名前解決 | ローカル CA、CoreDNS、Traefik file provider | DNS を管理ドメインで設定し、Traefik で ACME を有効化 |
-| PLC | 自前のローカル PLC | 未決・推奨は staging 用の自前 PLC |
+| PLC | 自前のローカル PLC | staging 専用の自前 PLC を `plc.staging.sunaba.network` に置く。専用 Postgres と専用のバックアップを使用 |
 | サブネットと外向き制御 | 11.250.0.0/24 の単一 internal bridge | 公開風サブネットを廃止し、専用ネットワーク・送信先制御を環境に合わせて設計 |
 | イメージ | 固定 SHA/digest、ローカル Ozone DID と URL をビルドに注入 | 同じソース固定方式で環境ごとに再ビルドし、staging DID と URL を使用 |
 | PostgreSQL・PDS | ローカル volume と試験データ | staging 専用の別 DB、別鍵、別 CA/証明書 |
@@ -24,9 +24,14 @@
 | `PDS_MOD_SERVICE_URL` / `PDS_REPORT_SERVICE_URL` | `https://mod.sunaba.test` | `https://mod.staging.sunaba.network` | `https://mod.sunaba.network` |
 | `PDS_MOD_SERVICE_DID` / `PDS_REPORT_SERVICE_DID` | セットアップで作成したローカル Ozone の DID | staging 専用 Ozone の DID | `did:plc:hjhlwomi2kwyrss5w5i5l7xq` |
 | `PDS_CRAWLERS` | `https://relay.sunaba.test` | `https://relay.staging.sunaba.network` | `https://bsky.network,https://relay.sunaba.network` |
-| `PDS_DID_PLC_URL` | `https://plc.sunaba.test` | 未決。自前 PLC を採る場合は `https://plc.staging.sunaba.network` | `https://plc.directory` |
+| `PDS_DID_PLC_URL` | `https://plc.sunaba.test` | `https://plc.staging.sunaba.network` | `https://plc.directory` |
 
 本番の既定 AppView には公式を使い、モデレーションと通報は sunaba Ozone に送る構成です。staging は専用の認証情報・データで検証し、接続先を確定してから環境別の設定を作成します。
+
+### staging 専用 PLC の準備
+
+1. `plc.staging.sunaba.network` を staging の Traefik に向け、ACME 証明書を発行します。固定版 PLC イメージに staging 専用 Postgres DB と資格情報を渡し、初回マイグレーション後に `/_health` を確認します。PDS と認証・解決クライアントの PLC URL を上表の staging 値へ切り替えてから、staging 専用アカウントを作成します。
+2. PLC 専用 DB を定期的に別保管先へダンプし、PDS のスナップショットと同じ保管世代に紐付けます。別 DB へ復元し、代表の DID 文書と監査ログが一致することを確認します。コマンドは §3 の `example_plc` の例を使います。staging の PDS と初期セットアップは上表の PLC URL を使います。social-app の staging ビルドには `EXPO_PUBLIC_PLC_URL=https://plc.staging.sunaba.network` を渡します。
 
 ### ローカル専用の例外
 
