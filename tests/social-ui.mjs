@@ -46,9 +46,9 @@ async function until(message, check) {
   throw new Error(message, { cause })
 }
 
-async function pageFor(name, colorScheme = 'light') {
+async function pageFor(name, colorScheme = 'light', storageState) {
   const context = await browser.newContext({
-    locale: 'en-US', colorScheme, viewport: { width: 1360, height: 960 },
+    locale: 'en-US', colorScheme, storageState, viewport: { width: 1360, height: 960 },
     recordHar: { path: root + '/' + name + '.har', content: 'omit' },
   })
   await context.tracing.start({ screenshots: true, snapshots: true })
@@ -85,10 +85,45 @@ const profilePath = user => '/profile/' + user.handle
 const postPath = (user, uri) => profilePath(user) + '/post/' + uri.split('/').at(-1)
 const goto = (page, path) => page.goto(app + path, { waitUntil: 'domcontentloaded' })
 const bearer = user => 'Bearer ' + user.accessJwt
+const welcome = page => page.getByRole('dialog').filter({
+  has: page.getByRole('button', { name: 'Close welcome modal' }),
+})
+
+async function photographLoading(signedInPage, theme) {
+  // Reuse the session in a clean browser context, without the IndexedDB query cache.
+  const page = await pageFor('loading-' + theme, theme, await signedInPage.context().storageState())
+  // Hold one real request while the home loading indicator is visible.
+  const expectedColor = theme === 'dark' ? 'rgb(240, 160, 75)' : 'rgb(217, 130, 43)'
+  let preferenceRequests = 0
+  let capture
+  await page.route(pds + '/xrpc/app.bsky.actor.getPreferences', async route => {
+    // The first read restores age-assurance state before Home can render.
+    if (++preferenceRequests === 1) return route.continue()
+    capture ??= (async () => {
+      try {
+        await page.waitForFunction(color =>
+          [...document.querySelectorAll('[role="progressbar"] svg circle')]
+            .some(circle => getComputedStyle(circle).stroke === color &&
+              circle.getBoundingClientRect().height > 0), expectedColor, { timeout: 5000 })
+        await mark(page, 'loading-' + theme)
+        evidence.loadingColors ??= {}
+        evidence.loadingColors[theme] = expectedColor
+      } catch (error) {
+        failures.push({ phase, check: 'Home loading color (' + theme + ')', error: error.message })
+      }
+    })()
+    // Keep concurrent preference reads pending until the single screenshot is saved.
+    await capture
+    await route.continue()
+  })
+  await goto(page, '/')
+  await page.getByTestId('HomeScreen').waitFor()
+  assert(capture, 'No home preferences request to observe (' + theme + ')')
+}
 
 async function login(page, user) {
   await goto(page, '/')
-  await page.getByRole('button', { name: 'Sign in', exact: true }).first().click()
+  await welcome(page).getByRole('button', { name: 'Sign in', exact: true }).click()
   await page.getByTestId('loginUsernameInput').fill(user.handle)
   await page.getByTestId('loginPasswordInput').fill(user.password)
   const session = page.waitForResponse(response => response.request().method() === 'POST' &&
@@ -97,6 +132,85 @@ async function login(page, user) {
   const response = await session
   assert(response.ok(), 'Login HTTP ' + response.status())
   await page.getByText('New post', { exact: true }).first().waitFor()
+}
+
+async function brand(page, theme) {
+  await goto(page, '/')
+  const modal = welcome(page)
+  const close = modal.getByRole('button', { name: 'Close welcome modal' })
+  await modal.getByText(notice, { exact: true }).waitFor()
+  await mark(page, 'welcome-' + theme)
+  await close.click()
+  await close.waitFor({ state: 'hidden' })
+  const home = page.getByTestId('guestHome')
+  await home.getByText(notice, { exact: true }).waitFor()
+  await mark(page, 'brand-' + theme)
+}
+
+async function signup(page, prefix) {
+  await goto(page, '/')
+  await welcome(page).getByRole('button', { name: 'Create account', exact: true }).click()
+  const name = prefix + '-' + tag
+  const password = a.password
+  await page.getByTestId('emailInput').fill(name + '@example.test')
+  await page.getByTestId('passwordInput').fill(password)
+  await page.getByTestId('date').fill('1990-01-01')
+  await page.getByTestId('nextBtn').click()
+  const confirmEmail = page.getByText("It's correct", { exact: true })
+  const handle = page.getByTestId('handleInput')
+  await confirmEmail.or(handle).first().waitFor()
+  if (await confirmEmail.isVisible()) await confirmEmail.click()
+  await handle.fill(name)
+  const [response] = await Promise.all([
+    page.waitForResponse(response => response.request().method() === 'POST' &&
+      new URL(response.url()).pathname.endsWith('/com.atproto.server.createAccount')),
+    page.getByTestId('nextBtn').click(),
+  ])
+  assert(response.ok(), 'CreateAccount HTTP ' + response.status())
+  const account = await response.json()
+  await page.getByText('Give your profile a face', { exact: true }).waitFor()
+  return { ...account, password }
+}
+
+async function onlyFollowing(account) {
+  return until('Expected only Following in saved feeds', async () => {
+    const { preferences } = await rpc(pds, 'app.bsky.actor.getPreferences', { auth: bearer(account) })
+    const feeds = preferences.find(pref => pref.$type === 'app.bsky.actor.defs#savedFeedsPrefV2')?.items
+    assert.deepEqual(feeds?.map(({ type, value, pinned }) => ({ type, value, pinned })), [
+      { type: 'timeline', value: 'following', pinned: true },
+    ])
+    return feeds
+  })
+}
+
+async function completeOnboarding(page) {
+  await page.getByTestId('onboardingContinue').click()
+  await page.getByTestId('onboardingInterests').getByRole('checkbox').first().click()
+  await page.getByTestId('onboardingContinue').click()
+  const suggestions = page.getByText('Suggested for you', { exact: true })
+  await suggestions.waitFor()
+  const next = page.getByRole('button', { name: /^(Skip|Continue) to next step$/ })
+  await next.first().click()
+  await suggestions.waitFor({ state: 'hidden' })
+  const starterPacks = page.getByText('Find people to follow', { exact: true })
+  const finish = page.getByTestId('onboardingFinish')
+  await starterPacks.or(finish).first().waitFor()
+  if (await starterPacks.isVisible()) {
+    await next.first().click()
+    await starterPacks.waitFor({ state: 'hidden' })
+  }
+  await finish.click()
+  await finish.click()
+  await page.getByRole('button', { name: 'Complete onboarding and start using your account' }).click()
+  await finish.waitFor({ state: 'hidden' })
+}
+
+async function verifyNewHome(page, contextName, screenshot) {
+  await page.getByText('New post', { exact: true }).first().waitFor()
+  await page.getByText('Following', { exact: true }).first().waitFor()
+  await until('New account timeline not loaded', () => requests.some(item =>
+    item.name === contextName && item.path.endsWith('/app.bsky.feed.getTimeline') && item.status === 200))
+  await mark(page, screenshot)
 }
 
 async function publish(page, text) {
@@ -152,13 +266,14 @@ try {
 
   phase = 'guest'
   const guest = await pageFor('guest')
-  await goto(guest, '/')
-  await guest.getByText(notice, { exact: true }).first().waitFor()
+  await brand(guest, 'light')
   evidence.brand = await guest.evaluate(() => ({
     canonical: document.querySelector('link[rel="canonical"]')?.href,
     ogImage: document.querySelector('meta[property="og:image"]')?.content,
     favicon: document.querySelector('link[rel="icon"]')?.href,
     manifest: document.querySelector('link[rel="manifest"]')?.href ?? null,
+    bundle: [...document.scripts].map(script => script.src)
+      .find(src => /\/index-[^/]+\.js$/.test(src)),
   }))
   assert.equal(new URL(evidence.brand.canonical).href, app + '/')
   for (const asset of [evidence.brand.ogImage, evidence.brand.favicon]) {
@@ -167,18 +282,39 @@ try {
     assert.equal(response.status(), 200)
     assert.match(response.headers()['content-type'], /^image\//)
   }
-  await mark(guest, 'brand-light')
+  const manifestUrl = new URL(evidence.brand.manifest)
+  assert.equal(manifestUrl.origin, app)
+  const manifestResponse = await guest.request.get(manifestUrl.href, { maxRedirects: 0 })
+  assert.equal(manifestResponse.status(), 200)
+  assert.match(manifestResponse.headers()['content-type'], /application\/json/)
+  const manifest = await manifestResponse.json()
+  assert.equal(manifest.name, 'sunaba')
+  assert.equal(manifest.theme_color, '#D9822B')
+  for (const icon of manifest.icons) {
+    const iconUrl = new URL(icon.src, manifestUrl)
+    assert.equal(iconUrl.origin, app)
+    const response = await guest.request.get(iconUrl.href, { maxRedirects: 0 })
+    assert.equal(response.status(), 200)
+    assert.match(response.headers()['content-type'], /^image\//)
+  }
+  const bundleUrl = new URL(evidence.brand.bundle)
+  assert.equal(bundleUrl.origin, app)
+  const bundle = await guest.request.get(bundleUrl.href, { maxRedirects: 0 })
+  assert.equal(bundle.status(), 200)
+  assert.doesNotMatch(await bundle.text(), /^\s*\/\/[#@]\s*sourceMappingURL=/m)
+  const map = await guest.request.get(bundleUrl.href + '.map', { maxRedirects: 0 })
+  assert.equal(map.status(), 404)
+  evidence.brand.manifestData = manifest
+  evidence.brand.sourceMapStatus = map.status()
   const dark = await pageFor('guest-dark', 'dark')
-  await goto(dark, '/')
-  await dark.getByText(notice, { exact: true }).first().waitFor()
-  await mark(dark, 'brand-dark')
+  await brand(dark, 'dark')
   phase = 'guest-post'
   await goto(guest, postPath(a, negative.uri))
   await guest.getByText(negative.text, { exact: true }).first().waitFor()
 
   phase = 'login'
   const alice = await pageFor('A')
-  const bob = await pageFor('B')
+  const bob = await pageFor('B', 'dark')
   await login(alice, a)
   await login(bob, b)
   phase = 'signed-in'
@@ -218,6 +354,7 @@ try {
     const timeline = await rpc(pds, 'app.bsky.feed.getTimeline', { auth: bearer(b) })
     return timeline.feed.some(item => item.post.uri === post.uri) && timeline
   })
+  assert.equal(evidence.timeline.cursor, undefined, 'Expected a one-page timeline')
   evidence.unread = await rpc(pds, 'app.bsky.notification.getUnreadCount', { auth: bearer(a) })
 
   phase = 'reloaded'
@@ -293,6 +430,54 @@ try {
   await mark(bob, 'label-revoked')
   evidence.moderationComplete = true
 
+  phase = 'onboarding'
+  const newcomer = await pageFor('onboarding')
+  try {
+    const account = await signup(newcomer, 'onboard')
+    evidence.onboarding = { did: account.did, handle: account.handle, initialFeeds: await onlyFollowing(account) }
+    await completeOnboarding(newcomer)
+    await verifyNewHome(newcomer, 'onboarding', 'onboarding-home')
+    evidence.onboarding.completedFeeds = await onlyFollowing(account)
+    const { records } = await rpc(pds, 'com.atproto.repo.listRecords', {
+      params: { repo: account.did, collection: 'app.bsky.graph.follow' },
+    })
+    assert.equal(records.length, 0)
+    evidence.onboarding.followCount = records.length
+  } catch (error) {
+    failures.push({ phase, check: 'New account onboarding', error: error.message })
+    await mark(newcomer, 'failed-onboarding')
+  }
+
+  phase = 'onboarding-interrupted'
+  const interrupted = await pageFor('onboarding-interrupted')
+  try {
+    const account = await signup(interrupted, 'paused')
+    evidence.interruptedOnboarding = {
+      did: account.did, handle: account.handle, initialFeeds: await onlyFollowing(account),
+    }
+    await mark(interrupted, 'onboarding-interrupted')
+    await interrupted.close()
+    const returning = await pageFor('onboarding-return')
+    try {
+      await login(returning, account)
+      await verifyNewHome(returning, 'onboarding-return', 'onboarding-return-home')
+      evidence.interruptedOnboarding.returnedFeeds = await onlyFollowing(account)
+    } catch (error) {
+      await mark(returning, 'failed-onboarding-return')
+      throw error
+    }
+  } catch (error) {
+    failures.push({ phase, check: 'Interrupted onboarding and login', error: error.message })
+    if (!interrupted.isClosed()) await mark(interrupted, 'failed-onboarding-interrupted')
+  }
+
+  phase = 'loading'
+  await photographLoading(alice, 'light')
+  await photographLoading(bob, 'dark')
+
+  const discoverRequests = requests.filter(item => item.path.endsWith('/app.bsky.feed.getFeed'))
+  evidence.discoverRequests = discoverRequests
+  if (discoverRequests.length) failures.push({ phase, check: 'No Discover fallback', error: 'Unexpected getFeed requests' })
   evidence.uiComplete = failures.length === 0
 } catch (error) {
   console.error('Failed phase', phase, error.message.replaceAll(a.password, '[redacted]').replaceAll(b.password, '[redacted]'))

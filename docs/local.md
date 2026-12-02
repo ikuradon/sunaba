@@ -84,7 +84,7 @@ scripts/verify-ozone-ui
 
 ブラウザの要求先、認証済み XRPC、emitEvent の ID、AppView 上のラベルを `artifacts/ozone-ui.log` に保存します。
 
-social-app の UI テストは、上でビルドした Playwright イメージを使います。social-app 起動後に実行します。まず隔離を検査し、成人の生年月日を設定した試験用 A/B と保存済みラベラー購読を準備します。
+social-app の UI テストは、上でビルドした Playwright イメージを使います。social-app 起動後に実行します。まず隔離を検査し、成人の生年月日を設定した試験用 A/B と保存済みラベラー購読を準備します。新規アカウントはオンボーディング完了と、途中でページを閉じて別ブラウザセッションから再ログインする経路を検証します。両経路のホームと PDS に保存されたフィードを検査します。
 
 ```bash
 scripts/verify-social-ui
