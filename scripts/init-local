@@ -2,6 +2,11 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 umask 077
+system_ca=${SUNABA_SYSTEM_CA_FILE:-/etc/ssl/certs/ca-certificates.crt}
+if [[ ! -r "$system_ca" || ! -s "$system_ca" ]]; then
+  printf 'System CA bundle unavailable: %s; set SUNABA_SYSTEM_CA_FILE to a readable PEM bundle\n' "$system_ca" >&2
+  exit 1
+fi
 mkdir -p certs artifacts
 if [[ ! -e env/local.env ]]; then
   while IFS= read -r line; do
@@ -23,6 +28,6 @@ if ! openssl verify -CAfile certs/ca.pem -verify_hostname mod.oauth-local.sunaba
   openssl x509 -req -in certs/tls.csr -CA certs/ca.pem -CAkey certs/ca.key \
     -CAcreateserial -days 360 -extfile certs/tls.ext -out certs/tls.pem
 fi
-cat /etc/ssl/certs/ca-certificates.crt certs/ca.pem > certs/ca-bundle.pem
+cat "$system_ca" certs/ca.pem > certs/ca-bundle.pem
 # The certificates are public. The signing and TLS private keys stay owner-readable.
 chmod 644 certs/{ca,ca-bundle,tls}.pem

@@ -14,6 +14,20 @@
 | イメージ | 固定 SHA/digest、ローカル Ozone DID と URL をビルドに注入 | 同じソース固定方式で環境ごとに再ビルドし、staging DID と URL を使用 |
 | PostgreSQL・PDS | ローカル volume と試験データ | staging 専用の別 DB、別鍵、別 CA/証明書 |
 
+### PDS の接続先
+
+| 設定 | local | staging 案 | 本番 sunaba.io |
+|---|---|---|---|
+| `PDS_BSKY_APP_VIEW_URL` | `https://api.sunaba.test` | `https://api.staging.sunaba.network` | `https://api.bsky.app` |
+| `PDS_BSKY_APP_VIEW_DID` | `did:web:api.sunaba.test` | `did:web:api.staging.sunaba.network` | `did:web:api.bsky.app` |
+| `PDS_BSKY_APP_VIEW_CDN_URL_PATTERN` | `https://cdn.sunaba.test/img/%s/plain/%s/%s` | `https://cdn.staging.sunaba.network/img/%s/plain/%s/%s`（CDN の検証後に設定） | 現行の公式 AppView 向け設定を維持。未設定の場合は未設定を維持 |
+| `PDS_MOD_SERVICE_URL` / `PDS_REPORT_SERVICE_URL` | `https://mod.sunaba.test` | `https://mod.staging.sunaba.network` | `https://mod.sunaba.network` |
+| `PDS_MOD_SERVICE_DID` / `PDS_REPORT_SERVICE_DID` | セットアップで作成したローカル Ozone の DID | staging 専用 Ozone の DID | `did:plc:hjhlwomi2kwyrss5w5i5l7xq` |
+| `PDS_CRAWLERS` | `https://relay.sunaba.test` | `https://relay.staging.sunaba.network` | `https://bsky.network,https://relay.sunaba.network` |
+| `PDS_DID_PLC_URL` | `https://plc.sunaba.test` | 未決。自前 PLC を採る場合は `https://plc.staging.sunaba.network` | `https://plc.directory` |
+
+本番の既定 AppView には公式を使い、モデレーションと通報は sunaba Ozone に送る構成です。staging は専用の認証情報・データで検証し、接続先を確定してから環境別の設定を作成します。
+
 ### ローカル専用の例外
 
 上流ソースの行番号は固定済みリビジョンに対するものです。以下の例外は隔離構成に限ります。staging・本番の設定見本には含めず、staging 移行時に解除して再検証します。
@@ -41,13 +55,75 @@
 
 ## 3. 本番切替の順番と判断基準
 
-1. 現行の DNS TTL、コンテナ digest、設定、Traefik 経路、PLC 文書を記録します。PDS の SQLite・repo・blob、Postgres から一貫性のあるバックアップを取り、Ozone の秘密鍵と rotation key は既存の安全な保管場所で照合します。復元を staging で練習し、バックアップと復元時点の許容差を決めます。
-2. 新環境の PLC 解決・DB 接続を確認し、relay、Tap、bsync、AppView を起動します。relay の公開ホストは `relay.sunaba.network` です。PDS を管理経路で登録し、relay の active、Tap cursor、プロフィール・投稿・フォロー・返信・いいね・通知を確認します。
-3. Ozone を既存 DID・鍵・DB で起動します。既存 issuer とラベル定義の一致、OAuth ログイン、付与・解除、AppView と social-app が sunaba Ozone のみを用いることを確認します。PDS の既定 AppView は公式を維持し、両 crawler の設定と連続した同期を確認します。
-4. API、CDN、埋め込み、social-app の順に経路を切り替え、HTTP/WS エラー、データの欠落、購読遅延を監視します。DID の解決や認証、ラベル、既存ハイブリッド経路のいずれかに不整合があれば次の切替を保留します。
+以下のコマンドはレビュー用の雛形です。ホスト名、パス、DB 名、サービス名はダミーです。実行前に環境の構成と保管先に合わせ、メンテナンス時間・判断閾値・ロールバック担当を決めます。
+
+1. **現行状態を保存し、復元を練習する。** DNS の A/AAAA/CNAME と TTL、PDS の上記環境変数、Traefik の経路、全イメージの digest、PLC / Ozone の公開文書を記録します。書き込み・マイグレーションを止めたチェックポイントで PDS データ一式（アカウント、シーケンサー、各 actor repo、鍵や blob への参照を含む）と Postgres を別保管先へバックアップします。S3 の blob はバケットのバージョンまたはスナップショットを記録します。
+
+   ```bash
+   set -e
+   umask 077
+   backup=/backup/example-release
+   mkdir -p "$backup"
+   docker compose --env-file ./example-current.env images --format json > "$backup/images.json"
+   dig +noall +answer api.example.invalid A
+   # ルーティング、env、DB から独立した Ozone 鍵の保管先は同じ版で保存する
+   pds_data=/srv/example/pds
+   sqlite3 -readonly "$pds_data/account.sqlite" ".backup '$backup/pds-account.sqlite'"
+   sqlite3 "$backup/pds-account.sqlite" 'PRAGMA quick_check;'
+   tar -C "$pds_data" -cpf "$backup/pds-data.tar" .
+   for db in example_plc example_relay example_tap example_appview example_bsync example_ozone; do
+     pg_dump --format=custom --dbname="service=$db" --file="$backup/$db.dump"
+     pg_restore --list "$backup/$db.dump" > "$backup/$db.list"
+   done
+   ```
+
+   本番 PDS が公式 PLC を使う場合は、PLC の dump は自前 DB が存在する環境でだけ行います。PDS のアーカイブと actor repo・blob を同期した状態で取得でき、別 DB への復元で代表 repo・Ozone の履歴を読めることが次へ進む条件です。Ozone の既存 DID と署名公開鍵も照合します。
+
+2. **切替前の経路で新基盤を検証する。** relay、Tap、bsync、AppView、Ozone を起動し、relay の管理経路から対象 PDS を登録します。PDS は公式 AppView の既定値と両 crawler を維持し、MOD/REPORT の URL・DID を上表と照合します。
+
+   ```bash
+   docker compose --env-file ./example-next.env up -d --wait relay tap bsync dataplane api ozone
+   curl -fsS --user admin --json '{"hostname":"pds.example.invalid"}' \
+     https://relay.example.invalid/admin/pds/requestCrawl
+   curl -fsS --user admin https://relay.example.invalid/admin/pds/list
+   curl -fsS --get --data-urlencode 'actor=did:plc:aaaaaaaaaaaaaaaaaaaaaaaa' \
+     https://api.example.invalid/xrpc/app.bsky.actor.getProfile
+   ```
+
+   relay が対象 PDS を購読中で、Tap の cursor と AppView の反映を継続して観測できたら次へ進みます。投稿・フォロー・返信・いいね・通知、Ozone OAuth、ラベル付与と解除、異なる発行者の除外を代表アカウントで確認します。いずれかが失敗したら公開切替を保留します。
+
+3. **公開経路を段階切替する。** 管理対象の DNS と Traefik の変更を API、CDN、埋め込み、アプリの順で適用し、各段階で対象プロキシを読み替えます。PDS の移行が必要な場合は上表を確認した環境変数で PDS を再作成します。
+
+   ```bash
+   docker compose --env-file ./example-next.env up -d --wait --force-recreate traefik
+   docker compose --env-file ./example-next.env up -d --wait --force-recreate pds
+   curl -fsS https://api.example.invalid/xrpc/_health
+   dig +noall +answer api.example.invalid A
+   docker compose --env-file ./example-next.env logs --since 10m relay tap ingest labels
+   ```
+
+   例として、各段階で 10 分間、HTTP 5xx が 1% 未満、代表投稿の反映遅延が 30 秒以内、購読 cursor が継続して進むことを次段階の目安にします。サンプルが少なければ synthetic check を追加します。決めた閾値を超え続ける、既存アカウントの DID や公式 AppView への経路が崩れる、またはラベルの発行元・認証・データ整合性が変わる場合は切替を止め、復旧へ進みます。
 
 ## 4. 戻し方
 
-1. 新環境への経路切替を止め、Traefik と DNS を記録済みの値へ戻します。PDS の公開鍵・PLC 文書と Ozone DID は切替前の状態と照合し、公開した PLC 操作をファイルの上書きで巻き戻さないようにします。
-2. crawler、Ozone と AppView の設定を記録済みの構成へ戻します。新環境での書き込みがあれば、repo、blob、モデレーション記録を先に退避し、復元対象と継続利用する記録を決定します。
-3. DB migration が互換性を壊している場合はスナップショットを別 DB に復元して整合性を検証し、旧コンテナから参照を切り替えます。relay の再接続、Tap/AppView cursor、PDS 既定の公式 AppView と両 crawler、Ozone でのラベル付与・解除を確認します。
+1. **新しい書き込みを先に保全する。** 切替中に作られた repo、blob、Ozone 記録を退避し、復元後に残す書き込みと反映方法を確認します。公開済みの PLC 操作はバックアップファイルで巻き戻さず、公開 DID 文書・鍵の整合を確認します。
+2. **経路と既存サービスを戻す。** 旧 Compose と digest、環境変数、Traefik 設定を復元して再作成し、管理経路で旧 DNS の宛先と TTL を戻します。PDS の `PDS_CRAWLERS`、公式 AppView と sunaba Ozone の URL/DID は切替前に記録した値で再作成します。新規 relay だけを停止する場合、対象 PDS の新規 relay 側での購読を止め、既存 relay の購読は維持します。
+
+   ```bash
+   docker compose -f ./example-saved.compose.yaml --env-file ./example-saved.env up -d --wait --force-recreate pds traefik
+   # 新規 relay で登録した PDS だけを対象にする
+   curl -fsS --user admin -X POST 'https://new-relay.example.invalid/admin/pds/block?host=pds.example.invalid'
+   dig +noall +answer api.example.invalid A
+   ```
+
+3. **DB と鍵を切替前の組み合わせに戻す。** 新マイグレーションで互換性が失われた場合は既存 DB を保存したまま、別 DB にバックアップを復元します。Ozone DID を維持し、切替前の署名鍵と復元 DB のペアを旧サービスに設定します。PDS データも互換性に問題がある場合は、退避した書き込みの処理方針を確定した上で停止中に別 volume へアーカイブを復元してから切り替えます。
+
+   ```bash
+   createdb --maintenance-db='service=example_admin' example_ozone_restored
+   pg_restore --exit-on-error --no-owner --dbname='service=example_ozone_restored' /backup/example-release/example_ozone.dump
+   # example-saved.env に復元先 OZONE_DB_POSTGRES_URL と既存 Ozone 鍵を設定
+   docker compose -f ./example-saved.compose.yaml --env-file ./example-saved.env up -d --wait --force-recreate ozone
+   curl -fsS https://mod.example.invalid/.well-known/ozone-metadata.json
+   ```
+
+   旧環境の DID、公式 AppView の既定経路、crawler、relay/Tap の進捗、Ozone での付与・解除が正常で、退避した書き込みの照合も終えたら復旧完了とします。
