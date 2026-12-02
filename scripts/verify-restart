@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+umask 077
+test -s artifacts/api-evidence.json
+compose() { scripts/compose --profile moderation "$@"; }
+trap 'compose start ingest labels >&2' EXIT
+compose stop ingest labels >&2
+compose run --rm -T --no-deps ops node verify-restart.mjs write \
+  < artifacts/api-evidence.json > artifacts/restart-input.json
+compose start ingest labels >&2
+trap - EXIT
+compose run --rm -T --no-deps ops node verify-restart.mjs check \
+  < artifacts/restart-input.json > artifacts/restart-evidence.json
+cat artifacts/restart-evidence.json

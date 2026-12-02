@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+mkdir -p artifacts
+umask 077
+scripts/verify-isolation > artifacts/isolation-api.log 2>&1
+scripts/compose run --rm -T --no-deps ops node verify.mjs > artifacts/api-evidence.json
+scripts/compose --profile moderation --profile ozone-ui ps > artifacts/compose-ps.log
+scripts/compose logs --no-color coredns > artifacts/dns.log
+echo 'API evidence saved in artifacts/api-evidence.json'
