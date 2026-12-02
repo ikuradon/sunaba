@@ -35,6 +35,9 @@
     },
     {
       "path": "../../packages/ws-client/tsconfig.build.json"
+    },
+    {
+      "path": "../../packages/lex/lex-schema/tsconfig.build.json"
     }
   ],
   "compilerOptions": {

@@ -15,6 +15,7 @@
     "@atproto/lex-json": "workspace:^",
     "@atproto/lex-cbor": "workspace:^",
     "@atproto/repo": "workspace:^",
-    "@atproto/ws-client": "workspace:^"
+    "@atproto/ws-client": "workspace:^",
+    "@atproto/lex-schema": "workspace:^"
   }
 }

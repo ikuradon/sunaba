@@ -12,7 +12,7 @@ const uri = new AtUri('at://did:plc:aaaaaaaaaaaaaaaaaaaaaaaa/app.bsky.feed.post/
 const record = { $type: uri.collection, text: 'sunaba smoke', createdAt: new Date().toISOString() }
 try {
   await db.migrateToLatestOrThrow()
-  const subscription = new RepoSubscription({ service: '', db, idResolver: new IdResolver({ plcUrl: process.env.PLC_URL }), backgroundConcurrency: 1 })
+  const subscription = new RepoSubscription({ service: '', db, idResolver: new IdResolver({ plcUrl: process.env.PLC_URL ?? 'https://plc.sunaba.test' }), backgroundConcurrency: 1 })
   const cid = await cidForCbor(encode(record))
   await subscription.indexingSvc.indexRecord(uri, cid, record, WriteOpAction.Create, record.createdAt, { disableNotifs: true })
   await subscription.background.processAll()
