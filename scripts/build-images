@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
+# Preserve read and execute permissions for non-root image users.
+umask 022
 cd "$(dirname "$0")/.."
 root=$PWD
 cache=${SUNABA_BUILD_CACHE:-$HOME/.cache/sunaba-build}
@@ -39,9 +41,9 @@ case "${1:-core}" in
     checkout atproto https://github.com/bluesky-social/atproto.git "$app_rev"
     service="$context/atproto/services/sunaba-appview"
     mkdir "$service"
-    cp appview/{package.json,tsconfig.json} "$service/"
+    install -m 0644 appview/{package.json,tsconfig.json} "$service/"
     mkdir "$context/atproto/sunaba-entrypoints"
-    cp appview/*.mjs "$context/atproto/sunaba-entrypoints/"
+    install -m 0644 appview/*.mjs "$context/atproto/sunaba-entrypoints/"
     cp "$context/atproto/services/bsky/api.ts" "$service/"
     patch --batch -d "$context/atproto" -p1 < appview/indexing.patch
     python3 scripts/prepare-appview.py "$context/atproto"

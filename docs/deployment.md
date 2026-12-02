@@ -35,12 +35,16 @@
 
 ### ローカル専用の例外
 
-上流ソースの行番号は固定済みリビジョンに対するものです。以下の例外は隔離構成に限ります。staging・本番の設定見本には含めず、staging 移行時に解除して再検証します。
+上流ソースの行番号は固定済みリビジョンに対するものです。以下の例外は隔離構成に限ります。staging 移行時に例外を解除して再検証します。staging・本番の設定例では AppView の例外を明示的に無効にします。
+
+```dotenv
+BSKY_DISABLE_SSRF_PROTECTION=false
+```
 
 | 例外 | 挙動と上流根拠 |
 |---|---|
 | `PDS_DISABLE_SSRF_PROTECTION=true` | Identity/OAuth 等に渡す safeFetch の SSRF 制限と、DID 文書から導出した転送先で使う proxy の制限を緩める。ローカルの .test が DNS の前に拒否されるため必要。atproto `packages/pds/src/context.ts:253–293, 583–606`、`packages/pds/src/pipethrough.ts:47–68`。 |
-| `BSKY_DISABLE_SSRF_PROTECTION=true` | AppView のアカウント解決と federated fetch を通常の fetch に変える。dataplane と ingest にもローカル URL 用の fetch を明示。atproto `packages/bsky/src/index.ts:94–99, 277–293`、`packages/internal/fetch-node/src/unicast.ts:156–169`。 |
+| `BSKY_DISABLE_SSRF_PROTECTION=true` | ローカルでは AppView、dataplane、ingest の ID 解決を通常の fetch に切り替える。AppView の federated fetch も同様。dataplane と ingest は `true` のときだけ例外を有効にし、既定では `safeFetchWrap` を使用する。atproto `packages/bsky/src/index.ts:94–99, 277–293`、`packages/internal/fetch-node/src/unicast.ts:156–169`。 |
 | `OZONE_DEV_MODE=true` | API と daemon の IdResolver が通常の fetch を使用。`packages/ozone/src/context.ts:143–147`、`daemon/context.ts:61–65`。 |
 | 同上 | PDS クライアント作成時の HTTPS 必須チェックが緩み、safePdsFetch が通常の fetch に変わる。レコード取得とモデレーションのビュー・アクションがこの経路を使用。`packages/ozone/src/mod-service/util.ts:73–94`、`mod-service/views.ts:397–406`、`mod-service/index.ts:1674–1680`。 |
 | 同上 | ユーザー設定取得の PDS クライアントと、blob diversion が有効な場合の blob 取得が通常の fetch に変わる。blob diversion はローカルで無効。`packages/ozone/src/api/moderation/getAccountPreferences.ts:7–26`、`daemon/blob-diverter.ts:26–40`。 |

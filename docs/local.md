@@ -23,7 +23,7 @@ test -z "$(docker volume ls -q --filter "label=com.docker.compose.project=$COMPO
 
 ## 起動順序
 
-1. 証明書と秘密を生成し、イメージを用意します。PDS は公式配布の OCI 版 `0.4.600`、内部の `@atproto/pds` は `0.6.0` です。参照するイメージの digest とソースのコミットは `compose.yaml` と `scripts/build-images` に固定されています。Docker の一時領域に余裕が必要です。ビルドスクリプトはキャッシュと一時ディレクトリを `~/.cache/sunaba-build/` に作ります。
+1. 証明書と秘密を生成し、イメージを用意します。PDS は公式配布の OCI 版 `0.4.600`、内部の `@atproto/pds` は `0.6.0` です。参照するイメージの digest とソースのコミットは `compose.yaml` と `scripts/build-images` に固定されています。Docker の一時領域に余裕が必要です。ビルドスクリプト内では umask を `022` に固定します。キャッシュと一時ディレクトリは `~/.cache/sunaba-build/` に作ります。
 
    ```bash
    scripts/init-local
@@ -48,7 +48,7 @@ test -z "$(docker volume ls -q --filter "label=com.docker.compose.project=$COMPO
    scripts/compose --profile moderation up -d --wait
    ```
 
-4. ローカル Ozone DID が確定した後に Ozone UI と social-app のイメージをビルドします。Ozone と social-app は同じ設定でビルドをやり直せます。`scripts/build-images social-app` は fork の固定コミットを取得し、`env/local.env` に保存された Ozone DID を含む公開ビルド引数で `sunaba-social-app:local` を作ります。Web listener は 8100 番です。
+4. ローカル Ozone DID が確定した後に Ozone UI と social-app のイメージをビルドします。Ozone と social-app は同じ設定でビルドをやり直せます。`scripts/build-images social-app` は fork の固定コミットを取得し、`env/local.env` に保存された Ozone DID を含む公開ビルド引数で `sunaba-social-app:local` を作ります。Web listener は 8100 番です。social-app の Web バンドル生成には約 8 GB のメモリを使います。
 
    ```bash
    scripts/build-images ozone
@@ -92,7 +92,9 @@ scripts/verify-social-ui
 
 スクリーンショット、ブラウザリクエスト、DNS ログ、Playwright trace・HAR・storageState は実行ごとの `artifacts/t3.*` に保存します。認証情報が含まれるため、実行ディレクトリごと共有対象から外してください。`embed.sunaba.test` は同じ bskyweb に接続します。専用の埋め込み配信サービス（embedr）は fork の Web イメージに含まれていません。
 
-AppView は同一コミットの workspace 依存を `pnpm deploy` で同梱します。API は上流と同じ `BskyAppView.create()` と署名鍵を使い、受け付けるラベラー DID だけを絞ります。dataplane の JSON RPC でヘルスを確認し、Tap レコードと集計は同じ DB トランザクションで確定します。Tap ingest は `processAll()` を待ってから ack し、再送は CID と既存インデックスで処理します。不正なレコードや status、DID が存在しないという確定応答は、イベント ID・DID・レコード URI・理由をログに残して ack します。DB 障害、通信エラー、解釈できない例外は未 ack のまま再試行します。有効なイベント ID を取得できないフレームも再試行扱いです。購読 worker の進捗は `scripts/compose logs ingest labels` で確認できます。ラベルは同じ発行元・URI・CID・値の最新状態を保存し、seq とラベルを一緒にコミットします。
+C4 の監査は `scripts/build-images` の `social_rev` と同じコミットの fork で行います。ソースは `scripts/sunaba-audit.sh`、local Web 成果物は `--env local --ozone-did "$OZONE_DID" --bundle DIR` を付けて監査します。ビルドステージから監査対象を取り出す手順は fork の文書を参照してください。[fork のビルド・監査手順](https://github.com/ikuradon/sunaba-social-app/blob/82b0b9042f5a0f1bd2be2bee29037cd34d23b320/docs/sunaba-build.md#audit)
+
+AppView は同一コミットの workspace 依存を `pnpm deploy` で同梱します。API は上流と同じ `BskyAppView.create()` と署名鍵を使い、受け付けるラベラー DID だけを絞ります。dataplane の JSON RPC でヘルスを確認し、Tap レコードと集計は同じ DB トランザクションで確定します。Tap ingest は `processAll()` を待ってから ack し、再送は CID と既存インデックスで処理します。不正なレコードや status、DID が存在しないという確定応答は、イベント ID・DID・レコード URI・理由をログに残して ack します。Postgres のデータ例外（SQLSTATE 22）と行の必須項目・CHECK 違反（23502・23514）も同様です。did:web の通信失敗は 1 回の処理で最大 3 回まで再試行し、解決できなければログを残して ack します。DB 障害、PLC への通信障害、解釈できない例外は未 ack のまま再試行します。ingest の `/health` は起動後の本文パース拒否の累計と連続件数を返し、連続 20 件ごとに error ログを出します。有効なイベント ID を取得できないフレームも再試行扱いです。購読 worker の進捗は `scripts/compose logs ingest labels` で確認できます。ラベルは同じ発行元・URI・CID・値の最新状態を保存し、seq とラベルを一緒にコミットします。
 
 Ozone UI の starter pack 表示は公式 OG カードの画像を生成せず、ローカル social-app にリンクします。OAuth、ハンドル解決、PLC、アプリへのリンク、パスワード画面の初期 PDS URL にローカル設定を使います。
 
