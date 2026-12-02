@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+umask 077
+mkdir -p certs artifacts
+if [[ ! -e env/local.env ]]; then
+  while IFS= read -r line; do
+    case "$line" in
+      *PASSWORD=|*SECRET=|*KEY=|*KEY_HEX=) printf '%s%s\n' "$line" "$(openssl rand -hex 32)" ;;
+      *) printf '%s\n' "$line" ;;
+    esac
+  done < env/local.env.example > env/local.env
+fi
+if [[ ! -s certs/tls.pem ]]; then
+  openssl req -x509 -newkey rsa:3072 -nodes -days 365 \
+    -subj '/CN=Sunaba local CA' -addext 'basicConstraints=critical,CA:TRUE' \
+    -addext 'keyUsage=critical,keyCertSign,cRLSign' -keyout certs/ca.key -out certs/ca.pem
+  openssl req -new -newkey rsa:2048 -nodes -subj /CN=sunaba.test -keyout certs/tls.key -out certs/tls.csr
+  printf '%s\n' 'subjectAltName=DNS:sunaba.test,DNS:*.sunaba.test,DNS:*.pds.sunaba.test' \
+    'extendedKeyUsage=serverAuth' > certs/tls.ext
+  openssl x509 -req -in certs/tls.csr -CA certs/ca.pem -CAkey certs/ca.key \
+    -CAcreateserial -days 360 -extfile certs/tls.ext -out certs/tls.pem
+fi
+cat /etc/ssl/certs/ca-certificates.crt certs/ca.pem > certs/ca-bundle.pem
+# The certificates are public. The signing and TLS private keys stay owner-readable.
+chmod 644 certs/{ca,ca-bundle,tls}.pem

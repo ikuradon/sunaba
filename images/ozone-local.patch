@@ -1,0 +1,12 @@
+--- a/components/common/starterpacks/RecordCard.tsx
++++ b/components/common/starterpacks/RecordCard.tsx
+@@ -6 +6 @@
+-import { SOCIAL_APP_URL, STARTER_PACK_OG_CARD_URL } from '@/lib/constants'
++import { SOCIAL_APP_URL } from '@/lib/constants'
+@@ -115,5 +115 @@
+-          <img
+-            className="rounded"
+-            src={`${STARTER_PACK_OG_CARD_URL}/${creator.did}/${rkey}`}
+-            alt="Starter pack OG card"
+-          />
++          Open starter pack

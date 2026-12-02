@@ -1,0 +1,299 @@
+x-network: &network
+  networks: [isolated]
+  dns: [11.250.0.53]
+  dns_search: ["."]
+x-appview: &appview
+  <<: *network
+  image: sunaba-appview:675396f349891c9a153a0046d35c86ec7032bc82
+  pull_policy: never
+  volumes:
+    - ./certs/ca.pem:/ca.pem:ro
+x-bsky-env: &bsky-env
+  NODE_EXTRA_CA_CERTS: /ca.pem
+  DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD:?run scripts/init-local}@postgres/appview
+  BSKY_PORT: "3000"
+  BSKY_SERVER_DID: did:web:api.${SUNABA_DOMAIN:?}
+  BSKY_PUBLIC_URL: https://api.${SUNABA_DOMAIN}
+  BSKY_DID_PLC_URL: https://plc.${SUNABA_DOMAIN}
+  BSKY_DATAPLANE_URLS: http://dataplane:3000
+  BSKY_DATAPLANE_HTTP_VERSION: "1.1"
+  BSKY_BSYNC_URL: http://bsync:3000
+  BSKY_BSYNC_HTTP_VERSION: "1.1"
+  BSKY_BSYNC_API_KEY: ${BSYNC_API_KEY:?}
+  BSKY_SERVICE_SIGNING_KEY: ${BSKY_SERVICE_SIGNING_KEY:?}
+  BSKY_ADMIN_PASSWORD: ${BSKY_ADMIN_PASSWORD:?}
+  BSKY_DISABLE_SSRF_PROTECTION: ${BSKY_DISABLE_SSRF_PROTECTION:-false}
+  BSKY_LABELS_FROM_ISSUER_DIDS: ${OZONE_DID:-}
+  MOD_SERVICE_DID: ${OZONE_DID:-did:web:mod.${SUNABA_DOMAIN}}
+x-node-health: &node-health
+  test: [CMD, node, -e, "fetch('http://127.0.0.1:3000/xrpc/_health').then(r=>{if(!r.ok)process.exitCode=1})"]
+  interval: 5s
+  timeout: 4s
+  retries: 20
+
+services:
+  coredns:
+    <<: *network
+    image: coredns/coredns@sha256:986f04c2e15e147d00bdd51e8c51bcef3644b13ff806be7d2ff1b261d6dfbae1
+    command: [-conf, /Corefile]
+    volumes: [./config/Corefile:/Corefile:ro]
+    networks:
+      isolated:
+        ipv4_address: 11.250.0.53
+  traefik:
+    <<: *network
+    image: traefik@sha256:aaf0f6185419a50c74651448c1a5bf4606bd2d2ddb7b8749eed505d55bf8b8ea
+    command: [--entrypoints.https.address=:443, --providers.file.filename=/routes.yaml, --ping=true]
+    environment:
+      SUNABA_DOMAIN: ${SUNABA_DOMAIN}
+    volumes:
+      - ./config/traefik.yaml:/routes.yaml:ro
+      - ./certs/tls.pem:/certs/tls.pem:ro
+      - ./certs/tls.key:/certs/tls.key:ro
+    networks:
+      isolated:
+        ipv4_address: 11.250.0.10
+    healthcheck:
+      test: [CMD, traefik, healthcheck, --ping=true]
+      interval: 5s
+      timeout: 4s
+      retries: 20
+  postgres:
+    <<: *network
+    image: postgres@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    volumes:
+      - postgres:/var/lib/postgresql/data
+      - ./config/createdb.sh:/docker-entrypoint-initdb.d/createdb.sh:ro
+    healthcheck:
+      test: [CMD, pg_isready, -h, 127.0.0.1, -U, postgres]
+      interval: 5s
+      timeout: 4s
+      retries: 20
+  plc:
+    <<: *network
+    image: sunaba-plc:9137bfec3c34d5003e35d26cabb7bb172610f2d8
+    pull_policy: never
+    depends_on:
+      postgres: {condition: service_healthy}
+    environment:
+      ENABLE_MIGRATIONS: "true"
+      DB_CREDS_JSON: &plc-db '{"host":"postgres","username":"postgres","password":"${POSTGRES_PASSWORD}","database":"plc"}'
+      DB_MIGRATE_CREDS_JSON: *plc-db
+    healthcheck:
+      <<: *node-health
+      test: [CMD, node, -e, "fetch('http://127.0.0.1:3000/_health').then(r=>{if(!r.ok)process.exitCode=1})"]
+  pds:
+    <<: *network
+    image: ghcr.io/bluesky-social/pds@sha256:56a265473c54e76aa69902f73a6ec6eb44d90b49a40526a725bcf69ec3e22f93
+    depends_on:
+      plc: {condition: service_healthy}
+      traefik: {condition: service_healthy}
+    environment:
+      NODE_EXTRA_CA_CERTS: /ca.pem
+      PDS_HOSTNAME: pds.${SUNABA_DOMAIN}
+      PDS_DATA_DIRECTORY: /pds
+      PDS_BLOBSTORE_DISK_LOCATION: /pds/blobs
+      PDS_SERVICE_HANDLE_DOMAINS: .pds.${SUNABA_DOMAIN}
+      PDS_DID_PLC_URL: https://plc.${SUNABA_DOMAIN}
+      PDS_BSKY_APP_VIEW_URL: https://api.${SUNABA_DOMAIN}
+      PDS_BSKY_APP_VIEW_DID: did:web:api.${SUNABA_DOMAIN}
+      PDS_BSKY_APP_VIEW_CDN_URL_PATTERN: https://cdn.${SUNABA_DOMAIN}/img/%s/plain/%s/%s
+      PDS_MOD_SERVICE_URL: ${OZONE_DID:+https://mod.}${OZONE_DID:+${SUNABA_DOMAIN}}
+      PDS_MOD_SERVICE_DID: ${OZONE_DID:-did:web:mod.${SUNABA_DOMAIN}}
+      PDS_REPORT_SERVICE_URL: ${OZONE_DID:+https://mod.}${OZONE_DID:+${SUNABA_DOMAIN}}
+      PDS_REPORT_SERVICE_DID: ${OZONE_DID:-}
+      PDS_CRAWLERS: https://relay.${SUNABA_DOMAIN}
+      PDS_INVITE_REQUIRED: "false"
+      PDS_JWT_SECRET: ${PDS_JWT_SECRET:?}
+      PDS_ADMIN_PASSWORD: ${PDS_ADMIN_PASSWORD:?}
+      PDS_PLC_ROTATION_KEY_K256_PRIVATE_KEY_HEX: ${PDS_PLC_ROTATION_KEY:?}
+      PDS_DISABLE_SSRF_PROTECTION: ${PDS_DISABLE_SSRF_PROTECTION:-false}
+    volumes:
+      - ./certs/ca.pem:/ca.pem:ro
+      - pds:/pds
+    healthcheck: *node-health
+  relay:
+    <<: *network
+    image: sunaba-relay:c6fa5eee6ba5edfd8f07f6e99ae9b27f39071a65
+    pull_policy: never
+    depends_on:
+      postgres: {condition: service_healthy}
+    environment:
+      RELAY_DISABLE_REQUEST_CRAWL: "true"
+      RELAY_PLC_HOST: https://plc.${SUNABA_DOMAIN}
+      RELAY_ADMIN_PASSWORD: ${RELAY_ADMIN_PASSWORD:?}
+      RELAY_PERSIST_DIR: /events
+      DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD}@postgres/relay?sslmode=disable
+      SSL_CERT_FILE: /ca-bundle.pem
+    volumes:
+      - ./certs/ca-bundle.pem:/ca-bundle.pem:ro
+      - relay:/events
+    healthcheck:
+      test: [CMD, wget, -qO-, "http://127.0.0.1:2470/xrpc/_health"]
+      interval: 5s
+      timeout: 4s
+      retries: 20
+  tap:
+    <<: *network
+    image: ghcr.io/bluesky-social/indigo/tap@sha256:5e20bfe416d29fcd215ed8bf99f10b2ab825a6de4e5599846dd33967ade2abeb
+    depends_on:
+      relay: {condition: service_healthy}
+      traefik: {condition: service_healthy}
+    environment:
+      TAP_DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD}@postgres/tap?sslmode=disable
+      TAP_PLC_URL: https://plc.${SUNABA_DOMAIN}
+      TAP_RELAY_URL: https://relay.${SUNABA_DOMAIN}
+      TAP_FULL_NETWORK: "true"
+      TAP_ADMIN_PASSWORD: ${TAP_ADMIN_PASSWORD:?}
+      SSL_CERT_FILE: /ca-bundle.pem
+    volumes: [./certs/ca-bundle.pem:/ca-bundle.pem:ro]
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          wget -qO- --header="Authorization: Basic $$(printf %s "admin:$$TAP_ADMIN_PASSWORD" | base64 | tr -d "\n")"
+          http://127.0.0.1:2480/health
+      interval: 5s
+      timeout: 4s
+      retries: 20
+  bsync:
+    <<: *network
+    image: ghcr.io/bluesky-social/atproto@sha256:c933736218860344154e7bded82e48efdd4782ec8188f27cf8ec3070f7ff4b18
+    depends_on:
+      postgres: {condition: service_healthy}
+    environment:
+      BSYNC_DB_POSTGRES_URL: postgres://postgres:${POSTGRES_PASSWORD}@postgres/bsync
+      BSYNC_DB_MIGRATE: "true"
+      BSYNC_API_KEYS: ${BSYNC_API_KEY}
+    healthcheck:
+      <<: *node-health
+      test: [CMD, node, -e, "fetch('http://127.0.0.1:3000/_health').then(r=>{if(!r.ok)process.exitCode=1})"]
+  dataplane:
+    <<: *appview
+    command: [node, dataplane.mjs]
+    depends_on:
+      bsync: {condition: service_healthy}
+    environment: *bsky-env
+    healthcheck:
+      <<: *node-health
+      test: [CMD, node, health-dataplane.mjs]
+  api:
+    <<: *appview
+    command: [node, api.mjs]
+    depends_on:
+      dataplane: {condition: service_healthy}
+    environment: *bsky-env
+    healthcheck: *node-health
+  ingest:
+    <<: *appview
+    command: [node, ingest.mjs]
+    depends_on:
+      dataplane: {condition: service_healthy}
+      tap: {condition: service_healthy}
+    restart: on-failure
+    environment:
+      <<: *bsky-env
+      TAP_URL: http://tap:2480
+      SUNABA_INLINE_AGGREGATES: "true"
+      TAP_ADMIN_PASSWORD: ${TAP_ADMIN_PASSWORD}
+    healthcheck:
+      <<: *node-health
+      test: [CMD, node, -e, "fetch('http://127.0.0.1:3000/health').then(r=>{if(!r.ok)process.exitCode=1})"]
+  ozone:
+    <<: *network
+    profiles: [moderation]
+    image: ghcr.io/bluesky-social/atproto@sha256:c03ed61597ac171a98832a9fc24a96728d48fcb310eab6fc74ac6b333863556d
+    depends_on:
+      api: {condition: service_healthy}
+    environment:
+      NODE_EXTRA_CA_CERTS: /ca.pem
+      OZONE_DEV_MODE: ${OZONE_DEV_MODE:-false}
+      OZONE_PORT: "3000"
+      OZONE_PUBLIC_URL: https://mod.${SUNABA_DOMAIN}
+      OZONE_SERVER_DID: ${OZONE_DID:-}
+      OZONE_ADMIN_DIDS: ${OZONE_DID:-}
+      OZONE_ADMIN_PASSWORD: ${OZONE_ADMIN_PASSWORD}
+      OZONE_SIGNING_KEY_HEX: ${OZONE_SIGNING_KEY_HEX}
+      OZONE_DID_PLC_URL: https://plc.${SUNABA_DOMAIN}
+      OZONE_APPVIEW_URL: https://api.${SUNABA_DOMAIN}
+      OZONE_APPVIEW_DID: did:web:api.${SUNABA_DOMAIN}
+      OZONE_DB_POSTGRES_URL: postgres://postgres:${POSTGRES_PASSWORD}@postgres/ozone
+      OZONE_DB_MIGRATE: "1"
+    volumes: [./certs/ca.pem:/ca.pem:ro]
+    healthcheck: *node-health
+  labels:
+    <<: *appview
+    profiles: [moderation]
+    command: [node, labels.mjs]
+    depends_on:
+      ozone: {condition: service_healthy}
+    restart: on-failure
+    environment:
+      <<: *bsky-env
+      OZONE_URL: https://mod.${SUNABA_DOMAIN}
+      OZONE_DID: ${OZONE_DID:-}
+    healthcheck:
+      <<: *node-health
+      test: [CMD, node, -e, "fetch('http://127.0.0.1:3000/health').then(r=>{if(!r.ok)process.exitCode=1})"]
+  ozone-ui:
+    <<: *network
+    profiles: [ozone-ui]
+    image: sunaba-ozone:65d152e10eee2341fb76d7731590e57b38d8bed1
+    pull_policy: never
+    environment:
+      OZONE_PUBLIC_URL: https://mod.${SUNABA_DOMAIN}
+      NEXT_PUBLIC_OZONE_PUBLIC_URL: https://mod.${SUNABA_DOMAIN}
+      NEXT_PUBLIC_OZONE_SERVICE_DID: ${OZONE_DID:-}
+      NODE_EXTRA_CA_CERTS: /ca.pem
+    volumes: [./certs/ca.pem:/ca.pem:ro]
+    healthcheck:
+      <<: *node-health
+      test: [CMD, node, -e, "fetch('http://127.0.0.1:3000/oauth-client.json').then(r=>{if(!r.ok)process.exitCode=1})"]
+  social-app:
+    <<: *network
+    profiles: [social-app]
+    image: sunaba-social-app:local
+    pull_policy: never
+    environment:
+      ATP_APPVIEW_HOST: https://api.${SUNABA_DOMAIN}
+      SSL_CERT_FILE: /ca-bundle.pem
+    volumes: [./certs/ca-bundle.pem:/ca-bundle.pem:ro]
+  ops:
+    <<: *appview
+    profiles: [ops]
+    command: [sleep, infinity]
+    volumes:
+      - ./certs/ca.pem:/ca.pem:ro
+    environment:
+      <<: *bsky-env
+      PDS_URL: https://pds.${SUNABA_DOMAIN}
+      RELAY_URL: https://relay.${SUNABA_DOMAIN}
+      PLC_URL: https://plc.${SUNABA_DOMAIN}
+      API_URL: https://api.${SUNABA_DOMAIN}
+      OZONE_URL: https://mod.${SUNABA_DOMAIN}
+      OZONE_DID: ${OZONE_DID:-}
+      PDS_PLC_ROTATION_KEY: ${PDS_PLC_ROTATION_KEY}
+      OZONE_SIGNING_KEY_HEX: ${OZONE_SIGNING_KEY_HEX}
+      OZONE_ACCOUNT_PASSWORD: ${OZONE_ACCOUNT_PASSWORD}
+      OZONE_ADMIN_PASSWORD: ${OZONE_ADMIN_PASSWORD}
+      RELAY_ADMIN_PASSWORD: ${RELAY_ADMIN_PASSWORD}
+      TAP_ADMIN_PASSWORD: ${TAP_ADMIN_PASSWORD}
+      TAP_URL: http://tap:2480
+      SUNABA_INLINE_AGGREGATES: "true"
+
+networks:
+  isolated:
+    internal: true
+    driver_opts:
+      com.docker.network.bridge.gateway_mode_ipv4: isolated
+    ipam:
+      config:
+        - subnet: 11.250.0.0/24
+
+volumes:
+  postgres:
+  pds:
+  relay:

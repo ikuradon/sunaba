@@ -1,0 +1,17 @@
+sunaba.test {
+    log
+    errors
+    template IN A {
+        answer "{{ .Name }} 60 IN A 11.250.0.10"
+    }
+    template IN ANY {
+        rcode NOERROR
+    }
+}
+. {
+    log
+    errors
+    template IN ANY {
+        rcode NXDOMAIN
+    }
+}

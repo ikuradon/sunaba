@@ -1,0 +1,79 @@
+tls:
+  certificates:
+    - certFile: /certs/tls.pem
+      keyFile: /certs/tls.key
+http:
+  routers:
+    pds:
+      rule: 'Host(`pds.{{ env "SUNABA_DOMAIN" }}`) || HostRegexp(`^[^.]+[.]pds[.]{{ env "SUNABA_DOMAIN" | replace "." "[.]" }}$`)'
+      service: pds
+      tls: {}
+    plc:
+      rule: 'Host(`plc.{{ env "SUNABA_DOMAIN" }}`)'
+      service: plc
+      tls: {}
+    relay:
+      rule: 'Host(`relay.{{ env "SUNABA_DOMAIN" }}`)'
+      service: relay
+      tls: {}
+    api:
+      rule: 'Host(`api.{{ env "SUNABA_DOMAIN" }}`)'
+      service: api
+      tls: {}
+    cdn:
+      rule: 'Host(`cdn.{{ env "SUNABA_DOMAIN" }}`)'
+      service: cdn
+      tls: {}
+    embed:
+      rule: 'Host(`embed.{{ env "SUNABA_DOMAIN" }}`)'
+      service: embed
+      tls: {}
+    app:
+      rule: 'Host(`app.{{ env "SUNABA_DOMAIN" }}`)'
+      service: app
+      tls: {}
+    mod:
+      rule: 'Host(`mod.{{ env "SUNABA_DOMAIN" }}`)'
+      service: mod
+      tls: {}
+    mod-api:
+      rule: 'Host(`mod.{{ env "SUNABA_DOMAIN" }}`) && PathPrefix(`/xrpc/`)'
+      service: mod-api
+      tls: {}
+  services:
+    pds:
+      loadBalancer:
+        servers:
+          - url: http://pds:3000
+    plc:
+      loadBalancer:
+        servers:
+          - url: http://plc:3000
+    relay:
+      loadBalancer:
+        servers:
+          - url: http://relay:2470
+    api:
+      loadBalancer:
+        servers:
+          - url: http://api:3000
+    cdn:
+      loadBalancer:
+        servers:
+          - url: http://api:3000
+    embed:
+      loadBalancer:
+        servers:
+          - url: http://social-app:8100
+    app:
+      loadBalancer:
+        servers:
+          - url: http://social-app:8100
+    mod:
+      loadBalancer:
+        servers:
+          - url: http://ozone-ui:3000
+    mod-api:
+      loadBalancer:
+        servers:
+          - url: http://ozone:3000

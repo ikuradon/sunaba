@@ -1,0 +1,59 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+export LC_ALL=C
+compose=./scripts/compose
+probe=busybox@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec
+
+"$compose" --profile '*' config --no-interpolate --format json | python3 -c '
+import json, sys
+cfg = json.load(sys.stdin)
+for name, service in cfg["services"].items():
+    networks = service.get("networks", {})
+    assert networks and not service.get("privileged") and not service.get("network_mode"), name
+    assert not service.get("ports"), name
+    for n in networks:
+        assert cfg["networks"][n]["internal"], (name, n)
+    print(name, ", ".join(networks))
+    assert ":latest" not in service.get("image", ""), name
+'
+
+mapfile -t containers < <("$compose" --profile '*' ps -q)
+(("${#containers[@]}" > 0))
+for id in "${containers[@]}"; do
+  container_name=$(docker inspect -f '{{.Name}}' "$id")
+  mapfile -t networks < <(docker inspect -f '{{range $name, $_ := .NetworkSettings.Networks}}{{println $name}}{{end}}' "$id" | sed "/^$/d")
+  (("${#networks[@]}" == 1))
+  test "$(docker network inspect -f '{{.Internal}}' "${networks[0]}")" = true
+  printf '%s %s internal=true\n' "$container_name" "${networks[0]}"
+  docker run --rm --network "container:$id" "$probe" sh -ec '
+    v4=$(ip route)
+    v6=$(ip -6 route)
+    printf "%s\n%s\n" "$v4" "$v6"
+    if printf "%s\n%s\n" "$v4" "$v6" | grep -q "^default "; then exit 1; fi
+  '
+done
+
+control=$(docker run -d --network bridge "$probe" sh -ec '
+  mkdir /www
+  printf "sunaba-control\n" > /www/index.html
+  exec httpd -f -h /www
+')
+trap 'docker rm -f "$control" >/dev/null' EXIT
+target=$(docker inspect -f '{{.NetworkSettings.Networks.bridge.IPAddress}}' "$control")
+docker run --rm --network bridge "$probe" wget -T 3 -qO- "http://$target/"
+if docker run --rm --network "container:${containers[0]}" "$probe" wget -T 3 -qO- "http://$target/"; then
+  echo 'Isolation check failed: control server was reachable' >&2
+  exit 1
+fi
+"$compose" exec -T pds node -e '
+const assert = require("node:assert/strict")
+const { resolve4 } = require("node:dns/promises")
+;(async () => {
+  assert.deepEqual(await resolve4("pds.sunaba.test"), ["11.250.0.10"])
+  await assert.rejects(resolve4("denied.invalid"), { code: "ENOTFOUND" })
+  const response = await fetch("https://pds.sunaba.test/xrpc/_health", { redirect: "error" })
+  assert.equal(response.status, 200)
+  console.log("DNS A, NXDOMAIN, and local CA verified")
+})().catch(error => { console.error(error); process.exitCode = 1 })
+'
