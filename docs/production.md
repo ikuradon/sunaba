@@ -209,7 +209,7 @@ scripts/production-compose run --rm -T --no-deps ops node production-relay.mjs r
 
 登録後は `tap-members` と `ingest` が登録 PDS のメンバーを全コレクションで取り込む。メンバーの登録解除と相手の関係は従来どおり AppView DB に反映する。メンバーの投稿やフォロー等から相手の追跡を開始する。相手のレコードから追跡範囲は広げない。定期更新を待たずにホスト一覧を再取得する場合は、`scripts/production-compose restart ingest` を実行する。公開 relay は health、subscribeRepos、listRepos、listHosts のみ。管理 API は公開しない。
 
-Tap は relay と同じ Indigo `c6fa5eee` に固定する。`repos/add` は DID を解決し、公開 IP への接続に制限した transport で PDS の `getRepo` 全体を読み、署名を検証する。Tap の登録先はメンバーに限る。相手の追跡開始時に、DID が示す公開 PDS の `getRecord` で自己プロフィール、`listRecords` の降順先頭 20 件で投稿を補う。取得済みレコードは保持し、補充による通知は生成しない。一時障害は最大 6 時間間隔の指数バックオフで再試行を続ける。プロフィールの不在は投稿取得を妨げない。repo や DID の不在、停止・削除を確認したジョブは自動再試行を終了する。既存の一時障害ジョブは次の予定時刻に再評価し、同じ不在が確認できれば待機列から外れる。相手の live は公式 Jetstream の `wantedDids` と同じ 3 コレクションの `wantedCollections` で読み取る。相手の最初の live レコードでは DID とハンドルを照合して actor 行を初期化する。プロフィールの変更は Jetstream から反映する。identity/account イベントは継続して扱う。空集合時は接続せず、10,000 件を超えた分は警告しながら購読対象外となる。Jetstream は署名・MST の検証がなく、配信元を信頼する。再接続時は DB のカーソルから 5 秒巻き戻し、既処理の revision・時刻・CID を照合する。長期停止で配信元のリプレイ期間を超えた場合は、期間中のイベントをすべて復元できない。測定では 981 DID 指定で約 4.3 MB/日（圧縮なし）、公式 firehose 直結は約 119 GB/日だった。
+Tap は relay と同じ Indigo `c6fa5eee` に固定する。`repos/add` は DID を解決し、公開 IP への接続に制限した transport で PDS の `getRepo` 全体を読み、署名を検証する。Tap の登録先はメンバーに限る。相手の追跡開始時に、DID が示す公開 PDS の `getRecord` で自己プロフィール、`listRecords` の降順先頭 20 件で投稿を補う。取得済みレコードは保持し、補充による通知は生成しない。一時障害は最大 6 時間間隔の指数バックオフで再試行を続ける。プロフィールの不在は投稿取得を妨げない。repo や DID の不在、停止・削除を確認したジョブは自動再試行を終了する。既存の一時障害ジョブは次の予定時刻に再評価し、同じ不在が確認できれば待機列から外れる。不在で終了した取得は、アカウントが再び active になったイベントを受け取るとやり直す。相手の live は公式 Jetstream の `wantedDids` と同じ 3 コレクションの `wantedCollections` で読み取る。相手の最初の live レコードでは DID とハンドルを照合して actor 行を初期化する。プロフィールの変更は Jetstream から反映する。identity/account イベントは継続して扱う。空集合時は接続せず、10,000 件を超えた分は警告しながら購読対象外となる。Jetstream は署名・MST の検証がなく、配信元を信頼する。再接続時は DB のカーソルから 5 秒巻き戻し、既処理の revision・時刻・CID を照合する。長期停止で配信元のリプレイ期間を超えた場合は、期間中のイベントをすべて復元できない。測定では 981 DID 指定で約 4.3 MB/日（圧縮なし）、公式 firehose 直結は約 119 GB/日だった。
 
 相手から sunaba メンバーへのフォロー・いいねは通知やフォロワー数・いいね数に入らない。追跡中の相手の新規投稿に含まれるメンション・返信・引用と、新規リポストは通知対象。通知設定など AppView の通常の条件は適用される。相手の block、list、listitem、threadgate、postgate、feed generator、starter pack は取り込まないため、相手のブロック・リストに基づく制限や返信制限はこの AppView に反映されない。件数は結果整合で、同じ対象への同時書き込み中は差が出ることがある。
 
@@ -219,7 +219,7 @@ Tap の ACK は DB への書き込みと集計が終わってから返す。各�
 
 メンバーと追跡相手の取り込み済み投稿（初回取得の最大 20 件を含む）から、直接参照する引用先と返信の親・ルートを各投稿最大 3 URI まで取得する。作者の DID が指す HTTPS の PDS に公開 `com.atproto.repo.getRecord` を送り、投稿と不足している作者プロフィールを通知なしで索引に追加する。この経路で追加した投稿から参照をたどることはない。引用・返信を理由に Tap や Jetstream に作者を登録しない。既に独立した追跡関係がある作者は引き続き購読する。
 
-Jetstream と同居するワーカーが URI を重複排除し、再確認を含め最大 4 件ずつ処理する。T20 の初回取得と参照取得を合わせて PLC・PDS へのリクエスト開始を毎秒 1 件に抑え、同じ PDS のレコード取得は直列にする。リダイレクトは拒否し、応答は 8 秒・2 MiB まで。取得待ちの上限は全体 2,000 件、元作者と取得先の作者それぞれ 40 件、同じ URI につき元投稿 8 件。枠を超えたライブ参照は破棄する。URI や作者の不在は 7 日間キャッシュし、自動再試行を終了する。一時障害は最大 6 時間間隔で再試行する。
+Jetstream と同居するワーカーが URI を重複排除し、再確認を含め最大 4 件ずつ処理する。T20 の初回取得と参照取得を合わせて PLC・PDS へのリクエスト開始を毎秒 1 件に抑え、同じ PDS のレコード取得は直列にする。リダイレクトは拒否し、応答は 8 秒・2 MiB まで。取得待ちの上限は全体 2,000 件、元作者と取得先の作者それぞれ 40 件、同じ URI につき元投稿 8 件。枠を超えたライブ参照は破棄する。URI や作者の不在は 7 日間キャッシュし、自動再試行を終了する。参照の一時障害は 10 回または初回失敗から 24 時間で止め、対象の作者を 7 日間キャッシュしてキューの枠を空ける。
 
 参照だけで登録した投稿は、元の作成日時から 1 日後と 7 日後のうち、登録時点から見て将来の時点に最大 2 回だけ再確認する。既存のライブ台帳と CID を確認し、作者の PDS で不在なら索引から削除、CID が変わっていれば通知なしで更新する。停止中に両時点を過ぎていれば後者の 1 回だけ処理し、通信失敗の再試行は行わない。7 日を過ぎた後の編集・削除は、作者を別の関係で購読するまで反映されない。
 
@@ -237,6 +237,20 @@ scripts/production-compose exec -T jetstream node backfill-referenced-records.mj
 scripts/production-compose exec -T jetstream touch /tmp/sunaba-reference-paused </dev/null
 scripts/production-compose exec -T jetstream unlink /tmp/sunaba-reference-paused </dev/null
 ```
+
+### 参照取得ワーカーの配置と戻し方
+
+承認済みイメージの RootFS と配布ファイルを照合し、旧イメージ ID、旧 Compose およびイメージ指定を手元の退避先に固定する。新しい `ingest` がテーブルを作成するため、healthy を待ってから `jetstream` を更新する。稼働中の PDS・Web・Ozone には依存先として再作成をかけない。
+
+```bash
+cd /srv/compose/sunaba-prod
+scripts/production-compose config --quiet
+scripts/production-compose up -d --no-deps --wait ingest
+scripts/production-compose up -d --no-deps --wait jetstream
+scripts/verify-production
+```
+
+戻す場合は、退避先の Compose、イメージ指定と固定した旧イメージを戻し、同じ順序で `ingest` と `jetstream` を再作成する。作成したテーブルと索引データは保持する。
 
 ### 相手用 Tap からの移行
 

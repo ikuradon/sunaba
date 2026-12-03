@@ -94,6 +94,17 @@ test('snapshot preserves existing CID and honors delete, account guard, and role
     assert.equal(await apply(), undefined)
     await observe({ type: 'identity', did, status: 'active', isActive: true, time_us: 22 },
       { ack: async () => {} })
+    // A PDS can report an unavailable repo before a block event ever arrives.
+    await db.insertInto('sunaba_counterpart_snapshot').values({ did, generation: 'unavailable' }).execute()
+    await observe({ type: 'identity', did, status: 'active', isActive: true, time_us: 23 },
+      { ack: async () => {} })
+    assert.equal(await db.selectFrom('sunaba_counterpart_snapshot').select('did').executeTakeFirst(), undefined)
+    await db.insertInto('sunaba_counterpart_snapshot').values({ did, generation: 'completed', posts_done: true }).execute()
+    await observe({ type: 'identity', did, status: 'active', isActive: true, time_us: 24 },
+      { ack: async () => {} })
+    assert.equal((await db.selectFrom('sunaba_counterpart_snapshot').select('generation').executeTakeFirst()).generation,
+      'completed')
+    await db.deleteFrom('sunaba_counterpart_snapshot').execute()
     await db.insertInto('sunaba_counterpart_snapshot').values({ did, generation: 'restored' }).execute()
     assert.equal(await apply(), undefined)
     await db.updateTable('sunaba_tracking').set({ role: 'member' }).execute()

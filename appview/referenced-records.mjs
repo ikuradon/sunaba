@@ -7,6 +7,13 @@ import {
 import { lockDid } from './ingest-order.mjs'
 import { activeReference, cacheAbsence, isCachedAbsent } from './reference-queue.mjs'
 
+const retryLimit = 10
+const retryWindow = 24 * 60 * 60 * 1000
+
+function retryExpired(job, now = Date.now()) {
+  return job.first_failure_at != null && now >= Number(job.first_failure_at) + retryWindow
+}
+
 async function targetState(db, uri) {
   const record = await db.selectFrom('record').select('cid').where('uri', '=', uri.toString()).executeTakeFirst()
   const version = await db.selectFrom('sunaba_event_version').select('key')
@@ -55,13 +62,25 @@ export async function referenceBatch({ db, index, resolver, stats, fetchRecord, 
       await cacheAbsence(trx, did)
       return
     }
+    const now = Date.now()
+    const firstFailure = Number(job.first_failure_at ?? now)
+    const retry = nextFetchRetry(error, job.attempts, now)
+    if (retry.attempts >= retryLimit || retryExpired(job, now)) {
+      await cacheAbsence(trx, did)
+      logger.warn('Referenced record retry budget exhausted', { uri: job.uri, kind: error.name })
+      return
+    }
     logger.warn('Referenced record fetch deferred', { uri: job.uri, kind: error.name, httpStatus: error.httpStatus })
-    return nextFetchRetry(error, job.attempts)
+    return { ...retry, first_failure_at: firstFailure, retry_at: Math.min(retry.retry_at, firstFailure + retryWindow) }
   }
   await Promise.all(jobs.map(async job => {
     const uri = new AtUri(job.uri)
     const { host: did } = uri
     try {
+      if (retryExpired(job)) return applyReference(db, uri, async trx => {
+        await cacheAbsence(trx, did)
+        logger.warn('Referenced record retry budget expired', { uri: job.uri })
+      })
       const state = await targetState(db, uri)
       if (state.tombstoned || !await activeReference(db, job.uri) ||
           await isCachedAbsent(db, job.uri, did) || actorIsUnavailable(await readActorState(db, did)) ||

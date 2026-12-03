@@ -37,7 +37,12 @@ export function orderedIngest(db, receive, source, scope = source === 'jetstream
       if (account && event.isActive) {
         const blocked = await trx.deleteFrom('sunaba_counterpart_blocked')
           .where('did', '=', event.did).returning('did').executeTakeFirst()
-        if (blocked) await trx.deleteFrom('sunaba_counterpart_snapshot').where('did', '=', event.did).execute()
+        let invalidated = trx.deleteFrom('sunaba_counterpart_snapshot').where('did', '=', event.did)
+        if (!blocked) {
+          invalidated = invalidated.where('posts_done', '=', false).where('attempts', '=', 0).where('retry_at', 'is', null)
+        }
+        // A repo may have been unavailable before we ever saw its first account event.
+        await invalidated.execute()
       }
       if (rev || time_us) {
         const values = { key, rev: rev ?? previous?.rev ?? null, time_us: time_us ?? previous?.time_us ?? null }

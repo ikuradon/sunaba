@@ -31,6 +31,8 @@ export async function createReferenceTables(db) {
     .addColumn('uri', 'text', c => c.primaryKey())
     .addColumn('attempts', 'integer', c => c.notNull().defaultTo(0))
     .addColumn('retry_at', 'bigint', c => c.notNull().defaultTo(0)).execute()
+  await db.schema.alterTable('sunaba_reference_job')
+    .addColumn('first_failure_at', 'bigint', c => c.ifNotExists()).execute()
   await db.schema.createTable('sunaba_reference_only').ifNotExists()
     .addColumn('uri', 'text', c => c.primaryKey()).execute()
   await db.schema.createTable('sunaba_reference_negative').ifNotExists()

@@ -127,6 +127,28 @@ test('reference queue only indexes direct records, honors live tombstones, and r
     await db.transaction().execute(trx => enqueueReferences(trx, { uri: source, cid: 'source-cid', value: { embed: quote(missing) } }))
     assert(!await db.selectFrom('sunaba_reference_job').select('uri').where('uri', '=', missing).executeTakeFirst())
     await db.deleteFrom('sunaba_reference_negative').execute()
+    const exhaustedDid = 'did:plc:dddddddddddddddddddddddd'
+    const expiredDid = 'did:plc:eeeeeeeeeeeeeeeeeeeeeeee'
+    const exhausted = post(exhaustedDid, 'budget')
+    const expired = post(expiredDid, 'deadline')
+    await db.transaction().execute(trx => enqueueReferences(trx, {
+      uri: source, cid: 'source-cid', value: { embed: quote(exhausted), reply: { root: { uri: expired } } },
+    }))
+    await db.updateTable('sunaba_reference_job').set({ attempts: 9, first_failure_at: Date.now() })
+      .where('uri', '=', exhausted).execute()
+    await db.updateTable('sunaba_reference_job').set({ attempts: 1, first_failure_at: Date.now() - 86400000 })
+      .where('uri', '=', expired).execute()
+    const requested = []
+    await referenceBatch({ ...options, fetchRecord: async request => {
+      requested.push(new URL(request).searchParams.get('repo'))
+      return new Response('Forbidden', { status: 403 })
+    } })
+    assert.deepEqual(requested, [exhaustedDid])
+    assert.deepEqual(await db.selectFrom('sunaba_reference_job').selectAll().execute(), [])
+    assert.deepEqual(await db.selectFrom('sunaba_reference_source').selectAll().execute(), [])
+    const denied = await db.selectFrom('sunaba_reference_negative').selectAll().orderBy('key').execute()
+    assert.deepEqual(denied.map(row => row.key), [exhaustedDid, expiredDid])
+    assert(denied.every(row => Number(row.expires) > Date.now() + 6 * 86400000))
     await db.insertInto('sunaba_reference_job').values(Array.from({ length: 40 }, (_, i) => ({
       uri: post(author, 'quota-' + i),
     }))).execute()
