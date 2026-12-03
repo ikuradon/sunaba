@@ -8,12 +8,12 @@ const productionDid = 'did:plc:hjhlwomi2kwyrss5w5i5l7xq'
 assert.match(did, /^did:plc:[a-z2-7]{24}$/)
 assert.notEqual(did, productionDid)
 const domain = 'staging.sunaba.network'
-const required = new Set(app === 'social-app' ? [
-  ...['pds', 'api', 'plc', 'app', 'embed', 'cdn', 'chat.disabled'].map(host => 'https://' + host + '.' + domain),
+const required = new Set(['https://' + domain, ...(app === 'social-app' ? [
+  ...['pds', 'api', 'plc', 'embed', 'cdn', 'chat.disabled'].map(host => 'https://' + host + '.' + domain),
   'did:web:api.' + domain,
   'did:web:chat.disabled.' + domain,
   did,
-] : [...['app', 'pds', 'plc', 'mod'].map(host => 'https://' + host + '.' + domain), did])
+] : [...['pds', 'plc', 'mod'].map(host => 'https://' + host + '.' + domain), did])])
 
 const forbidden = /(?:[a-z0-9-]+\.)*(?:sunaba\.io|sunaba\.network|plc\.directory|bsky\.(?:app|social|network|chat|dev|team|link))\b|did:plc:hjhlwomi2kwyrss5w5i5l7xq/gi
 const problems = new Set()

@@ -41,7 +41,7 @@ Cloudflare の DNS レコードはオーナーが設定します。いずれも 
 | `*.staging.sunaba.network` | CNAME | `suwako.srvr.gsn.im` |
 | `*.pds.staging.sunaba.network` | CNAME | `suwako.srvr.gsn.im` |
 
-`pds`、`plc`、`relay`、`api`、`cdn`、`mod`、`app`、`embed` は staging 配下の名前です。起動前にそれらと `check.pds.staging.sunaba.network` が suwako に解決することを確認します。apex に対応するアプリのルーターはありません。
+`pds`、`plc`、`relay`、`api`、`cdn`、`mod`、`app`、`embed` は staging 配下の名前です。起動前にそれらと `check.pds.staging.sunaba.network` が suwako に解決することを確認します。apex の staging.sunaba.network は social-app の公開 URL です。
 
 共有 Traefik の Docker provider、`websecure`、`resolver`（Cloudflare DNS-01）、`traefik_network` を使用します。PDS 本体の `pds.staging.sunaba.network` とハンドル用の `*.pds.staging.sunaba.network` は、別のルーターで証明書を 1 枚ずつ要求します。両方の DNS-01 が同じ `_acme-challenge.pds.staging.sunaba.network` を使うため、初回は PDS 本体の証明書を確認してからワイルドカードのルーターを有効にします。ハンドルは HTTPS の `/.well-known/atproto-did` で検証します。DNS-01 は `_acme-challenge` の CNAME をたどり、既存の `coder.gsn.im` と `at.socl.is` と同様に、一時 TXT を `gsn.im` ゾーンの `suwako.srvr.gsn.im` に作成します。ポートのホスト公開はありません。DB、Tap、ingest、dataplane、bsync、labels、ops は staging の bridge だけに接続します。公開 relay ルーターはヘルス、firehose、Tap が使う `listRepos` を公開し、PDS 登録は bridge 内から管理 API を使います。
 
@@ -109,7 +109,7 @@ relay は suwako のシステム CA バンドルを読み取り専用で使い�
    ssh root@suwako 'cd /srv/compose/sunaba-staging && scripts/staging-compose --profile moderation --profile ozone-ui --profile social-app up -d --wait'
    ```
 
-4. 公開 HTTPS の app と embed の `/_health`、mod の `/oauth-client.json` を確認します。`cdn` は AppView の `/img/` を使います。staging PDS にアップロードした画像を元に、`https://cdn.staging.sunaba.network/img/feed_thumbnail/plain/<did>/<cid>` で画像が取得できてから、`env/staging.env` の `STAGING_CDN_URL_PATTERN` を `https://cdn.staging.sunaba.network/img/%s/plain/%s/%s` に設定して `scripts/staging-compose up -d --wait staging-pds` を実行します。PLC DB のバックアップは `scripts/staging-compose exec -T plc-postgres pg_dump -U postgres -Fc plc` を別保管先に保存し、対応する PDS スナップショットと同一の保管世代で管理します。別 DB で復元して DID 文書と監査ログを確認します。
+4. 公開 HTTPS の staging.sunaba.network と embed の `/_health`、mod の `/oauth-client.json` を確認します。`cdn` は AppView の `/img/` を使います。staging PDS にアップロードした画像を元に、`https://cdn.staging.sunaba.network/img/feed_thumbnail/plain/<did>/<cid>` で画像が取得できてから、`env/staging.env` の `STAGING_CDN_URL_PATTERN` を `https://cdn.staging.sunaba.network/img/%s/plain/%s/%s` に設定して `scripts/staging-compose up -d --wait staging-pds` を実行します。PLC DB のバックアップは `scripts/staging-compose exec -T plc-postgres pg_dump -U postgres -Fc plc` を別保管先に保存し、対応する PDS スナップショットと同一の保管世代で管理します。別 DB で復元して DID 文書と監査ログを確認します。
 
 ## 丸ごと消す
 

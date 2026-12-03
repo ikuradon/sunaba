@@ -8,7 +8,7 @@ cache=${SUNABA_BUILD_CACHE:-$HOME/.cache/sunaba-build}
 app_rev=675396f349891c9a153a0046d35c86ec7032bc82
 relay_rev=c6fa5eee6ba5edfd8f07f6e99ae9b27f39071a65
 plc_rev=9137bfec3c34d5003e35d26cabb7bb172610f2d8
-social_rev=82b0b9042f5a0f1bd2be2bee29037cd34d23b320
+social_rev=f3ad1969bca1930453e64c9e7604b31c628d5674
 ozone_rev=65d152e10eee2341fb76d7731590e57b38d8bed1
 target=${1:-core}
 if [[ $target == staging-ozone || $target == staging-social-app ]]; then
@@ -17,6 +17,7 @@ if [[ $target == staging-ozone || $target == staging-social-app ]]; then
   [[ $OZONE_DID =~ ^did:plc:[a-z2-7]{24}$ ]] || { echo 'Pass the staging Ozone DID as the second argument' >&2; exit 1; }
   [[ $OZONE_DID != did:plc:hjhlwomi2kwyrss5w5i5l7xq ]] || { echo 'Pass the staging Ozone DID' >&2; exit 1; }
   ozone_public_url=https://mod.$SUNABA_DOMAIN
+  app_public_url=https://$SUNABA_DOMAIN
   ozone_image=sunaba-staging/ozone-ui:$ozone_rev
   social_image=sunaba-staging/social-app:$social_rev
 else
@@ -64,7 +65,10 @@ case "$target" in
     docker build --target bsky -f "$context/atproto/Dockerfile" -t "sunaba-appview:$app_rev" "$context/atproto"
     ;;
   ozone|staging-ozone)
-    if [[ $target == ozone ]]; then source env/local.env; fi
+    if [[ $target == ozone ]]; then
+      source env/local.env
+      app_public_url=https://app.$SUNABA_DOMAIN
+    fi
     : "${OZONE_DID:?run scripts/setup-ozone first}"
     checkout ozone https://github.com/bluesky-social/ozone.git "$ozone_rev"
     patch --batch -d "$context/ozone" -p1 < images/ozone-local.patch
@@ -76,7 +80,7 @@ case "$target" in
     fi
     docker build -f images/ozone.Dockerfile -t "$ozone_image" \
       "${ozone_args[@]}" \
-      --build-arg "NEXT_PUBLIC_SOCIAL_APP_URL=https://app.$SUNABA_DOMAIN" \
+      --build-arg "NEXT_PUBLIC_SOCIAL_APP_URL=$app_public_url" \
       --build-arg "NEXT_PUBLIC_HANDLE_RESOLVER_URL=https://pds.$SUNABA_DOMAIN" \
       --build-arg "NEXT_PUBLIC_PLC_DIRECTORY_URL=https://plc.$SUNABA_DOMAIN" \
       --build-arg "NEXT_PUBLIC_OZONE_SERVICE_DID=$OZONE_DID" \
@@ -84,7 +88,10 @@ case "$target" in
       "$context/ozone"
     ;;
   social-app|staging-social-app)
-    if [[ $target == social-app ]]; then source env/local.env; fi
+    if [[ $target == social-app ]]; then
+      source env/local.env
+      app_public_url=https://app.$SUNABA_DOMAIN
+    fi
     [[ ${OZONE_DID:-} =~ ^did:plc:[a-z2-7]{24}$ ]] || { echo 'Run scripts/setup-ozone first' >&2; exit 1; }
     checkout social-app https://github.com/ikuradon/sunaba-social-app.git "$social_rev"
     if [[ $target == staging-social-app ]]; then
@@ -93,7 +100,7 @@ case "$target" in
       # Check the static files and templates in the same stage that embeds
       # them in the release binary. A failed audit prevents the final image.
       grep -Fxq 'RUN pnpm build-web' "$context/social-app/Dockerfile"
-      sed -i '/^RUN pnpm build-web$/a RUN node audit-staging-ui.mjs social-app "$EXPO_PUBLIC_MOD_PROXY_DID" bskyweb/static bskyweb/templates' "$context/social-app/Dockerfile"
+      sed -i '/^RUN pnpm build-web$/a RUN pnpm exec node audit-staging-ui.mjs social-app "$EXPO_PUBLIC_MOD_PROXY_DID" bskyweb/static bskyweb/templates' "$context/social-app/Dockerfile"
     fi
     docker build --label "org.opencontainers.image.revision=$social_rev" -t "$social_image" \
       --build-arg EXPO_PUBLIC_ENV=production \
@@ -101,7 +108,7 @@ case "$target" in
       --build-arg "EXPO_PUBLIC_APPVIEW_URL=https://api.$SUNABA_DOMAIN" \
       --build-arg "EXPO_PUBLIC_BLUESKY_PROXY_DID=did:web:api.$SUNABA_DOMAIN" \
       --build-arg "EXPO_PUBLIC_PLC_URL=https://plc.$SUNABA_DOMAIN" \
-      --build-arg "EXPO_PUBLIC_APP_URL=https://app.$SUNABA_DOMAIN" \
+      --build-arg "EXPO_PUBLIC_APP_URL=$app_public_url" \
       --build-arg "EXPO_PUBLIC_EMBED_URL=https://embed.$SUNABA_DOMAIN" \
       --build-arg "EXPO_PUBLIC_CDN_URL=https://cdn.$SUNABA_DOMAIN" \
       --build-arg "EXPO_PUBLIC_MOD_PROXY_DID=$OZONE_DID" \
