@@ -13,6 +13,8 @@ scripts/backup-production
 scripts/restore-test-production
 ```
 
+S3 の接続先・リージョン・バケットは PDS の稼働環境から取得する。HTTPS endpoint を省略するとリージョンの AWS S3 endpoint を使う。suwako から DNS 切替前の MinIO に接続するときは `SUNABA_S3_RESOLVE=blob.gsn.im:149.28.29.200 scripts/backup-legacy` を使う。同じ設定は `backup-production` にも使える。名前解決だけを上書きし、TLS は元のホスト名で検証する。DNS が復旧した後は追加設定を外す。
+
 切替直前は書き込み停止のタイミングを担当間で合わせ、旧バックアップと復元試験を繰り返す。`backup-legacy --local-only` は S3 障害時にローカル部分を保全する調査用モードで、完全世代の代わりにはならない。調査世代は `restore-test-production --legacy-local` で指定できる。
 
 - 旧構成では参照されている全イメージと `alpine:latest` を ID で保存し、tar manifest・構成 ID・レイヤー参照を確認する。旧 bigsky・bsky の data tar は稼働時の補助データで、時点整合性は保証しない。旧 repos は status、diff、stash 一覧を保管する。
@@ -50,7 +52,7 @@ systemctl list-timers sunaba-backup.timer
 
 `restore-test-production` は世代の SHA256 を照合し、バインド先を専用 internal ネットワーク上の使い捨てコンテナに戻す。空の Postgres に全対象 DB を復元し、スナップショット時の行数と比較する。PDS は actor ストアも検査し、describeRepo、CAR、blob 参照を確かめる。外向きの crawler・spaces migration・PLC 通信は閉じる。S3 のバックアップはすべての永続参照と raw CID を再検証する。
 
-2026-12-03 の旧構成試験で、専用 project 名を使った両 Compose の `config` と、全 6 DB の隔離復元および行数照合、Ozone のマイグレーション、旧・新 PDS の 2 repo 取得を確認した。旧構成を公開起動する `compose up`、イメージの実 load・再タグ付け、S3 実データのコピーと CID 照合、本番サービスへの復旧は未試験。S3 は HTTP 503 のため、完全な切替前世代の確定は復旧後に行う。
+2026-12-03 の旧構成試験で、専用 project 名を使った両 Compose の `config` と、全 6 DB の隔離復元および行数照合、Ozone のマイグレーション、旧・新 PDS の 2 repo 取得を確認した。suwako の MinIO に接続して S3 実データ 20 件、5,247,715 B を保全し、15 件の raw CID を照合した。バージョニングとライフサイクル設定はなかった。旧構成を公開起動する `compose up`、イメージの実 load・再タグ付け、本番サービスへの復旧は未試験。
 
 ## 実際の復旧
 

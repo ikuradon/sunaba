@@ -97,7 +97,7 @@ s3_backup() {
   local -a previous_arg=()
   if [[ -n $previous ]]; then previous_arg+=("$previous"); fi
   mkdir "$work/s3"
-  python3 "$backup_scripts/backup-s3.py" "$pds_inspect" "$work"
+  python3 "$backup_scripts/backup-s3.py" "$pds_inspect" "$work" "${SUNABA_S3_RESOLVE:-}"
   for status in "$work/s3-versioning.status" "$work/s3-lifecycle.status"; do
     if [[ $(<"$status") =~ ^5[0-9]{2}$ ]]; then
       die "S3 metadata endpoint failed (see $work)"
@@ -106,6 +106,9 @@ s3_backup() {
   bucket=$(<"$work/s3-bucket")
   local -a docker_run=(docker run --rm --name "$name" --pull=never --memory=384m
     --label traefik.enable=false --env-file "$work/.s3-rclone-env")
+  if [[ -s $work/s3-resolve ]]; then
+    docker_run+=(--add-host "$(<"$work/s3-resolve")")
+  fi
   local -a rclone_opts=(--contimeout 10s --timeout 30s --retries 1 --low-level-retries 1)
   "${docker_run[@]}" "$image" "${rclone_opts[@]}" lsjson --recursive --files-only --hash "pds:$bucket" > "$work/s3-objects.json" 2>> "$work/s3.log"
   python3 "$backup_scripts/backup-s3-inventory.py" seed "$work" "${previous_arg[@]}"

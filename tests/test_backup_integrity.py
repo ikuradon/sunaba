@@ -1,10 +1,12 @@
 """Regression tests for live actor snapshots and the S3 publication gate."""
 import base64
+from contextlib import closing
 import hashlib
 import json
 from pathlib import Path
 import runpy
 import sqlite3
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -145,9 +147,37 @@ class BackupIntegrityTest(unittest.TestCase):
                 module["copy_snapshot"](source, target)
         wait.assert_called_once_with(1)
         self.assertEqual(account_snapshots, 2)
-        with sqlite3.connect(target / "account.sqlite") as restored:
+        with closing(sqlite3.connect(target / "account.sqlite")) as restored:
             self.assertEqual(restored.execute("SELECT cid,rev FROM repo_root").fetchone(), ("new-commit", "new-rev"))
         self.assertEqual(list(self.root.glob(".pds-attempt.*")), [])
+
+    def test_s3_endpoint_override_and_bucket_follow_pds_configuration(self):
+        module = runpy.run_path(str(SCRIPTS / "backup-s3.py"))
+        environ = {
+            "PDS_BLOBSTORE_S3_BUCKET": "another-bucket",
+            "PDS_BLOBSTORE_S3_ENDPOINT": "https://s3.example.test:8443",
+            "PDS_BLOBSTORE_S3_REGION": "auto",
+            "PDS_BLOBSTORE_S3_ACCESS_KEY_ID": "example",
+            "PDS_BLOBSTORE_S3_SECRET_ACCESS_KEY": "example",
+        }
+        bucket, endpoint, address, config = module["connection_settings"](
+            environ, "s3.example.test:192.0.2.8",
+        )
+        self.assertEqual((bucket, endpoint.port, address), ("another-bucket", 8443, "192.0.2.8"))
+        self.assertEqual(config["ENDPOINT"], "https://s3.example.test:8443")
+        self.assertEqual(config["REGION"], "auto")
+        with patch("socket.create_connection") as connect, patch.object(ssl.SSLContext, "wrap_socket") as wrap:
+            connection = module["DirectHTTPSConnection"](endpoint.hostname, endpoint.port, address)
+            connection.connect()
+        self.assertEqual(connect.call_args.args[0], ("192.0.2.8", 8443))
+        self.assertEqual(wrap.call_args.kwargs["server_hostname"], "s3.example.test")
+        with self.assertRaisesRegex(ValueError, "must match"):
+            module["connection_settings"](environ, "other.example.test:192.0.2.8")
+        del environ["PDS_BLOBSTORE_S3_ENDPOINT"]
+        environ["PDS_BLOBSTORE_S3_REGION"] = "ap-northeast-1"
+        self.assertEqual(
+            module["connection_settings"](environ, "")[1].hostname, "s3.ap-northeast-1.amazonaws.com",
+        )
 
     def test_s3_gate_checks_full_inventory_and_actor_paths(self):
         contents = [b"first", b"second"]
