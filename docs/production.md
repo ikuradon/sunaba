@@ -370,7 +370,7 @@ T17 では既存の `sunaba-blobstore` だけを MinIO からコピーし、全 
 
 独立レビューと本番反映の指示を受けてから実施します。構成は `compose.production.yaml` の `cdn` と `cdn-api` profile にあります。既存 API、画像ルーター、イメージ ID を記録し、旧 API を稼働させたまま準備します。新サービスはホストポートを開けません。NGINX だけを Traefik に接続し、imgproxy は内部ネットワーク、blob 検証サービスは AppView の内部ネットワークにも接続します。
 
-1. オーナーが下記の専用キャッシュ領域を用意します。メモリは NGINX 128 MiB、imgproxy 1 GiB、blob 検証 128 MiB、並行稼働 API 1 GiB の余力を確保します。
+1. オーナーが下記の専用キャッシュ領域を用意します。メモリは NGINX 128 MiB、imgproxy 1.5 GiB、blob 検証 128 MiB、並行稼働 API 1 GiB の余力を確保します。
 2. `env/production.env` に `CDN_TRUSTED_PROXY=traefik` を設定します。NGINX の起動時に `traefik_network` 上の Traefik の DNS 別名を解決します。未設定、別名の誤記、DNS 解決失敗では起動を停止します。Traefik が未信頼の外部 `X-Forwarded-For` を破棄する設定を確認します。`scripts/production-compose --profile cdn --profile cdn-api --profile cdn-routes config --quiet` と `scripts/production-compose up -d --wait cdn-blob imgproxy cdn` を実行し、`scripts/production-compose exec -T cdn wget -S -O /dev/null http://127.0.0.1:8080/img/feed_thumbnail/plain/<did>/<cid>` で既知画像の 200 を確認します。Cloudflare の切替対象キャッシュはこの時点で bypass にしておきます。
 3. `scripts/production-compose up -d cdn-route` で CDN ルーターを有効にします。公開 HTTPS で画像の内容・ヘッダと MISS→HIT を確認します。次に `scripts/production-compose up -d cdn-compat-route` を実行し、旧 `api.sunaba.network/img/` が新 CDN に届くことを確認します。両ルーターは Traefik の既存 backend を参照するため、NGINX はそのまま稼働します。ここまで API 本体は旧レプリカが担当します。
 4. `scripts/production-compose up -d --wait --no-deps api-cdn` で新 API レプリカを立ち上げます。公開 URL、サービス DID、署名鍵、dataplane、bsync は旧 API と共通です。新 API には `BSKY_CDN_URL=https://cdn.sunaba.network/img` を設定済みです。内部から `/xrpc/_health` と既知の投稿応答を確認してから、`scripts/production-compose up -d api-cdn-route` で新 API の優先度の高いルーターを有効にします。公開 XRPC と social-app の表示・保存・OG・favicon を確認します。
@@ -426,7 +426,7 @@ CDN 起動前に毎回 `findmnt --mountpoint /srv/sunaba-cdn-cache` と `test -d
 - 変換キャッシュは上限 5 GiB、残り 512 MiB を下回ると削除を進めます。Content-Length が未確定か 8,000,000 bytes 超の画像はメモリから配信し、NGINX のディスクへ保存しません。専用ファイルシステムが書き込みの物理上限です。起動直後と定期的に `scripts/production-compose exec -T cdn df -h /var/cache/nginx` とホストの `df -h /var/lib/docker` を照合し、キャッシュ領域の使用率 85% 超が継続する場合は監視通知を出します。
 - NGINX は IP ごと 60 req/s・同時 80、全体 240 req/s・同時 192 です。超過分は IP ごと 96 件・全体 256 件の burst まで待たせ、IP ごと最初の 20 件・全体最初の 60 件は追加の遅延なしで通します。imgproxy は並列 2・待機 80、待機を含む処理期限 40 秒。枠を超えた場合は 429、処理期限超過や変換側の一時障害は 503 で、いずれも空本文・`no-cache` です。調整箇所は `config/cdn/nginx.conf.template` と `compose.cdn.yaml` です。
 - Cloudflare 経由の origin 側 IP は Cloudflare のエッジ IP です。閲覧者単位の制限は Cloudflare で適用します。Traefik を再作成したときは `scripts/production-compose exec -T cdn nginx -t` と `scripts/production-compose exec -T cdn nginx -s reload` で DNS 別名を再解決します。
-- 25 MP の入力上限と 1 GiB のメモリ上限を維持します。切替直後は cold の変換時間、HIT 率、429/503 と imgproxy のメモリを合わせて確認します。
+- 25 MP の入力上限と 1.5 GiB のメモリ上限を維持します（25 MP の混合変換で VmHWM 989 MiB を実測したため 1 GiB から引き上げ）。同時処理の枠は 1 つの接続元が占有すると他の利用者が最大約 35 秒待つことがあり、Cloudflare の IP 単位レート制限で緩和します。切替直後は cold の変換時間、HIT 率、429/503 と imgproxy のメモリを合わせて確認します。
 
 ### Cloudflare と takedown
 
