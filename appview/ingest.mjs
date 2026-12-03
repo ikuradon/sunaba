@@ -9,6 +9,7 @@ import { observePostReferences } from './reference-queue.mjs'
 import { orderedIngest } from './ingest-order.mjs'
 import { tapEventQueue } from './ingest-queue.mjs'
 import { healthServer } from './worker-health.mjs'
+import { tapHealth } from './tap-health.mjs'
 
 const relay = process.env.SUNABA_RELAY_ADMIN_URL
 const db = new Database({ url: process.env.DATABASE_URL, ...(relay && { poolSize: 12 }) })
@@ -68,7 +69,11 @@ const stream = websocket(wsUrl.toString(), {
   onConnect: connected => { sender = connected },
   onDisconnect: () => { sender = undefined },
 })
-const health = healthServer(() => Boolean(sender) && (!members || stats.membershipReady) && !shutdown.signal.aborted, stats)
+const readTapHealth = tapHealth(tapUrl, authorization)
+const health = healthServer(
+  () => Boolean(sender) && (!members || stats.membershipReady) && !shutdown.signal.aborted,
+  async () => ({ ...await readTapHealth(), ...stats }),
+)
 process.once('SIGTERM', () => shutdown.abort())
 console.log('Tap ingest starting')
 let relayStream

@@ -12,6 +12,7 @@ init_backup() {
   install -d -m 0700 "$backup_root"
   exec 9>"$backup_root/.lock"
   flock -n 9 || die 'Another backup or rehearsal is running'
+  backup_lock_acquired=1
   started=$(date +%s.%N)
   if [[ ${1:-} = rehearsal ]]; then
     work=$backup_root/rehearsal-$(date -u +%Y%m%dT%H%M%S.%NZ)
@@ -124,6 +125,7 @@ s3_backup() {
   fi
   "${docker_run[@]}" "$image" "${rclone_opts[@]}" lsjson --recursive --files-only --hash "pds:$bucket" > "$work/s3-objects.after.json" 2>> "$work/s3.log"
   python3 "$backup_scripts/backup-s3-inventory.py" verify "$work" "$work/pds-blob-references.json"
+  s3_verified=1
   rm "$work/.s3-rclone-env"
 }
 
