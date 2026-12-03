@@ -1,0 +1,164 @@
+#!/usr/bin/env bash
+backup_scripts=$(cd -- "$(dirname -- "$0")" && pwd)
+source "$backup_scripts/backup-common.sh"
+
+mode=production
+case ${1:-} in
+  --legacy) mode=pre-cutover; shift ;;
+  --legacy-local) mode=pre-cutover-local; shift ;;
+esac
+(( $# <= 1 )) || die 'Usage: restore-test-production [--legacy|--legacy-local] [generation]'
+backup_projects=(sunaba-prod)
+if [[ $mode = pre-cutover* ]]; then backup_projects=(sunaba-io sunaba-network); fi
+init_backup rehearsal
+generation=${1:-$(find "$backup_root" -maxdepth 1 -type d -name "*-$mode" | sort | tail -1)}
+[[ $generation = "$backup_root/"* && ${generation#"$backup_root/"} =~ ^[0-9]{8}T[0-9]{6}Z-$mode$ &&
+   -d $generation && ! -L $generation ]] || die 'No matching backup generation'
+prefix=sunaba-rehearsal-$$
+pg=$prefix-pg
+pds=$prefix-pds
+ozone=$prefix-ozone
+network=$prefix-net
+cleanup() {
+  local rc=$? name
+  set +e
+  for name in "$ozone" "$pds" "$pg"; do
+    if docker container inspect "$name" >/dev/null 2>&1; then
+      docker logs "$name" > "$work/$name.log" 2>&1
+      docker rm -fv "$name" >/dev/null || rc=1
+    fi
+  done
+  if docker network inspect "$network" >/dev/null 2>&1; then
+    docker network rm "$network" >/dev/null || rc=1
+  fi
+  rm -rf -- "$work/pgdata" "$work/pds-data"
+  rm -f -- "$work/"*.env
+  if [[ -s $work/containers.before ]] && ! (set -e; checkpoint); then
+    if (( rc == 0 )); then rc=1; fi
+  fi
+  printf 'Rehearsal evidence: %s\n' "$work"
+  exit "$rc"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+resources
+snapshot > "$work/containers.before"
+(cd "$generation" && sha256sum --quiet -c SHA256SUMS)
+echo 'SHA256SUMS: OK'
+docker network create --internal "$network" >/dev/null
+docker_args=(--pull=never --network "$network" --dns 127.0.0.1 --label traefik.enable=false)
+mkdir "$work/pgdata"
+password=$(openssl rand -hex 24)
+printf 'POSTGRES_PASSWORD=%s\n' "$password" > "$work/pg.env"
+docker run -d --name "$pg" "${docker_args[@]}" --memory=1g --env-file "$work/pg.env" \
+  --mount "type=bind,src=$work/pgdata,dst=/var/lib/postgresql/data" \
+  "$(<"$generation/postgres/image")" > /dev/null
+for ((i=0; i<60; i++)); do
+  if docker exec "$pg" pg_isready -h 127.0.0.1 -U postgres -d postgres >/dev/null 2>&1; then break; fi
+  sleep 1
+done
+(( i < 60 )) || die 'Rehearsal PostgreSQL did not start'
+
+dbs=(relay tap appview bsync ozone)
+if [[ $mode = pre-cutover* ]]; then dbs=(moderation sync appview bgs carstore search); fi
+for db in "${dbs[@]}"; do
+  docker exec "$pg" createdb -U postgres "$db"
+  docker exec -i "$pg" pg_restore -U postgres --exit-on-error --no-owner --no-privileges -d "$db" \
+    < "$generation/postgres/$db.dump" > "$work/$db.restore.log" 2>&1
+  python3 "$backup_scripts/backup-postgres.py" counts "$pg" "$db" > "$work/$db.counts"
+  if [[ -f $generation/postgres/$db.counts ]]; then
+    cmp -s "$generation/postgres/$db.counts" "$work/$db.counts" || die "Restored row counts differ for $db"
+  elif [[ $mode != pre-cutover-local ]]; then
+    die "Source row counts missing for $db"
+  fi
+  printf 'pg_restore %s: OK\n' "$db"
+done
+checkpoint
+
+counts() {
+  docker exec -i "$pg" psql -XqAt -v ON_ERROR_STOP=1 -U postgres -d moderation <<'SQL'
+SELECT format('SELECT %L, count(*) FROM %I.%I', tablename, schemaname, tablename)
+FROM pg_tables WHERE schemaname = 'public' AND tablename NOT LIKE '%migration%' ORDER BY tablename
+\gexec
+SQL
+}
+
+wait_http() {
+  local name=$1 port=$2
+  local attempt
+  for ((attempt=0; attempt<60; attempt++)); do
+    if docker exec "$name" node -e '
+      fetch("http://127.0.0.1:" + process.argv[1] + "/xrpc/_health", {signal: AbortSignal.timeout(1000)})
+        .then(r => { if (!r.ok) process.exitCode = 1 })
+    ' "$port" >/dev/null 2>&1; then return; fi
+    [[ $(docker inspect -f '{{.State.Running}}' "$name") = true ]] || break
+    sleep 1
+  done
+  die "$name did not reach health"
+}
+
+if [[ $mode = pre-cutover* ]]; then
+  counts > "$work/moderation.before"
+  jq -r '.[0].Config.Env[] | select(test("^OZONE_(SERVER_DID|PUBLIC_URL|ADMIN_DIDS|ADMIN_PASSWORD|SIGNING_KEY_HEX|APPVIEW_URL|APPVIEW_DID)="))' \
+    "$generation/inspect/sunaba-network-moderation-1.json" > "$work/ozone.env"
+  printf 'OZONE_DB_POSTGRES_URL=postgres://postgres:%s@%s/moderation\n' "$password" "$pg" >> "$work/ozone.env"
+  docker run -d --name "$ozone" "${docker_args[@]}" --memory=1g --env-file "$work/ozone.env" \
+    -e OZONE_PORT=3000 -e OZONE_DB_MIGRATE=1 -e OZONE_DID_PLC_URL=http://127.0.0.1:1 \
+    sunaba-staging/ozone:c03ed61597ac171a98832a9fc24a96728d48fcb310eab6fc74ac6b333863556d > /dev/null
+  wait_http "$ozone" 3000
+  echo 'Ozone migration and health: OK'
+  counts > "$work/moderation.after"
+  # New tables are expected. Report any old tables with changed row counts.
+  awk -F'|' 'NR==FNR {old[$1]=$2; next} $1 in old {if (old[$1]!=$2) print $1,old[$1],$2; delete old[$1]} END {for (t in old) print t, old[t], "missing"}' \
+    "$work/moderation.before" "$work/moderation.after" > "$work/moderation.diff"
+  [[ ! -s $work/moderation.diff ]] || die 'Ozone table counts changed; inspect moderation.diff'
+fi
+checkpoint
+
+pds_inspect=$generation/pds-container.json
+if [[ $mode = pre-cutover* ]]; then pds_inspect=$generation/inspect/sunaba-io-pds-1.json; fi
+pds_image=$(jq -r '.[0].Image' "$pds_inspect")
+jq -r '.[0].Config.Env[] | select(test("^PDS_(HOSTNAME|JWT_SECRET|ADMIN_PASSWORD|PLC_ROTATION_KEY_K256_PRIVATE_KEY_HEX|SERVICE_HANDLE_DOMAINS)="))' \
+  "$pds_inspect" > "$work/pds.env"
+jq -r '.[0].Config.Env[] | select(startswith("PDS_PORT="))' "$pds_inspect" >> "$work/pds.env"
+port=$(sed -n 's/^PDS_PORT=//p' "$work/pds.env")
+port=${port:-3000}
+
+pds_rehearse() {
+  local image=$1 run=$2 db
+  mkdir "$work/pds-data"
+  tar -xf "$generation/pds/actors.tar" -C "$work/pds-data"
+  for db in "${sql_dbs[@]}"; do cp "$generation/pds/$db.sqlite" "$work/pds-data/"; done
+  python3 "$backup_scripts/backup-pds.py" inspect "$work/pds-data" "$work/accounts.json" \
+    "$work/$run-blobs.json" "$work/$run-missing-blobs.json"
+  if [[ -f $generation/pds-blob-references.json ]]; then
+    cmp -s "$generation/pds-blob-references.json" "$work/$run-blobs.json" || die "Restored actor blob references differ"
+  fi
+  if [[ -f $generation/pds-missing-blob-references.json ]]; then
+    cmp -s "$generation/pds-missing-blob-references.json" "$work/$run-missing-blobs.json" ||
+      die "Restored missing actor blob references differ"
+  fi
+  docker run -d --name "$pds" "${docker_args[@]}" --memory=1g --env-file "$work/pds.env" \
+    -e PDS_DATA_DIRECTORY=/data -e PDS_BLOBSTORE_DISK_LOCATION=/data/blobs \
+    -e PDS_CRAWLERS= -e PDS_SPACES_MIGRATION=disabled -e PDS_DID_PLC_URL=http://127.0.0.1:3100 \
+    --mount "type=bind,src=$work/pds-data,dst=/data" \
+    --mount "type=bind,src=$work/accounts.json,dst=/accounts.json,readonly" \
+    "$image" > /dev/null
+  wait_http "$pds" "$port"
+  docker exec -i "$pds" node --input-type=module - "$port" < "$backup_scripts/restore-pds-api.mjs" > "$work/$run-api.json"
+  docker logs "$pds" > "$work/$run-pds.log" 2>&1
+  docker rm -fv "$pds" >/dev/null
+  rm -rf -- "$work/pds-data"
+  printf 'PDS %s: health, describeRepo, getRepo, listBlobs OK\n' "$run"
+}
+pds_rehearse "$pds_image" saved
+checkpoint
+if [[ $mode = pre-cutover* ]]; then
+  pds_rehearse sunaba-staging/pds:56a265473c54e76aa69902f73a6ec6eb44d90b49a40526a725bcf69ec3e22f93 next
+  cmp -s "$work/saved-api.json" "$work/next-api.json" || die 'Repo or blob API summary changed on the new PDS'
+fi
+if [[ $mode != pre-cutover-local ]]; then
+  python3 "$backup_scripts/backup-s3-inventory.py" verify "$generation" "$work/saved-blobs.json"
+fi
+checkpoint

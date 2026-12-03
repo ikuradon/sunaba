@@ -1,0 +1,6 @@
+[Unit]
+Description=Record a sunaba backup failure
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/logger --priority daemon.err --tag sunaba-backup -- 'Backup failed on suwako. Check sunaba-backup.service and the latest successful generation.'
