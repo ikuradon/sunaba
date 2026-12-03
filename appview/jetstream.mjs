@@ -8,6 +8,7 @@ import { IdResolver } from '@atproto/identity'
 import { handleTapEvent, IngestDidResolver } from './ingest-event.mjs'
 import { orderedIngest } from './ingest-order.mjs'
 import { identityFetch } from './identity-fetch.mjs'
+import { snapshotBatch } from './counterpart-snapshot.mjs'
 import { healthServer } from './worker-health.mjs'
 import { counterpartCollections, jetstreamEvent, jetstreamOptions, wantedDids } from './jetstream-event.mjs'
 
@@ -22,26 +23,37 @@ const endpoints = (process.env.SUNABA_JETSTREAM_URLS ?? '').split(',').filter(Bo
   }
   return url
 })
-const stats = { state: endpoints.length ? 'starting' : 'disabled', tracked: 0 }
+const stats = { state: endpoints.length ? 'starting' : 'disabled', tracked: 0, snapshotRetrying: 0, snapshotAbsent: 0 }
 const health = healthServer(() => ['disabled', 'idle', 'connected'].includes(stats.state), stats)
 const shutdown = new AbortController()
 process.once('SIGTERM', () => shutdown.abort())
 const database = new Database({ url: process.env.DATABASE_URL })
 const db = database.db
 const plcUrl = process.env.BSKY_DID_PLC_URL
+const timedFetch = async (url, init) => {
+  const response = await identityFetch(url, {
+    ...init, signal: AbortSignal.any([AbortSignal.timeout(8000), ...(init?.signal ? [init.signal] : [])]),
+  })
+  // The upstream did:web resolver otherwise treats every HTTP error as a missing DID.
+  if (!response.ok && response.status !== 404) {
+    await response.body?.cancel()
+    throw Object.assign(new Error('DID document HTTP ' + response.status), { httpStatus: response.status })
+  }
+  return response
+}
+const snapshotResolver = new IdResolver({ plcUrl, fetch: timedFetch, timeout: 8000 })
 const idResolver = new IdResolver({ plcUrl, fetch: identityFetch })
 idResolver.did = new IngestDidResolver(plcUrl, identityFetch)
 const subscription = new RepoSubscription({ service: '', db: database, idResolver, backgroundConcurrency: 1 })
 const inlineAggregates = process.env.SUNABA_INLINE_AGGREGATES === 'true'
 const receive = orderedIngest(db, handleTapEvent({
   db: database, subscription, inlineAggregates, hydrateActor: true,
-}), 'jetstream')
+}), 'jetstream', 'counterpart', database)
 const collections = process.env.SUNABA_LIMIT_COUNTERPART_COLLECTIONS === 'true' ? counterpartCollections : undefined
 const dictionary = endpoints.length ? await readFile(new URL('./jetstream-zstd.dict', import.meta.url)) : null
 let overflow = 0
 async function currentDids() {
   const rows = await db.selectFrom('sunaba_tracking')
-    .innerJoin('sunaba_tap_managed', 'sunaba_tap_managed.did', 'sunaba_tracking.did')
     .select('sunaba_tracking.did').where('role', '=', 'counterpart').orderBy('sunaba_tracking.did').execute()
   const wanted = wantedDids(rows)
   if (wanted.overflow && wanted.overflow !== overflow) console.warn('Jetstream DID limit exceeded', wanted.overflow)
@@ -133,6 +145,13 @@ async function connect(endpoint, initialDids) {
     if (!shutdown.signal.aborted) stats.state = 'reconnecting'
   }
 }
+let snapshotTask
+const snapshotTimer = endpoints.length && setInterval(() => {
+  if (snapshotTask || shutdown.signal.aborted) return
+  snapshotTask = snapshotBatch({ db, index: subscription.indexingSvc, resolver: snapshotResolver, stats })
+    .catch(error => console.warn('Counterpart snapshot batch failed', { kind: error.name, code: error.code }))
+    .finally(() => { snapshotTask = undefined })
+}, 2000)
 try {
   let endpoint = 0
   while (!shutdown.signal.aborted) {
@@ -153,6 +172,8 @@ try {
 } catch (error) {
   if (!shutdown.signal.aborted) throw error
 } finally {
+  clearInterval(snapshotTimer)
+  await snapshotTask
   health.close()
   await database.close()
 }

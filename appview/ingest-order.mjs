@@ -1,13 +1,17 @@
+export async function lockDid(trx, did) {
+  await trx.selectNoFrom(eb => eb.fn('pg_advisory_xact_lock', [
+    eb.fn('hashtext', [eb.val(did)]),
+  ]).as('lock')).execute()
+}
+
 // Tap and Jetstream can see different revisions of the same record during
 // backfill. A DID lock also serializes deletes with account events.
-export function orderedIngest(db, receive, source, scope = source === 'jetstream' ? 'counterpart' : undefined) {
+export function orderedIngest(db, receive, source, scope = source === 'jetstream' ? 'counterpart' : undefined, database) {
   return async (event, { ack }) => {
-    const role = await db.transaction().execute(async trx => {
-      await trx.selectNoFrom(eb => eb.fn('pg_advisory_xact_lock', [
-        eb.fn('hashtext', [eb.val(event.did)]),
-      ]).as('lock')).execute()
+    const persist = async (trx, txn) => {
+      await lockDid(trx, event.did)
       const tracking = await trx.selectFrom('sunaba_tracking').select('role')
-        .where('did', '=', event.did).executeTakeFirst()
+        .where('did', '=', event.did).forShare().executeTakeFirst()
       if (!tracking || (scope && tracking.role !== scope)) return
       const key = event.type === 'record'
         ? [event.did, event.collection, event.rkey].join('/') : event.did
@@ -17,17 +21,29 @@ export function orderedIngest(db, receive, source, scope = source === 'jetstream
         .where('key', '=', key).executeTakeFirst()
       if (rev && previous?.rev && rev < previous.rev) return
       if (time_us && previous?.time_us && time_us <= Number(previous.time_us)) return
-      // Tap's backfill identity snapshot has no revision or timestamp.
-      if (source === 'tap' && event.type === 'identity' && previous?.time_us &&
-          tracking.role === 'counterpart') return
-      await receive(event, { ack: async () => {} })
+      const account = database && event.type === 'identity' && event.status !== undefined
+      if (account && !event.isActive) {
+        // Establish the guard before a potentially non-atomic upstream unindex.
+        // Keep it even if the event must be replayed.
+        await db.insertInto('sunaba_counterpart_blocked').values({ did: event.did })
+          .onConflict(c => c.column('did').doNothing()).execute()
+      }
+      await receive(event, { ack: async () => {}, txn })
+      if (account && event.isActive) {
+        const blocked = await trx.deleteFrom('sunaba_counterpart_blocked')
+          .where('did', '=', event.did).returning('did').executeTakeFirst()
+        if (blocked) await trx.deleteFrom('sunaba_counterpart_snapshot').where('did', '=', event.did).execute()
+      }
       if (rev || time_us) {
         const values = { key, rev: rev ?? previous?.rev ?? null, time_us: time_us ?? previous?.time_us ?? null }
         await trx.insertInto('sunaba_event_version').values(values)
           .onConflict(c => c.column('key').doUpdateSet(values)).execute()
       }
       return tracking.role
-    })
+    }
+    const role = database
+      ? await database.transaction(txn => persist(txn.db, txn))
+      : await db.transaction().execute(trx => persist(trx))
     await ack()
     return role
   }

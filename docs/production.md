@@ -1,10 +1,10 @@
 # 本番 sunaba-prod
 
-本番は suwako の `/srv/compose/sunaba-prod` に配置する。PostgreSQL の DB は `relay`、メンバー用の `tap`、相手用の `tap_counterparts`、`appview`、`bsync`、`ozone`。PDS の正本は `data/pds` と既存 S3。relay の `/events` はバックアップ対象外で、PDS から再構築する。Jetstream のカーソル、メンバー、関係と猶予は `appview` DB に保存する。相手用 Tap の DB は、その関係と相手 PDS の公開 repo から再構築できる。
+本番は suwako の `/srv/compose/sunaba-prod` に配置する。PostgreSQL の DB は `relay`、メンバー用の `tap`、`appview`、`bsync`、`ozone`。PDS の正本は `data/pds` と既存 S3。relay の `/events` はバックアップ対象外で、PDS から再構築する。Jetstream のカーソル、メンバー、関係と猶予は `appview` DB に保存する。相手の初回取得状態も `appview` に保存する。
 
 ## 事前配置
 
-切替前に T11 の保全セットのチェックサムと復元結果を確認する。**S3 の復旧、完全なコピーと CID 照合、DNS `relay.sunaba.network`、独立レビュー、staging での A5 検証が通るまで切り替えない。** 利用可能メモリが 40 GiB 未満、OOM、同居ルーターや既存証明書の変化、Ozone の移行失敗、予期しない DID 文書変更を検知した場合は停止する。全プロファイルの上限は 15.5 GiB（常駐 14.75 GiB、ops 768 MiB）。事前配置時は staging を停止する。
+切替前に T11 の保全セットのチェックサムと復元結果を確認する。**S3 の復旧、完全なコピーと CID 照合、DNS `relay.sunaba.network`、独立レビュー、staging での A5 検証が通るまで切り替えない。** 利用可能メモリが 40 GiB 未満、OOM、同居ルーターや既存証明書の変化、Ozone の移行失敗、予期しない DID 文書変更を検知した場合は停止する。全プロファイルの上限は 13.25 GiB（常駐 12.5 GiB、ops 768 MiB）。事前配置時は staging を停止する。
 
 murasa で以下を実行する。両 UI は各ビルドに約 8 GiB を見込み、順番にビルドする。
 
@@ -40,7 +40,7 @@ ingress_aliases() {
     jq -r '.[]?' | sort
 }
 ingress_aliases > artifacts/ingress.before
-scripts/production-compose up -d --wait postgres sunaba-prod-relay tap-members tap-counterparts bsync dataplane sunaba-prod-api ingest ingest-counterparts jetstream
+scripts/production-compose up -d --wait postgres sunaba-prod-relay tap-members bsync dataplane sunaba-prod-api ingest jetstream
 ingress_aliases > artifacts/ingress.after
 test "$(grep -cx api artifacts/ingress.before)" = "$(grep -cx api artifacts/ingress.after)"
 ! comm -13 artifacts/ingress.before artifacts/ingress.after | grep -Ev '^sunaba-prod-'
@@ -187,7 +187,7 @@ T14 では 11 コンテナのヘルス、2 メンバーと 980 相手 DID、事�
 4. relay の `HasActiveConnection`、`ingest` の member 数、`jetstream` の connected と cursor、Ozone のラベル同期を確認する。まず読み取りの確認を行い、投稿・フォロー・通知・Ozone のラベル付与などの書き込み確認は別途指示に従う。Ozone のラベルとは別に、承認後、試験アカウント用の投稿だけを期限付きテイクダウンし、AppView から取得できなくなることを確認する。解除して同じ投稿が取得できることと、daemon ログにイベント配信エラーがないことを確かめる。
 
    ```bash
-   scripts/production-compose logs --since 10m sunaba-prod-relay tap-members ingest tap-counterparts ingest-counterparts jetstream labels ozone-daemon
+   scripts/production-compose logs --since 10m sunaba-prod-relay tap-members ingest jetstream labels ozone-daemon
    scripts/verify-production
    ```
 
@@ -207,40 +207,147 @@ scripts/production-compose run --rm -T --no-deps ops node production-relay.mjs u
 scripts/production-compose run --rm -T --no-deps ops node production-relay.mjs register pds.example.net
 ```
 
-登録後は `tap-members` と `ingest` が登録 PDS のメンバーを全コレクションで取り込む。メンバーの登録解除と相手の関係は従来どおり AppView DB に反映する。相手の登録は `ingest-counterparts` が独立して処理する。定期更新を待たずにホスト一覧を再取得する場合は、`scripts/production-compose restart ingest` を実行する。公開 relay は health、subscribeRepos、listRepos、listHosts のみ。管理 API は公開しない。
+登録後は `tap-members` と `ingest` が登録 PDS のメンバーを全コレクションで取り込む。メンバーの登録解除と相手の関係は従来どおり AppView DB に反映する。メンバーの投稿やフォロー等から相手の追跡を開始する。相手のレコードから追跡範囲は広げない。定期更新を待たずにホスト一覧を再取得する場合は、`scripts/production-compose restart ingest` を実行する。公開 relay は health、subscribeRepos、listRepos、listHosts のみ。管理 API は公開しない。
 
-Tap は relay と同じ Indigo `c6fa5eee` に固定する。`repos/add` は DID を解決し、公開 IP への接続に制限した transport で PDS の `getRepo` 全体を読み、署名を検証する。相手の履歴は `tap-counterparts` が profile、post、repost のみを outbox に載せる。相手の live は公式 Jetstream の `wantedDids` と同じ 3 コレクションの `wantedCollections` で読み取る。相手の最初の live レコードでは DID とハンドルを照合して actor 行を初期化する。プロフィール欄は profile の live イベントか履歴の取り込みで埋まる。identity/account イベントは継続して扱う。空集合時は接続せず、10,000 件を超えた分は警告しながら購読対象外となる。Jetstream は署名・MST の検証がなく、配信元を信頼する。再接続時は DB のカーソルから 5 秒巻き戻し、既処理の revision・時刻・CID を照合する。長期停止で配信元のリプレイ期間を超えた場合は、期間中のイベントをすべて復元できない。測定では 981 DID 指定で約 4.3 MB/日（圧縮なし）、公式 firehose 直結は約 119 GB/日だった。
+Tap は relay と同じ Indigo `c6fa5eee` に固定する。`repos/add` は DID を解決し、公開 IP への接続に制限した transport で PDS の `getRepo` 全体を読み、署名を検証する。Tap の登録先はメンバーに限る。相手の追跡開始時に、DID が示す公開 PDS の `getRecord` で自己プロフィール、`listRecords` の降順先頭 20 件で投稿を補う。取得済みレコードは保持し、補充による通知は生成しない。一時障害は最大 6 時間間隔の指数バックオフで再試行を続ける。プロフィール、repo、DID の不在を確認した場合は 24 時間後に再確認する。相手の live は公式 Jetstream の `wantedDids` と同じ 3 コレクションの `wantedCollections` で読み取る。相手の最初の live レコードでは DID とハンドルを照合して actor 行を初期化する。プロフィールの変更は Jetstream から反映する。identity/account イベントは継続して扱う。空集合時は接続せず、10,000 件を超えた分は警告しながら購読対象外となる。Jetstream は署名・MST の検証がなく、配信元を信頼する。再接続時は DB のカーソルから 5 秒巻き戻し、既処理の revision・時刻・CID を照合する。長期停止で配信元のリプレイ期間を超えた場合は、期間中のイベントをすべて復元できない。測定では 981 DID 指定で約 4.3 MB/日（圧縮なし）、公式 firehose 直結は約 119 GB/日だった。
 
 相手から sunaba メンバーへのフォロー・いいねは通知やフォロワー数・いいね数に入らない。追跡中の相手の新規投稿に含まれるメンション・返信・引用と、新規リポストは通知対象。通知設定など AppView の通常の条件は適用される。相手の block、list、listitem、threadgate、postgate、feed generator、starter pack は取り込まないため、相手のブロック・リストに基づく制限や返信制限はこの AppView に反映されない。件数は結果整合で、同じ対象への同時書き込み中は差が出ることがある。
 
-Tap の ACK は DB への書き込みと集計が終わってから返す。各ワーカーは DID ごとの順序を保ち、異なる DID は最大 4 フレーム並行で処理する。処理中の同じイベント ID は一度だけ適用する。別々の outbox により相手の取り込みがメンバーの配信を占有しない。再送待ちは 180 秒、outbox の目安はメンバー 4,000、相手 1,500。Tap は取得した CAR をまとめて処理するため、実際の件数はこの目安を超えることがある。
+Tap の ACK は DB への書き込みと集計が終わってから返す。各ワーカーは DID ごとの順序を保ち、異なる DID は最大 4 フレーム並行で処理する。処理中の同じイベント ID は一度だけ適用する。再送待ちは 180 秒、outbox の目安は 4,000。Tap は取得した CAR をまとめて処理するため、実際の件数はこの目安を超えることがある。
 
-### 単一 Tap から分割構成への移行
+### 相手用 Tap からの移行
 
-変更後の Compose と、RootFS を照合した新 AppView イメージを配置する。この移行ブロックはファイルとして保存し、suwako で Bash から実行する。旧 Tap の DB は `tap_unsplit` に退避する。再開時はどの DB が存在するか確認して失敗した箇所から進める。
+独立レビューと適用指示の後、suwako で root として実行する。最初のブロックで相手用 Tap の ACK の進行を確認して停止し、停止後の DB を退避する。未取得の全履歴はここで打ち切り、既存の AppView 履歴は保持する。実行中は PDS・Web・Ozone・AppView API を稼働させたまま、メンバー ingest と Jetstream の再作成中に取り込みが短時間中断する。
+
+murasa で承認済み HEAD のイメージを作り、`scripts/production-images save core | ssh root@suwako docker load` で転送する。suwako の root 専用ディレクトリへ同じ HEAD の `compose.production.yaml` と `scripts/verify-production`、ビルドが生成した `env/production-core.env`（`PRODUCTION_APPVIEW_IMAGE` と `# APPVIEW_ROOTFS_SHA256` を含む）を相対パスどおりに配置し、そのディレクトリを `T20_RELEASE_DIR` に設定する。配布物の RootFS は `scripts/production-images verify core "$T20_RELEASE_DIR/env/production-core.env"` で照合する。`T20_APPVIEW_ID` には照合済み AppView イメージを `docker image inspect --format '{{.Id}}'` して得られる `sha256:` 付きの完全 ID を指定する。各ブロックを Bash ファイルに保存して実行できる。
 
 ```bash
 set -euo pipefail
 cd /srv/compose/sunaba-prod
-scripts/production-compose stop ingest jetstream
-old_tap=$(docker ps -q --filter label=com.docker.compose.project=sunaba-prod \
-  --filter label=com.docker.compose.service=tap)
-[[ $old_tap =~ ^[0-9a-f]+$ ]]
-docker stop "$old_tap"
-scripts/production-compose exec -T postgres psql -X -v ON_ERROR_STOP=1 -U postgres -d postgres \
-  -c 'ALTER DATABASE tap RENAME TO tap_unsplit' </dev/null
-scripts/production-compose exec -T postgres createdb -U postgres tap </dev/null
-scripts/production-compose exec -T postgres createdb -U postgres tap_counterparts </dev/null
-scripts/production-compose up -d --no-deps --wait tap-members
-scripts/production-compose up -d --no-deps --wait ingest
-scripts/production-compose up -d --no-deps --wait tap-counterparts
-scripts/production-compose up -d --no-deps --wait ingest-counterparts
-scripts/production-compose up -d --no-deps --wait jetstream
+umask 077
+: "${T20_RELEASE_DIR:?}" "${T20_APPVIEW_ID:?}"
+release=$(realpath "$T20_RELEASE_DIR")
+[[ $T20_APPVIEW_ID =~ ^sha256:[a-f0-9]{64}$ ]]
+test -s "$release/compose.production.yaml"
+test -s "$release/scripts/verify-production"
+test -s "$release/env/production-core.env"
+scripts/production-images verify core "$release/env/production-core.env"
+image=$(sed -n 's/^PRODUCTION_APPVIEW_IMAGE=//p' "$release/env/production-core.env")
+[[ $(docker image inspect --format '{{.Id}}' "$image") == "$T20_APPVIEW_ID" ]]
+# 稼働中のファイルを変えずに、新 Compose と本番の環境・上書き設定を解決する。
+preview=(docker compose -p sunaba-prod --project-directory "$PWD" -f "$release/compose.production.yaml"
+  --env-file env/production.env --env-file "$release/env/production-core.env" --env-file env/production-ui.env)
+backend=${SUNABA_BLOB_BACKEND-$(sed -n 's/^SUNABA_BLOB_BACKEND=//p' env/production.env)}
+blob_override=${SUNABA_BLOB_HOST_OVERRIDE-$(sed -n 's/^SUNABA_BLOB_HOST_OVERRIDE=//p' env/production.env)}
+case "${backend:-minio}:$blob_override" in
+  minio:) ;;
+  minio:149.28.29.200) preview+=(-f "$PWD/config/production-blob-override.yaml") ;;
+  r2:) preview+=(-f "$PWD/config/production-r2.yaml" --env-file env/r2.env) ;;
+  *) exit 2 ;;
+esac
+"${preview[@]}" config --quiet
+stamp=$(date -u +%Y%m%dt%H%M%Sz)
+backup=$(mktemp -d "/srv/backup/sunaba/t20-${stamp}.XXXXXXXX")
+compose=(scripts/production-compose)
+files=(compose.production.yaml scripts/production-compose scripts/verify-production
+  env/production.env env/production-core.env env/production-ui.env
+  config/production-blob-override.yaml config/production-r2.yaml)
+for optional in .env env/r2.env; do
+  if [[ -f $optional ]]; then files+=("$optional"); fi
+done
+tar -cf "$backup/old-config.tar" -- "${files[@]}"
+tar -tf "$backup/old-config.tar" >/dev/null
+printf 'services:\n' > "$backup/rollback-images.yaml"
+for service in ingest jetstream tap-counterparts ingest-counterparts; do
+  cid=$("${compose[@]}" ps -q "$service")
+  [[ $cid =~ ^[0-9a-f]+$ ]]
+  image_id=$(docker inspect --format '{{.Image}}' "$cid")
+  tag="sunaba-rollback/$service:$stamp"
+  docker image tag "$image_id" "$tag"
+  printf '  %s:\n    image: %s\n' "$service" "$tag" >> "$backup/rollback-images.yaml"
+  printf '%s %s\n' "$tag" "$image_id" >> "$backup/images.txt"
+done
+
+tap_sql() {
+  "${compose[@]}" exec -T postgres psql -XqAt -v ON_ERROR_STOP=1 -U postgres -d tap_counterparts -c "$1" </dev/null
+}
+tap_sql 'SELECT state,count(*) FROM repos GROUP BY state ORDER BY state'
+outbox_sql='SELECT count(*),coalesce(min(id),0) FROM outbox_buffers'
+IFS='|' read -r count_before oldest_before < <(tap_sql "$outbox_sql")
+sleep 15  # Tap は低負荷時に ACK 済み行を 10 秒ごとに削除する
+IFS='|' read -r count_after oldest_after < <(tap_sql "$outbox_sql")
+printf 'outbox count/min(id): %s/%s -> %s/%s\n' "$count_before" "$oldest_before" "$count_after" "$oldest_after"
+(( count_before == 0 || count_after < count_before || oldest_after > oldest_before ))
+
+for service in ingest-counterparts tap-counterparts; do
+  cid=$("${compose[@]}" ps -q "$service")
+  [[ $cid =~ ^[0-9a-f]+$ ]]
+  "${compose[@]}" stop -t 60 "$service"
+  [[ $(docker inspect --format '{{.State.Running}}' "$cid") == false ]]
+done
+tap_sql "$outbox_sql" > "$backup/outbox-count.txt"
+"${compose[@]}" exec -T postgres pg_dump -U postgres -Fc tap_counterparts </dev/null > "$backup/tap_counterparts.dump"
+"${compose[@]}" exec -T postgres pg_restore --list < "$backup/tap_counterparts.dump" > "$backup/archive-list.txt"
+grep -q 'TABLE DATA public outbox_buffers ' "$backup/archive-list.txt"
+grep -q 'TABLE DATA public firehose_cursors ' "$backup/archive-list.txt"
+(cd "$backup" && sha256sum old-config.tar rollback-images.yaml images.txt tap_counterparts.dump > SHA256SUMS &&
+  sha256sum -c SHA256SUMS)
+printf 'T20_BACKUP_DIR=%s\n' "$backup"
 ```
 
-この手順で再作成するのは取り込みサービスだけ。AppView のデータ、メンバー・関係、ラベル、Jetstream カーソルは保持する。破棄前に、旧 Tap の停止済みコンテナと退避 DB を確認する。
+表示された退避先を `T20_BACKUP_DIR` に設定し、同じ配布一式を使って次のブロックを実行する。旧相手用 DB と停止済みコンテナを保持するため、この期間は Compose の `--remove-orphans` と `down -v` を使わない。既存の停止条件に加え、再開後に Jetstream のメモリと再起動を確認する。
 
-相手用 Tap は resync 6 並行、Go のメモリ目安は 1400 MiB、コンテナ上限は 2 GiB。大きな repo の CAR 処理中は `docker stats` と `RestartCount`・`OOMKilled` を確認し、`tap_counterparts.repos` の state 別件数と処理件数で履歴の進み方を見る。
+```bash
+set -euo pipefail
+cd /srv/compose/sunaba-prod
+: "${T20_RELEASE_DIR:?}" "${T20_APPVIEW_ID:?}" "${T20_BACKUP_DIR:?}"
+backup=$(realpath "$T20_BACKUP_DIR")
+compose=(scripts/production-compose)
+(cd "$backup" && sha256sum -c SHA256SUMS)
+image=$(sed -n 's/^PRODUCTION_APPVIEW_IMAGE=//p' "$T20_RELEASE_DIR/env/production-core.env")
+[[ $(docker image inspect --format '{{.Id}}' "$image") == "$T20_APPVIEW_ID" ]]
+install -m 0644 "$T20_RELEASE_DIR/compose.production.yaml" compose.production.yaml
+install -m 0600 "$T20_RELEASE_DIR/env/production-core.env" env/production-core.env
+install -m 0755 "$T20_RELEASE_DIR/scripts/verify-production" scripts/verify-production
+"${compose[@]}" config --quiet
+"${compose[@]}" stop -t 60 jetstream
+"${compose[@]}" exec -T postgres psql -XqAt -v ON_ERROR_STOP=1 -U postgres -d appview \
+  -c "SELECT time_us FROM sunaba_jetstream_cursor WHERE stream='counterparts'" </dev/null > "$backup/jetstream-cursor.txt"
+"${compose[@]}" up -d --no-deps --wait ingest
+"${compose[@]}" up -d --no-deps --wait jetstream
+scripts/verify-production
+jetstream_cid=$("${compose[@]}" ps -q jetstream)
+[[ $jetstream_cid =~ ^[0-9a-f]+$ ]]
+docker stats --no-stream --format '{{.Name}} {{.MemUsage}} {{.MemPerc}}' "$jetstream_cid"
+docker inspect --format 'restarts={{.RestartCount}} oom={{.State.OOMKilled}}' "$jetstream_cid"
+```
+
+初回取得が進む間は同じ `docker stats` と `docker inspect` を繰り返し、`verify-production` が出す `snapshotCompleted`、`snapshotFailures`、一時障害で再試行待ちの `snapshotRetrying`、不在で再確認待ちの `snapshotAbsent` を確認する。台帳にある欠損 URI はライブの更新・削除を優先してスナップショットからの追加を省く。既存のプロフィール欠損だけを補う場合は suwako の本番ディレクトリで `scripts/production-compose exec -T ingest node backfill-counterpart-profiles.mjs </dev/null` を実行して件数を確認する。適用する際は同じコマンドのスクリプト名の後に `--apply` を付ける。
+
+戻す場合は退避先を `T20_BACKUP_DIR` に指定して実行する。AppView と相手用 Tap の DB はそのまま使う。旧 `ingest-counterparts` が `sunaba_tap_managed` を更新し、新スナップショット表は旧コードから参照されない。相手用 Tap DB の dump は、別途復元が必要な障害に備えて保持する。
+
+```bash
+set -euo pipefail
+cd /srv/compose/sunaba-prod
+: "${T20_BACKUP_DIR:?}"
+backup=$(realpath "$T20_BACKUP_DIR")
+(cd "$backup" && sha256sum -c SHA256SUMS)
+while read -r tag expected; do
+  [[ $(docker image inspect --format '{{.Id}}' "$tag") == "$expected" ]]
+done < "$backup/images.txt"
+scripts/production-compose stop -t 60 jetstream ingest
+umask 077
+tar -xf "$backup/old-config.tar"
+old=(scripts/production-compose -f "$backup/rollback-images.yaml")
+"${old[@]}" config --quiet
+"${old[@]}" up -d --no-deps --wait ingest
+"${old[@]}" up -d --no-deps --wait tap-counterparts
+"${old[@]}" up -d --no-deps --wait ingest-counterparts
+"${old[@]}" up -d --no-deps --wait jetstream
+scripts/verify-production
+```
+
+戻したワーカーを再作成する間は退避したイメージ指定を引き続き読み込む。配信元のリプレイ期間を越えた場合は、必要なプロフィールと投稿の範囲を確認してから再照合する。
 
 限定前に取り込んだ範囲外レコードを整理する場合は、先に `appview` の custom dump を `/srv/backup/sunaba` に root 限定で作成し、`pg_restore --list` と SHA256 を照合する。次のコマンドは AppView DB で現時点のメンバー以外の profile・post・repost 以外を、コレクションごとの削除処理で整理する。PDS のレコードには変更を送らない。
 

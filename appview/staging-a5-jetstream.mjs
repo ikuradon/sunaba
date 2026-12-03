@@ -12,13 +12,14 @@ const dictionary = readFileSync(new URL('./jetstream-zstd.dict', import.meta.url
 const filters = new Map()
 const buffered = []
 let lastTimeUs = 0
+let lastUri
 function frame(data) {
   return zstdCompressSync(Buffer.from(JSON.stringify(data)), { dictionary })
 }
 const server = createServer((req, res) => {
   if (req.url !== '/state') return res.writeHead(404).end()
   res.setHeader('content-type', 'application/json')
-  res.end(JSON.stringify({ wantedDids: [...filters.values()].flatMap(set => [...set]), buffered: buffered.length }))
+  res.end(JSON.stringify({ wantedDids: [...filters.values()].flatMap(set => [...set]), buffered: buffered.length, lastUri }))
 })
 const wss = new WebSocketServer({ server, path: '/subscribe', maxPayload: 1_048_576, perMessageDeflate: false })
 wss.on('connection', (socket, req) => {
@@ -61,7 +62,7 @@ function emit(event) {
 let cursor
 const pds = 'http://a5-pds:3000'
 for await (const bytes of websocket(() => {
-  const url = new URL('ws://a5-relay:2470/xrpc/com.atproto.sync.subscribeRepos')
+  const url = new URL('ws://a5-pds:3000/xrpc/com.atproto.sync.subscribeRepos')
   if (cursor !== undefined) url.searchParams.set('cursor', cursor)
   return url
 }, { dataMode: 'binary', heartbeat: {}, shouldReconnect: () => true })) {
@@ -78,6 +79,7 @@ for await (const bytes of websocket(() => {
         commit.cid = record.cid
         commit.record = record.value
       }
+      lastUri = `at://${body.repo}/${collection}/${rkey}`
       emit({ did: body.repo, kind: 'commit', commit })
     }
   } else if (header.t === '#identity') {

@@ -165,19 +165,16 @@ staging も本番と同じ membership、Tap、Jetstream 取り込みを使いま
 
 ### A5 用の 2 台目の PDS
 
-`compose.staging.a5.yaml` の `a5` profile は、2 台目 PDS、公式役 relay、Jetstream の試験用アダプターを追加します。ゾーンや証明書を追加せず、`*.pds.staging.sunaba.network` の既存 TLS を使います。アダプターは公式役 relay の firehose と 2 台目 PDS のレコードから、絞り込み・zstd・カーソル付きの Jetstream フレームを生成します。フォロー解除などのケースを専用 PLC のまま再現でき、公式サービスとの通信は不要です。
+`compose.staging.a5.yaml` の `a5` profile は、2 台目 PDS、Jetstream の試験用アダプターを追加します。ゾーンや証明書を追加せず、`*.pds.staging.sunaba.network` の既存 TLS を使います。アダプターは2 台目 PDS の firehose と同 PDS のレコードから、絞り込み・zstd・カーソル付きの Jetstream フレームを生成します。フォロー解除などのケースを専用 PLC のまま再現でき、公式サービスとの通信は不要です。
 
-`env/a5.env` を 0600 で用意します。`A5_PDS_JWT_SECRET`、`A5_PDS_ADMIN_PASSWORD`、`A5_PDS_ROTATION_KEY`、`A5_RELAY_ADMIN_PASSWORD` はそれぞれ独立した 32-byte の乱数を 16 進表記にします。`SUNABA_JETSTREAM_URLS=wss://a5-jet.pds.staging.sunaba.network/subscribe`、`SUNABA_MEMBERSHIP_INTERVAL_SECONDS=15`、`SUNABA_RELATION_GRACE_SECONDS=25` を設定します。
+`env/a5.env` を 0600 で用意します。`A5_PDS_JWT_SECRET`、`A5_PDS_ADMIN_PASSWORD`、`A5_PDS_ROTATION_KEY` はそれぞれ独立した 32-byte の乱数を 16 進表記にします。`SUNABA_JETSTREAM_URLS=wss://a5-jet.pds.staging.sunaba.network/subscribe`、`SUNABA_MEMBERSHIP_INTERVAL_SECONDS=15`、`SUNABA_RELATION_GRACE_SECONDS=25` を設定します。
 
 ```bash
 cd /srv/compose/sunaba-staging
 a5=(scripts/staging-compose -f compose.staging.a5.yaml --env-file env/a5.env --profile a5)
-"${a5[@]}" up -d --wait postgres
-# 初回のみ
-"${a5[@]}" exec -T postgres createdb -U postgres a5relay
 "${a5[@]}" --profile moderation --profile ozone-ui --profile social-app up -d --wait
 "${a5[@]}" run --rm -T --no-deps ops node staging-a5.mjs
 "${a5[@]}" --profile '*' down
 ```
 
-テストは公開の PDS 2 台目の DID を照合してから公式役 relay に登録し、主 relay への登録と ban を試します。実行結果は stdout に JSON 行で出ます。profile と staging 専用 DB・PDS volume は次回の試験用に保持します。通常運用ではベース構成だけを使い、試験 profile は停止します。
+テストは公開の PDS 2 台目の DID を照合してから外部アカウントの追跡を試します。初回のプロフィールと投稿 20 件、Jetstream での更新・削除、追跡が連鎖しないこと、主 relay への登録と解除によるロール移動を検証します。実行結果は stdout に JSON 行で出ます。profile と staging 専用 DB・PDS volume は次回の試験用に保持します。通常運用ではベース構成だけを使い、試験 profile は停止します。

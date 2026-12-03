@@ -9,7 +9,6 @@ const outside = 'http://a5-pds:3000'
 const api = 'https://api.staging.sunaba.network'
 const ozone = 'https://mod.staging.sunaba.network'
 const mainRelay = 'http://relay:2470'
-const testRelay = 'http://a5-relay:2470'
 const testHost = 'a5-pds.pds.staging.sunaba.network'
 const issuer = process.env.OZONE_DID
 assert(issuer && issuer !== 'did:plc:hjhlwomi2kwyrss5w5i5l7xq')
@@ -94,35 +93,45 @@ try {
   const initial = await request(mainRelay, '/admin/pds/list', { auth: mainAuth })
   const oldEntry = initial.find(row => row.Host === testHost)
   assert(!oldEntry?.Registered, 'A5 test PDS must begin outside')
-  await crawl(testRelay, process.env.A5_RELAY_ADMIN_PASSWORD, testHost)
   const x = await createAccount(primary, 'a5-local-x', process.env.PDS_ADMIN_PASSWORD)
   const y = await createAccount(primary, 'a5-local-y', process.env.PDS_ADMIN_PASSWORD)
   const b = await createAccount(outside, 'a5-ext-b', process.env.A5_PDS_ADMIN_PASSWORD)
   const c = await createAccount(outside, 'a5-ext-c', process.env.A5_PDS_ADMIN_PASSWORD)
-  const first = await post(b, 'A5 post before follow')
+  const earlier = []
+  for (let i = 0; i < 21; i++) earlier.push(await post(b, 'A5 post before follow ' + i))
+  const first = earlier.at(-1)
   await until('A4 new primary account automatically indexed', async () => {
     const row = await member(x)
     const info = await tap(x)
     return row && info?.state === 'active' && { row, info }
   })
   assert(!await member(b) && !await tracked(b) && !await tap(b))
-  log('A1 exclusive external relay prior to follow', { stagingMembers: false, wanted: await wanted() })
+  log('A1 external PDS prior to follow', { stagingMembers: false, wanted: await wanted() })
 
-  await until("A1 external relay produced test events", async () => {
+  await until("A1 external PDS produced test events", async () => {
     const state = await wanted()
-    return state.buffered > 0 && state
+    return state.lastUri === first.uri && state
   })
   await delay(5500)
   const xf = await follow(x, b.did)
   const yf = await follow(y, b.did)
-  await until('A2 follow membership, Tap backfill and wanted set', async () => {
+  await until('A2 follow membership, bounded PDS snapshot and wanted set', async () => {
     const row = await tracked(b)
     const reasons = await edges(b)
     const info = await tap(b)
     const filter = await wanted()
     const oldPost = await seenInFeed(b, first).catch(() => undefined)
-    return row?.role === 'counterpart' && reasons.length === 2 && info?.state === 'active' &&
-      filter.wantedDids.includes(b.did) && oldPost && { row, reasons, info, filter, oldPost }
+    const profile = await xrpc(api, 'app.bsky.actor.getProfile', { actor: b.did }).catch(() => null)
+    const snapshot = await db.selectFrom('sunaba_counterpart_snapshot').selectAll()
+      .where('did', '=', b.did).executeTakeFirst()
+    if (!(row?.role === 'counterpart' && reasons.length === 2 && !info &&
+        filter.wantedDids.includes(b.did) && oldPost && profile?.displayName === 'staging A5 a5-ext-b' &&
+        snapshot?.posts_done && snapshot.profile_done)) return
+    const feed = await xrpc(api, 'app.bsky.feed.getAuthorFeed', { actor: b.did, limit: 30 })
+    const uris = new Set(feed.feed.map(item => item.post.uri))
+    assert.deepEqual(earlier.filter(record => !uris.has(record.uri)), [earlier[0]])
+    return { row, reasons, filter, oldPost, snapshot, visiblePosts: uris.size }
+
   })
   const live = await post(b, 'A5 live external post')
   await until('A2 live Jetstream author feed and follower timeline', async () => {
@@ -132,16 +141,28 @@ try {
     const timeline = await seenInTimeline(x, live)
     return version?.time_us && feed && timeline && { version, feed, timeline }
   })
-  await follow(b, c.did)
-  const marker = await post(b, 'A5 after external follow')
-  await until('A5 external graph indexed without expansion', async () => {
+  const rkey = live.uri.split('/').at(-1)
+  const text = 'A5 edited ' + tag
+  await xrpc(b.origin, 'com.atproto.repo.putRecord', null, {
+    auth: b.auth, body: { repo: b.did, collection: 'app.bsky.feed.post', rkey,
+      record: { $type: 'app.bsky.feed.post', text, createdAt: new Date().toISOString() } },
+  })
+  await until('A2 external live edit', async () => {
+    const feed = await xrpc(api, 'app.bsky.feed.getAuthorFeed', { actor: b.did, limit: 30 })
+    return feed.feed.some(item => item.post.uri === live.uri && item.post.record.text === text)
+  })
+  await remove(b, live)
+  await until('A2 external live delete', async () => !await seenInFeed(b, live))
+  const marker = await add(b, 'app.bsky.feed.post', { text: '@outside',
+    facets: [{ index: { byteStart: 0, byteEnd: 8 },
+      features: [{ $type: 'app.bsky.richtext.facet#mention', did: c.did }] }],
+  })
+  await until('A5 external reference indexed without expansion', async () => {
     const indexed = await seenInFeed(b, marker)
-    const via = await db.selectFrom('follow').select('subjectDid').where('creator', '=', b.did)
-      .where('subjectDid', '=', c.did).executeTakeFirst()
-    if (!indexed || !via) return
+    if (!indexed) return
     const filter = await wanted()
     assert(!await tracked(c) && !await tap(c) && !filter.wantedDids.includes(c.did))
-    return { indexed, via, filter }
+    return { indexed, filter }
   })
   await remove(x, xf)
   await until('A3 first unfollow retains other member relation', async () => {
@@ -159,6 +180,7 @@ try {
     return !await tracked(b) && !await tap(b) && !filter.wantedDids.includes(b.did) && { filter }
   })
 
+  await follow(x, b.did)
   const synthetic = { did: 'did:plc:aaaaaaaaaaaaaaaaaaaaaaaa' }
   await follow(b, synthetic.did)
   if (oldEntry?.Blocked) await request(mainRelay, "/admin/pds/unblock?" + new URLSearchParams({ host: testHost }),
@@ -183,8 +205,12 @@ try {
   await until('A6 banned member and counterpart no longer tracked', async () => {
     const filter = await wanted()
     return !await tap(b) && !await tracked(synthetic) && !await tap(synthetic) &&
+      (await tracked(b))?.role === 'counterpart' && filter.wantedDids.includes(b.did) &&
       !filter.wantedDids.includes(synthetic.did) && { filter }
   })
+  const demoted = await post(b, 'A6 after demotion')
+  await until('A6 demoted account keeps history and receives live', async () =>
+    await seenInFeed(b, first) && await seenInFeed(b, demoted))
   const labeled = await post(x, 'A5 Ozone regression')
   await until('A7 label subject indexed', () => seenInFeed(x, labeled))
   const emit = (createLabelVals, negateLabelVals) => xrpc(ozone, 'tools.ozone.moderation.emitEvent', null, {

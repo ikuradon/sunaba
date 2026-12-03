@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import { isValidDid } from '@atproto/syntax'
 import { decodeAll } from '@atproto/lex-cbor'
 import { websocket } from '@atproto/ws-client'
@@ -139,7 +140,14 @@ export async function createIngestTables(db) {
   await db.schema.createTable('sunaba_tracking').ifNotExists()
     .addColumn('did', 'text', c => c.primaryKey()).addColumn('role', 'text', c => c.notNull())
     .addColumn('expires', 'bigint').execute()
-  await db.schema.createTable('sunaba_tap_managed').ifNotExists()
+  await db.schema.createTable('sunaba_counterpart_snapshot').ifNotExists()
+    .addColumn('did', 'text', c => c.primaryKey())
+    .addColumn('generation', 'text', c => c.notNull())
+    .addColumn('profile_done', 'boolean', c => c.notNull().defaultTo(false))
+    .addColumn('posts_done', 'boolean', c => c.notNull().defaultTo(false))
+    .addColumn('attempts', 'integer', c => c.notNull().defaultTo(0))
+    .addColumn('retry_at', 'bigint').execute()
+  await db.schema.createTable('sunaba_counterpart_blocked').ifNotExists()
     .addColumn('did', 'text', c => c.primaryKey()).execute()
   await db.schema.createTable('sunaba_jetstream_cursor').ifNotExists()
     .addColumn('stream', 'text', c => c.primaryKey()).addColumn('time_us', 'bigint', c => c.notNull()).execute()
@@ -152,7 +160,7 @@ async function chunks(rows, execute) {
   for (let i = 0; i < rows.length; i += 500) await execute(rows.slice(i, i + 500))
 }
 
-export async function reconcileTracking({ db, members, tapDids, tapRequest, scope, graceMs, stats, now = Date.now() }) {
+export async function reconcileTracking({ db, members, tapDids, tapRequest, graceMs, stats, now = Date.now() }) {
   const rows = [...members].map(([did, host]) => ({ did, host }))
   const desired = await db.transaction().execute(async trx => {
     await trx.deleteFrom('sunaba_member').execute()
@@ -166,13 +174,27 @@ export async function reconcileTracking({ db, members, tapDids, tapRequest, scop
     const next = nextTracking(members, edges, previous, now, graceMs)
     await trx.deleteFrom('sunaba_edge').execute()
     await chunks(edges, batch => trx.insertInto('sunaba_edge').values(batch).execute())
-    await trx.deleteFrom('sunaba_tracking').execute()
-    await chunks([...next.values()], batch => trx.insertInto('sunaba_tracking').values(batch).execute())
+    const old = new Map(previous.map(row => [row.did, row]))
+    const removed = previous.filter(row => !next.has(row.did)).map(row => row.did)
+    const changed = [...next.values()].filter(row => {
+      const prior = old.get(row.did)
+      return prior?.role !== row.role || String(prior.expires) !== String(row.expires)
+    })
+    await chunks(removed, batch => trx.deleteFrom('sunaba_tracking').where('did', 'in', batch).execute())
+    await chunks(changed, batch => trx.insertInto('sunaba_tracking').values(batch)
+      .onConflict(c => c.column('did').doUpdateSet(eb => ({
+        role: eb.ref('excluded.role'), expires: eb.ref('excluded.expires'),
+      }))).execute())
+    const invalidated = [...removed, ...changed.filter(row => row.role === 'member').map(row => row.did)]
+    await chunks(invalidated, batch => trx.deleteFrom('sunaba_counterpart_snapshot')
+      .where('did', 'in', batch).execute())
+    const counterparts = [...next.values()].filter(row => row.role === 'counterpart')
+    await chunks(counterparts, batch => trx.insertInto('sunaba_counterpart_snapshot')
+      .values(batch.map(({ did }) => ({ did, generation: randomUUID(), retry_at: 0 })))
+      .onConflict(c => c.column('did').doNothing()).execute())
     return next
   })
-  const wanted = scope === 'member' ? [...members.keys()] : [...desired.keys()]
-  await reconcileTap(wanted, tapDids, tapRequest)
-  if (!scope) await updateManagedDids(db, wanted)
+  await reconcileTap([...members.keys()], tapDids, tapRequest)
   stats.membershipReady = true
   stats.membershipError = false
   stats.members = members.size
@@ -186,24 +208,7 @@ async function reconcileTap(wanted, tapDids, tapRequest) {
   await chunks([...actual].filter(did => !desired.has(did)), batch => tapRequest('remove', batch))
 }
 
-async function updateManagedDids(db, dids) {
-  await db.transaction().execute(async trx => {
-    await trx.deleteFrom('sunaba_tap_managed').execute()
-    await chunks(dids.map(did => ({ did })), batch =>
-      trx.insertInto('sunaba_tap_managed').values(batch).execute())
-  })
-}
-
-export async function reconcileCounterparts(db, tapDids, tapRequest) {
-  const rows = await db.selectFrom('sunaba_tracking').select('did')
-    .where('role', '=', 'counterpart').execute()
-  const wanted = rows.map(({ did }) => did)
-  await reconcileTap(wanted, tapDids, tapRequest)
-  await updateManagedDids(db, wanted)
-  return wanted.length
-}
-
-export function membership({ db, resolver, tapRequest, tapDids, scope, relay, signal, stats }) {
+export function membership({ db, resolver, tapRequest, tapDids, relay, signal, stats }) {
   const intervalMs = Number(process.env.SUNABA_MEMBERSHIP_INTERVAL_SECONDS ?? 600) * 1000
   const graceMs = Number(process.env.SUNABA_RELATION_GRACE_SECONDS ?? 604800) * 1000
   if (!Number.isSafeInteger(intervalMs) || intervalMs < 1000 ||
@@ -232,7 +237,7 @@ export function membership({ db, resolver, tapRequest, tapDids, scope, relay, si
     const rows = await db.selectFrom('sunaba_member').selectAll().execute()
     return new Map(rows.map(({ did, host }) => [did, host]))
   }
-  const reconcile = members => reconcileTracking({ db, members, tapDids, tapRequest, scope, graceMs, stats })
+  const reconcile = members => reconcileTracking({ db, members, tapDids, tapRequest, graceMs, stats })
   const refresh = () => enqueue(async () => {
     const previous = await getMembers()
     const { active, retained } = await inventory(previous)
@@ -253,10 +258,9 @@ export function membership({ db, resolver, tapRequest, tapDids, scope, relay, si
   async function ensureTapActor(did) {
     const { role } = await db.selectFrom('sunaba_tracking').select('role')
       .where('did', '=', did).executeTakeFirst() ?? {}
-    if (role) return
+    if (role === 'member') return
     await enqueue(async () => {
-      // Tap also has nonmember repos. Only the relay can provide evidence
-      // that this unknown DID came from a relay account.
+      // A first member commit can race the relay membership subscriber.
       const status = await request(relay, '/xrpc/com.atproto.sync.getRepoStatus?' + new URLSearchParams({ did }),
         { allow404: true })
       if (status?.did === did && status.status !== 'deleted') await updateFromRelay(did, false)

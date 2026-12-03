@@ -38,25 +38,6 @@ services:
       timeout: 4s
       retries: 20
 
-  a5-relay:
-    profiles: [a5]
-    image: ${STAGING_RELAY_IMAGE:?}
-    pull_policy: never
-    mem_limit: 512m
-    depends_on:
-      postgres: {condition: service_healthy}
-      a5-pds: {condition: service_healthy}
-    environment:
-      RELAY_DISABLE_REQUEST_CRAWL: "true"
-      RELAY_TRUSTED_DOMAINS: a5-pds.pds.staging.sunaba.network
-      RELAY_PLC_HOST: https://plc.staging.sunaba.network
-      RELAY_ADMIN_PASSWORD: ${A5_RELAY_ADMIN_PASSWORD:?}
-      RELAY_PERSIST_DIR: /events
-      DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD:?}@postgres/a5relay?sslmode=disable
-    volumes:
-      - a5-relay:/events
-      - /etc/ssl/certs/ca-certificates.crt:/etc/ssl/certs/ca-certificates.crt:ro
-
   a5-jetstream:
     profiles: [a5]
     image: ${STAGING_APPVIEW_IMAGE:?}
@@ -66,7 +47,8 @@ services:
       default:
         gw_priority: 1
       ingress: {}
-    depends_on: [a5-relay, a5-pds]
+    depends_on:
+      a5-pds: {condition: service_healthy}
     command: [node, staging-a5-jetstream.mjs]
     volumes:
       - ./appview/staging-a5-jetstream.mjs:/app/services/sunaba-appview/staging-a5-jetstream.mjs:ro
@@ -85,8 +67,6 @@ services:
       - ./appview/staging-a5.mjs:/app/services/sunaba-appview/staging-a5.mjs:ro
     environment:
       A5_PDS_ADMIN_PASSWORD: ${A5_PDS_ADMIN_PASSWORD:?}
-      A5_RELAY_ADMIN_PASSWORD: ${A5_RELAY_ADMIN_PASSWORD:?}
 
 volumes:
   a5-pds:
-  a5-relay:
