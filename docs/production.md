@@ -93,7 +93,7 @@ T14 では 11 コンテナのヘルス、2 メンバーと 980 相手 DID、事�
    umask 077
    cd /srv/compose/sunaba-network
    mkdir -p -m 0700 /srv/compose/sunaba-prod/artifacts
-   docker ps -q --filter label=com.docker.compose.project=sunaba-network \
+   docker ps -q --no-trunc --filter label=com.docker.compose.project=sunaba-network \
      > /srv/compose/sunaba-prod/artifacts/legacy-network.running
    docker ps -aq --filter label=com.docker.compose.project=sunaba-network |
      xargs -r docker inspect --format '{{if eq .HostConfig.RestartPolicy.Name "always"}}{{.Id}}{{end}}' |
