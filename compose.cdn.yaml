@@ -5,9 +5,15 @@ services:
     restart: unless-stopped
     mem_limit: 128m
     cpus: 0.50
+    logging: &bounded-logs
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     environment:
-      CDN_CACHE_GENERATION: ${CDN_CACHE_GENERATION:-v1}
-      NGINX_ENVSUBST_FILTER: "^CDN_CACHE_GENERATION$"
+      CDN_CACHE_GENERATION: ${CDN_CACHE_GENERATION:-v2}
+      CDN_TRUSTED_PROXY: ${CDN_TRUSTED_PROXY:-127.0.0.1}
+      NGINX_ENVSUBST_FILTER: "^CDN_(CACHE_GENERATION|TRUSTED_PROXY)$"
     volumes:
       - ./config/cdn/nginx.conf:/etc/nginx/nginx.conf:ro
       - ./config/cdn/nginx.conf.template:/etc/nginx/templates/default.conf.template:ro
@@ -26,6 +32,12 @@ services:
     restart: unless-stopped
     mem_limit: 1g
     cpus: 2
+    logging: *bounded-logs
+    read_only: true
+    tmpfs: [/tmp:size=64m]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    pids_limit: 128
     networks: [cdn-transform, cdn-source]
     labels:
       traefik.enable: "false"
@@ -38,7 +50,7 @@ services:
       IMGPROXY_ONLY_PRESETS: "true"
       IMGPROXY_PRESETS_PATH: /etc/imgproxy/presets
       IMGPROXY_WORKERS: "2"
-      IMGPROXY_REQUESTS_QUEUE_SIZE: "16"
+      IMGPROXY_REQUESTS_QUEUE_SIZE: "4"
       IMGPROXY_DOWNLOAD_TIMEOUT: "5"
       IMGPROXY_TIMEOUT: "15"
       IMGPROXY_MAX_SRC_FILE_SIZE: "8388608"
@@ -65,6 +77,7 @@ services:
     restart: unless-stopped
     mem_limit: 128m
     cpus: 0.50
+    logging: *bounded-logs
     user: node
     read_only: true
     networks: [default, cdn-source]

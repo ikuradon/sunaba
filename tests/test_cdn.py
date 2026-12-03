@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 """Run with Docker Compose and Pillow. Only uses generated local images."""
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 import base64
 import hashlib
 import http.client
@@ -7,13 +9,14 @@ import io
 import json
 from pathlib import Path
 import os
+import random
 import struct
 import subprocess
+import threading
 import tempfile
 import time
 import uuid
 
-from PIL import Image, ImageDraw
 
 ROOT = Path(__file__).resolve().parent.parent
 DID = 'did:plc:abcdefghijklmnopqrstuvwx'
@@ -48,6 +51,19 @@ def populate(directory):
         data = io.BytesIO()
         image.save(data, format='PNG')
         add(name, data.getvalue(), name if name in ('partial', 'redirect') else '')
+    for name, format in [('jpeg-input', 'JPEG'), ('webp-input', 'WEBP'), ('gif-input', 'GIF')]:
+        data = io.BytesIO()
+        Image.new('RGB', (75, 50), 'red').save(data, format=format)
+        add(name, data.getvalue())
+    data = io.BytesIO()
+    Image.new('RGB', (400, 310), 'purple').save(data, format='PNG')
+    add('slow', data.getvalue(), 'slow')
+    data = io.BytesIO()
+    size = (2300, 2100)
+    Image.frombytes('RGB', size, random.Random(42).randbytes(size[0] * size[1] * 3)).save(
+        data, format='JPEG', quality=92)
+    assert data.tell() < 8 * 1024 * 1024
+    add('noisy', data.getvalue())
     small = (directory / 'small').read_bytes()
     add('wrong-cid', small, claimed=raw_cid(b'not the returned data'))
     too_big = small + bytes(8 * 1024 * 1024)
@@ -70,7 +86,7 @@ def image_size(body, extension):
         return img.size
 
 
-def contract(compose, port, cids):
+def contract(compose, port, cids, fixtures):
     def source_requests():
         return int(compose('exec', '-T', 'fixture', 'node', '-e',
                            'fetch("http://localhost:3000/requests").then(r=>r.text()).then(console.log)',
@@ -88,13 +104,16 @@ def contract(compose, port, cids):
     def url(preset, name='large', suffix=''):
         return f'/img/{preset}/plain/{DID}/{cids[name]}{suffix}'
 
-    def error(path, status, method='GET'):
-        actual, headers, body = request(path, method)
-        assert (actual, body) == (status, b''), (path, actual, body[:100])
+    def assert_error(outcome, status, label):
+        actual, headers, body = outcome
+        assert (actual, body) == (status, b''), (label, actual, body[:100])
         assert 'content-type' not in headers, headers
-        assert headers['cache-control'] == 'no-store'
+        assert headers['cache-control'] == 'no-cache'
         assert headers['x-content-type-options'] == 'nosniff'
         assert headers.get('x-cache') != 'HIT'
+
+    def error(path, status, method='GET'):
+        assert_error(request(path, method), status, path)
 
     def image(path, size, ext, cache='MISS', *, method='GET', accept='*/*'):
         started = time.monotonic()
@@ -139,6 +158,21 @@ def contract(compose, port, cids):
         assert image(url(preset).replace(':', '%3a') + '?unused=yes', size, default,
                      'HIT') == payloads[default]
         image(url(preset), size, default, 'HIT', method='HEAD')
+        if preset == 'feed_thumbnail':
+            avif = payloads['avif']
+            brand_end = struct.unpack_from('>I', avif)[0]
+            assert b'avif' in [avif[i:i + 4] for i in range(16, brand_end, 4)]
+            alternate = avif[:8] + b'mif1' + avif[12:]
+            manifest_path = fixtures / 'manifest.json'
+            manifest = json.loads(manifest_path.read_text())
+            for name, data in [('avif-input', avif), ('avif-compatible', alternate)]:
+                cid = raw_cid(data)
+                (fixtures / name).write_bytes(data)
+                cids[name] = cid
+                manifest[cid] = {'file': name, 'mode': ''}
+            manifest_path.write_text(json.dumps(manifest))
+            for sample in ['avif-input', 'avif-compatible']:
+                image(url('feed_thumbnail', sample), size, 'webp')
 
     for preset, size in [('avatar', (1000, 1000)), ('banner', (3000, 1000))]:
         with Image.open(io.BytesIO(image(url(preset, 'small', '@png'), size, 'png'))) as cropped:
@@ -162,7 +196,25 @@ def contract(compose, port, cids):
                  good.rsplit('/', 1)[0] + '/not-a-cid']:
         error(path, 400)
     error(good, 400, 'POST')
+    error(good + '%00', 400)
+    error(good + '?' + ('x' * 9000), 400)
+    error(good, 400, 'TRACE')
+    assert_error(request(good, headers={'X-Large': 'x' * 9000}), 400, 'oversized header')
     assert source_requests() == before
+    for actor in ('did:plc:aaaaaaaaaaaaaaaaaaaaaaaa', 'did:web:unknown.example.test',
+                  'did:web:unavailable.example.test'):
+        status = 503 if 'unavailable' in actor else 404
+        error(good.replace(DID, actor), status)
+        error(good.replace(DID, actor), status)
+    assert source_requests() == before
+    web = good.replace(DID, 'did:web:known.example.test')
+    image(web, (1000, 750), 'webp')
+    image(web.replace(':', '%3A'), (1000, 750), 'webp', 'HIT')
+    for sample in ['jpeg-input', 'webp-input', 'gif-input']:
+        image(url('feed_thumbnail', sample), (75, 50), 'webp')
+    noisy = url('feed_fullsize', 'noisy', '@png')
+    for _ in range(2):
+        assert len(image(noisy, (2300, 2100), 'png')) > 8_000_000
     for sample in ['missing', 'bytes', 'chunked-bytes', 'pixels', 'non-image', 'wrong-cid', 'redirect']:
         expected = 404 if sample == 'missing' else 400
         before = source_requests()
@@ -173,6 +225,53 @@ def contract(compose, port, cids):
     image(url('feed_thumbnail', 'partial'), (300, 200), 'webp')
     image(url('feed_thumbnail', 'partial'), (300, 200), 'webp', 'HIT')
 
+    paths = [url(preset, 'slow', '@' + extension)
+             for preset in dimensions for extension in FORMATS]
+
+    def burst(paths, clients):
+        start = threading.Barrier(len(paths))
+
+        def simultaneous(index):
+            headers = {'X-Forwarded-For': clients(index)}
+            start.wait(timeout=10)
+            return request(paths[index], headers=headers)
+
+        with ThreadPoolExecutor(max_workers=len(paths)) as pool:
+            return list(pool.map(simultaneous, range(len(paths))))
+
+    scenarios = [
+        ('one-client', paths, lambda _: '192.0.2.1'),
+        ('transform-queue', [p.replace(DID, 'did:web:known.example.test') for p in paths],
+         lambda i: f'192.0.2.{i + 10}'),
+        ('global-rate', [good] * 150, lambda i: f'198.51.100.{i + 1}'),
+    ]
+    for label, targets, clients in scenarios:
+        outcomes = burst(targets, clients)
+        counts = Counter(result[0] for result in outcomes)
+        print(f'load {label}: {dict(counts)}', flush=True)
+        assert counts[200] and (counts[429] or counts[503]), counts
+        for result in outcomes:
+            if result[0] != 200:
+                assert result[0] in (429, 503)
+                assert_error(result, result[0], label)
+        time.sleep(1)
+    single_client = Counter()
+    for _ in range(48):
+        result = request(good, headers={'X-Forwarded-For': '192.0.2.250'})
+        single_client[result[0]] += 1
+        if result[0] != 200:
+            assert_error(result, 429, 'client-rate')
+    print(f'load client-rate: {dict(single_client)}', flush=True)
+    assert single_client[200] and single_client[429]
+    time.sleep(1)
+    logs = compose('logs', '--no-color', 'cdn', capture_output=True).stdout
+    assert 'by zone "images_client_connections"' in logs
+    assert 'by zone "images_per_client"' in logs
+    assert 'by zone "images_total_rate"' in logs
+    processing_logs = compose('logs', '--no-color', 'imgproxy', capture_output=True).stdout
+    assert 'status=429' in processing_logs or 'status=503' in processing_logs
+    assert image(good, (1000, 750), 'webp', 'HIT')
+
     print('imgproxy after:\n' + resources(), flush=True)
     stats = subprocess.check_output(
         ['docker', 'stats', '--no-stream', '--format', '{{.Name}} {{.CPUPerc}} {{.MemUsage}}',
@@ -181,6 +280,10 @@ def contract(compose, port, cids):
 
 
 def main():
+    # Pillow is only required when running the integration test directly.
+    global Image, ImageDraw
+    from PIL import Image, ImageDraw
+
     with tempfile.TemporaryDirectory(prefix='sunaba-cdn-fixtures-') as tmp:
         fixtures = Path(tmp)
         fixtures.chmod(0o755)
@@ -197,7 +300,7 @@ def main():
         try:
             compose('up', '-d', '--wait', '--wait-timeout', '60')
             endpoint = compose('port', 'cdn', '8080', capture_output=True).stdout.strip()
-            contract(compose, int(endpoint.rsplit(':', 1)[-1]), cids)
+            contract(compose, int(endpoint.rsplit(':', 1)[-1]), cids, fixtures)
         except Exception:
             compose('logs', '--tail', '50')
             raise

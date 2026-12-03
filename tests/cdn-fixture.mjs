@@ -2,12 +2,23 @@ import { createServer } from 'node:http'
 import { readFileSync } from 'node:fs'
 
 const root = process.env.FIXTURES
-const fixtures = JSON.parse(readFileSync(root + '/manifest.json', 'utf8'))
+
+
+const actors = new Set(['did:plc:abcdefghijklmnopqrstuvwx', 'did:web:known.example.test'])
 
 createServer((request, response) => {
+  const url = new URL(request.url, 'http://fixture:3000')
+  if (url.pathname === '/xrpc/app.bsky.actor.getProfile') {
+    const did = url.searchParams.get('actor')
+    if (did === 'did:web:unavailable.example.test') return response.writeHead(500).end()
+    if (!actors.has(did)) return response.writeHead(400).end()
+    return response.writeHead(200, { 'Content-Type': 'application/json' })
+      .end(JSON.stringify({ did }))
+  }
   if (request.url === '/requests') return response.end(String(requests))
   requests++
   const cid = request.url.split('/').at(-1)
+  const fixtures = JSON.parse(readFileSync(root + '/manifest.json', 'utf8'))
   const fixture = fixtures[cid]
   if (!fixture) return response.writeHead(404).end()
   const { file, mode } = fixture
@@ -23,6 +34,7 @@ createServer((request, response) => {
     response.writeHead(302, { Location: 'http://fixture:3000/redirect-target' }).end()
     return
   }
+  if (mode === 'slow') return setTimeout(() => response.end(bytes), 900)
   response.writeHead(200, mode === 'chunked' ? {} : { 'Content-Length': bytes.length })
   response.end(bytes)
 }).listen(3000)

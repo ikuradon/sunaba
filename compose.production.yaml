@@ -539,5 +539,10 @@ networks:
 
 volumes:
   cdn-cache:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: ${CDN_CACHE_DIR:-/srv/sunaba-cdn-cache}
   postgres:
   relay:
