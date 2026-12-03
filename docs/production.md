@@ -153,6 +153,6 @@ scripts/verify-production --write-test
 
 ### Blob の DNS が切替時点で未修正の場合
 
-`blob.gsn.im` の公開 DNS が MinIO に届かない間だけ、`env/production.env` の `SUNABA_BLOB_HOST_OVERRIDE=149.28.29.200` を設定できます。`scripts/production-compose` が PDS に限り補助 Compose の `extra_hosts` を適用します。接続は既存の `https://blob.gsn.im` と同じ TLS ホスト名を使い、suwako の Traefik を経由します。保全用のコピーと CID 照合を含む切替条件はそのまま適用します。
+`blob.gsn.im` の公開 DNS が MinIO に届かない間だけ、`env/production.env` の `SUNABA_BLOB_HOST_OVERRIDE=149.28.29.200` を設定できます。`scripts/production-compose` が PDS に限り補助 Compose の `extra_hosts` を適用します。上書き中は S3 をパス形式に固定し、接続には既存の `https://blob.gsn.im` と同じ TLS ホスト名を使い、suwako の Traefik を経由します。保全用のコピーと CID 照合を含む切替条件はそのまま適用します。
 
 公開 DNS 修正後、または別の S3 へ移行して接続先を切り替えた後は、同じ変数を空にして `scripts/production-compose up -d --wait --no-deps pds` で PDS を再作成してください。コンテナの `ExtraHosts` から `blob.gsn.im` が消えたことと、同じ実在 CID の読み取りを確認します。S3 接続先・バケット・認証情報は `PDS_BLOBSTORE_S3_*` で設定します。
