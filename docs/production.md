@@ -51,7 +51,7 @@ scripts/production-compose run --rm -T --no-deps \
 
 共有ネットワークの別名は `sunaba-prod-*` に限定する。汎用名の `api`、`pds`、`relay`、`ozone` は本番の内部ネットワークのみに設定する。上記の比較でコンテナ名とサービス名による新規の共有別名を確認する。
 
-事前配置では新しい本番 PDS を起動しない。T14 では内部の管理 API に既存の `sunaba.io` を登録し、旧 PDS の firehose と各 PDS の repo を読み取って事前 backfill した。Ozone は最新の旧 DB dump をコピーし、外向き通信を遮断した rehearsal network で API、daemon、labels を確認した。切替時は rehearsal コンテナを止め、新しい dump を空の ozone DB に復元し直す。公開ルーターは `SUNABA_PUBLIC=false` が既定。公開切替では同じ `sunaba.io` と `sunaba.network` のワイルドカード証明書を参照し、共有 Traefik の設定は編集しない。
+事前配置では新しい本番 PDS を起動しない。T14 では内部の管理 API に既存の `sunaba.io` を登録し、旧 PDS の firehose と各 PDS の repo を読み取って事前 backfill した。Ozone は最新の旧 DB dump をコピーし、`config/production-ozone-rehearsal.yaml` で外向き通信を遮断して API、daemon、labels を確認した。切替時は rehearsal コンテナを止め、新しい dump を空の ozone DB に復元し直す。公開ルーターは `SUNABA_PUBLIC=false` が既定。公開切替では同じ `sunaba.io` と `sunaba.network` のワイルドカード証明書を参照し、共有 Traefik の設定は編集しない。
 
 ### 引き継ぐ設定
 
@@ -113,7 +113,7 @@ T14 では 11 コンテナのヘルス、2 メンバーと 980 相手 DID、事�
    set -euo pipefail
    cd /srv/compose/sunaba-prod
    if docker network inspect sunaba-prod_ozone-rehearsal >/dev/null 2>&1; then
-     rehearsal=(scripts/production-compose -f artifacts/ozone-rehearsal.compose.yaml)
+     rehearsal=(scripts/production-compose -f config/production-ozone-rehearsal.yaml)
      "${rehearsal[@]}" stop labels ozone-daemon sunaba-prod-ozone
      "${rehearsal[@]}" rm -f labels ozone-daemon sunaba-prod-ozone
      docker network disconnect sunaba-prod_ozone-rehearsal "$(scripts/production-compose ps -q postgres)"
@@ -128,32 +128,40 @@ T14 では 11 コンテナのヘルス、2 メンバーと 980 相手 DID、事�
    SUNABA_PUBLIC=false scripts/production-compose up -d --wait sunaba-prod-ozone labels sunaba-prod-ozone-ui sunaba-prod-social-app
    ```
 
-3. 旧 PDS の自動再起動を無効にして停止し、データを停止状態のままコピーする。旧 Compose ファイルは編集しない。旧データは巻き戻し用に保持する。PDS の公開と relay 登録は二段階目に行う。
+3. 旧 PDS の自動再起動を無効にして停止し、データを停止状態のままコピーする。旧 Compose ファイルは編集しない。旧データは巻き戻し用に保持する。二段階目で PDS を公開し、既に登録済みの `sunaba.io` への relay の接続を `list` で確認する。
 
    **3a. 非公開で PDS だけを起動し、公式 PLC を GET で確認する。**
 
    ```bash
    set -euo pipefail
    cd /srv/compose/sunaba-prod
+   plc_before=${SUNABA_PLC_BEFORE:-artifacts/plc-before}
+   plc_ready=${SUNABA_PLC_READY:-artifacts/plc-first-ready}
+   test ! -e "$plc_before"
+   test ! -e "$plc_ready"
    old_pds=$(docker compose -f /srv/compose/sunaba-io/compose.yaml -p sunaba-io ps -q pds)
    [[ $old_pds =~ ^[0-9a-f]+$ ]]
    docker update --restart=no "$old_pds"
    (cd /srv/compose/sunaba-io && docker compose stop pds)
-   scripts/check-production-plc snapshot artifacts/plc-before
+   scripts/check-production-plc snapshot "$plc_before"
    install -d -m 0750 -o 1000 -g 1000 data/pds
    test -z "$(ls -A data/pds)"
    rsync -aH --chown=1000:1000 /srv/compose/sunaba-io/data/pds/ data/pds/
    SUNABA_PUBLIC=false scripts/production-compose up -d --wait sunaba-prod-pds
-   scripts/check-production-plc snapshot artifacts/plc-first-ready
-   scripts/check-production-plc compare artifacts/plc-before artifacts/plc-first-ready
+   scripts/check-production-plc snapshot "$plc_ready"
+   scripts/check-production-plc compare "$plc_before" "$plc_ready"
    ```
 
    起動した時点から spaces migration の PLC 公開が始まる。新 PDS のルーターはまだ非公開。起動直後の比較では、2 DID の既存 `#atproto_pds`、`#atproto_labeler`、`#atproto_label`、alsoKnownAs と既存 audit 履歴の一致を確認する。許容する追加は、それぞれの `#atproto_kem` 公開操作 1 件まで。想定外の変更、巻き戻り、整合しない応答を検知したら公開へ進まず、必要に応じて新 PDS を停止して切替担当者に連絡する。公式 PLC を手動で編集しない。
 
    **3b. 鍵公開の完了を待ち、比較に合格してから公開する。**
 
+   `snapshot` は既存の保存先に上書きしない。途中から 3b を再開する場合は `SUNABA_PLC_FINAL=artifacts/plc-final-retry-1` など未使用の保存先を export し、3a で取得した同じ起動前スナップショットを使う。
+
    ```bash
    set -euo pipefail
+   plc_before=${SUNABA_PLC_BEFORE:-artifacts/plc-before}
+   plc_final=${SUNABA_PLC_FINAL:-artifacts/plc-final}
    scripts/production-compose exec -T sunaba-prod-pds node -e '
      fetch("http://127.0.0.1:3000/xrpc/_health").then(async r => {
        if (!r.ok) process.exit(1)
@@ -162,18 +170,19 @@ T14 では 11 コンテナのヘルス、2 メンバーと 980 相手 DID、事�
    ' | tee artifacts/spaces-final.json | jq -e '
      .publisher == "idle" and .failing == 0 and .sweepFailing == 0 and
      .unpublishable == 0 and .keysPublished == .total and .total == 2'
-   scripts/check-production-plc snapshot artifacts/plc-final
-   scripts/check-production-plc compare --complete artifacts/plc-before artifacts/plc-final
+   scripts/check-production-plc snapshot "$plc_final"
+   scripts/check-production-plc compare --complete "$plc_before" "$plc_final"
    test -z "$(docker ps -q --filter label=com.docker.compose.project=sunaba-network)"
    test -z "$(docker ps -q --filter label=com.docker.compose.project=sunaba-io)"
    sed -i 's/^SUNABA_PUBLIC=false$/SUNABA_PUBLIC=true/' env/production.env
    scripts/production-compose up -d --wait
    scripts/production-compose run --rm -T --no-deps ops node production-relay.mjs list
-   # T14 で未登録の場合、または管理下で登録を解除していた場合だけ実行
+   # sunaba.io が未登録、または HTTPS 復帰から 3 分たっても HasActiveConnection=false の場合、
+   # Blocked=false（未登録なら行なし）を確認し、内部 relay にだけ再登録する
    # scripts/production-compose run --rm -T --no-deps ops node production-relay.mjs register sunaba.io
    ```
 
-   ヘルス判定が未完了なら時間を置いて再確認する。失敗カウントや想定外の DID 変更を確認した場合は停止条件を適用する。`ozone-daemon` はこの公開段階で起動する。
+   ヘルス判定が未完了なら時間を置いて再確認する。失敗カウントや想定外の DID 変更を確認した場合は停止条件を適用する。`ozone-daemon` はこの公開段階で起動する。再登録後は再度 `list` と relay ログを確認する。Indigo の `HasActiveConnection` は再接続を試行中でも true になるため、`dialing failed` が続く場合は HTTPS 経路や TLS を調べる。`FutureCursor` が出た場合は、再登録を繰り返さず「戻した後の再切替」のカーソル手順を参照する。
 
 4. relay の `HasActiveConnection`、`ingest` の member 数、`jetstream` の connected と cursor、Ozone のラベル同期を確認する。まず読み取りの確認を行い、投稿・フォロー・通知・Ozone のラベル付与などの書き込み確認は別途指示に従う。Ozone のラベルとは別に、承認後、試験アカウント用の投稿だけを期限付きテイクダウンし、AppView から取得できなくなることを確認する。解除して同じ投稿が取得できることと、daemon ログにイベント配信エラーがないことを確かめる。
 
@@ -206,19 +215,90 @@ Tap は relay と同じ Indigo `c6fa5eee` に固定する。`repos/add` は DID 
 
 ## 戻し方
 
-新側で受け付けた書き込みを先に保全する。特に旧 PDS データには切替後の repo・アカウント変更が入らないため、退避してから旧系を起動し、再反映の可否を判断する。**公開済みの PLC 操作（spaces migration を含む）は、DB・SQLite・Compose を戻しても取り消せない。**
+新側の書き込みを停止し、PDS データと Ozone DB を保全してから旧系を再開する。切替後の repo・アカウント・モデレーションの変更を再反映するかは、退避内容と旧側の状態を比較して判断する。S3 の blob は既存バケットに保持する。**公開済みの PLC 操作（spaces migration を含む）は、DB・SQLite・Compose を戻しても取り消せない。**
 
 ```bash
+set -euo pipefail
+umask 077
 cd /srv/compose/sunaba-prod
-scripts/production-compose stop
+new_stack=(scripts/production-compose)
+rehearsal_network=$(docker network ls --filter name=^sunaba-prod_ozone-rehearsal$ --format '{{.Name}}')
+if [[ -n "$rehearsal_network" ]]; then
+  new_stack+=(-f config/production-ozone-rehearsal.yaml)
+fi
+
+"${new_stack[@]}" stop
+"${new_stack[@]}" start --wait postgres
+rollback_dir=$(mktemp -d "$PWD/artifacts/rollback.XXXXXXXX")
+printf 'Rollback archive: %s\n' "$rollback_dir"
+"${new_stack[@]}" exec -T postgres pg_dump -U postgres -Fc ozone > "$rollback_dir/ozone.dump"
+"${new_stack[@]}" exec -T postgres pg_restore --list < "$rollback_dir/ozone.dump" > "$rollback_dir/ozone.toc"
+test -s "$rollback_dir/ozone.toc"
 sed -i 's/^SUNABA_PUBLIC=true$/SUNABA_PUBLIC=false/' env/production.env
+"${new_stack[@]}" down --remove-orphans
+ensure_new_stack_removed() {
+  local remaining
+  remaining=$(docker ps -aq --filter label=com.docker.compose.project=sunaba-prod) || return 1
+  if [[ -n "$remaining" ]]; then
+    printf 'sunaba-prod containers still exist:\n%s\n' "$remaining" >&2
+    return 1
+  fi
+}
+ensure_new_stack_removed
+if [[ -d data/pds ]]; then
+  mv -T -- data/pds "$rollback_dir/pds"
+  test -d "$rollback_dir/pds"
+fi
+
+# 新 PDS を含め、新プロジェクトの停止済みコンテナも残っていないことを確認する。
+ensure_new_stack_removed
 (cd /srv/compose/sunaba-io && docker compose up -d --wait --force-recreate --pull never pds)
-(cd /srv/compose/sunaba-io && docker compose ps -q pds | xargs -r docker update --restart=always)
+old_pds=$(cd /srv/compose/sunaba-io && docker compose ps -q pds)
+[[ $old_pds =~ ^[0-9a-f]+$ ]]
+docker update --restart=always "$old_pds"
+
+ensure_new_stack_removed
+old_db=$(cd /srv/compose/sunaba-network && docker compose ps -aq database)
+[[ $old_db =~ ^[0-9a-f]+$ ]]
+grep -Fxq "$old_db" artifacts/legacy-network.running
+docker start "$old_db"
+timeout 60 bash -c 'until docker exec "$1" sh -ec "$2"; do sleep 2; done' \
+  _ "$old_db" 'pg_isready -h 127.0.0.1 -U "$POSTGRES_USER"'
 xargs -r docker update --restart=always < artifacts/legacy-network.always
-xargs -r docker start < artifacts/legacy-network.running
+sed "/^$old_db\$/d" artifacts/legacy-network.running | xargs -r docker start
 ```
 
+途中で失敗した場合は、失敗箇所を解消してから再開する。`down` はボリュームを保持する。すでに `down` 済みなら、新側のコンテナが残っていないことと退避済みの dump と PDS データを確認する。旧側の再開部分は `set -euo pipefail` と `ensure_new_stack_removed` の定義も含めて実行する。
+
 旧 Compose と保全済みの旧イメージを使用する。保存した一覧から旧コンテナの `restart: always` を戻し、切替直前まで稼働していたコンテナを再開する。旧イメージがない場合は保全 tar を `docker image load` してから再作成する。旧 DB は保持したまま再開する。破損した場合は T11 の DB 別 dump を同じ旧イメージの隔離 DB に復元し、件数と起動を確認してから旧サービスの接続先を差し替える。旧 PDS データは `/srv/compose/sunaba-io/data/pds` のまま。PDS、AppView、Web、Ozone の旧 HTTPS 経路、S3 blob、既存 DID 文書を照合する。
+
+### 戻した後の再切替
+
+退避した PDS データと Ozone dump の扱いを確定し、最新の旧データを正本として使えることを確認する。切替後の書き込みで旧系と分岐した場合は、repo・アカウント・モデレーションの差分と既存 AppView のラベル同期位置を照合し、反映方法を決めてから進む。手順 3a と 3b では `SUNABA_PLC_BEFORE`、`SUNABA_PLC_READY`、`SUNABA_PLC_FINAL` に今回の未使用パスを export する。
+
+切替手順 1 の取得物も別名で保管した上で、最新の旧 moderation dump を取り直す。新側の退避済み `ozone.dump` と `ozone.toc` を確認し、リハーサルを停止した状態で、手順 2 の `dropdb` と `createdb` を新 Postgres に実行する。空の DB を確認して最新 dump を復元する。
+
+前回の新 PDS のイベント番号がコピーし直した PDS の番号を超えることがある。再切替では新 Postgres だけを起動し、新 relay を停止した状態で `sunaba.io` の上流カーソルを初期値に戻す。新 relay の起動は手順 3b の公開段階まで待つ。
+
+```bash
+set -euo pipefail
+umask 077
+cd /srv/compose/sunaba-prod
+SUNABA_PUBLIC=false scripts/production-compose up -d --wait postgres
+scripts/production-compose stop sunaba-prod-relay
+relay_running=$(docker ps -q --filter label=com.docker.compose.project=sunaba-prod \
+  --filter label=com.docker.compose.service=sunaba-prod-relay)
+test -z "$relay_running"
+cursor_backup=$(mktemp artifacts/relay-sunaba-io-cursor.XXXXXXXX)
+scripts/production-compose exec -T postgres psql -XAt -v ON_ERROR_STOP=1 -U postgres -d relay \
+  -c "SELECT last_seq FROM host WHERE hostname = 'sunaba.io'" > "$cursor_backup"
+grep -Exq -- '-?[0-9]+' "$cursor_backup"
+updated=$(scripts/production-compose exec -T postgres psql -XAt -v ON_ERROR_STOP=1 -U postgres -d relay \
+  -c "WITH reset AS (UPDATE host SET last_seq = -1 WHERE hostname = 'sunaba.io' RETURNING 1) SELECT count(*) FROM reset")
+test "$updated" = 1
+```
+
+`-1` では relay が上流へカーソルを渡さず、接続時点からの live 配信を受ける。新 PDS は接続が復帰するまで書き込み停止を維持し、公開前に正本と既存 AppView の差分を確認する。他のホストのカーソル、relay の配信ログ、Tap と Jetstream のカーソルは保持する。
 
 ## 常設の動作確認アカウント
 
