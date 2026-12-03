@@ -140,7 +140,7 @@ export class IngestDidResolver extends DidResolver {
   }
 }
 
-export function handleTapEvent({ db, subscription, addRepos, logger = console }) {
+export function handleTapEvent({ db, subscription, addRepos, logger = console, inlineAggregates = false }) {
   const { indexingSvc: index, background } = subscription
   return async (event, { ack }) => {
     const timestamp = new Date().toISOString()
@@ -205,7 +205,7 @@ export function handleTapEvent({ db, subscription, addRepos, logger = console })
       await ack()
       return
     }
-    await background.processAll()
+    if (!inlineAggregates) await background.processAll()
     await ack()
     logger.info('Tap event persisted', context)
   }

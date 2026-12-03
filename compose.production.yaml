@@ -34,6 +34,7 @@ services:
     environment:
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?}
+      SUNABA_POSTGRES_EXTRA_DATABASES: tap_counterparts
     volumes:
       - postgres:/var/lib/postgresql/data
       - ./config/createdb-staging.sh:/docker-entrypoint-initdb.d/createdb.sh:ro
@@ -143,35 +144,49 @@ services:
       interval: 5s
       timeout: 4s
       retries: 20
-  tap:
-    restart: unless-stopped
-    mem_limit: 2g
-    image: ${PRODUCTION_TAP_IMAGE:?load env/production-core.env}
-    pull_policy: never
-    depends_on:
-      sunaba-prod-relay: {condition: service_healthy}
+  tap-members:
+    <<: &tap
+      restart: unless-stopped
+      mem_limit: 1g
+      image: ${PRODUCTION_TAP_IMAGE:?load env/production-core.env}
+      pull_policy: never
+      depends_on:
+        sunaba-prod-relay: {condition: service_healthy}
+      volumes:
+        - type: bind
+          source: /etc/ssl/certs/ca-certificates.crt
+          target: /etc/ssl/certs/ca-certificates.crt
+          read_only: true
+          bind:
+            create_host_path: false
+      healthcheck:
+        test:
+          - CMD-SHELL
+          - >-
+            wget -qO- --header="Authorization: Basic $$(printf %s "admin:$$TAP_ADMIN_PASSWORD" | base64 | tr -d "\n")"
+            http://127.0.0.1:2480/health
+        interval: 5s
+        timeout: 4s
+        retries: 20
     environment:
+      <<: &tap-env
+        TAP_PLC_URL: https://plc.directory
+        TAP_RELAY_URL: http://relay:2470
+        TAP_ADMIN_PASSWORD: ${TAP_ADMIN_PASSWORD:?}
+        TAP_MAX_DB_CONNS: "8"
+        TAP_OUTBOX_PARALLELISM: "1"
+        TAP_RETRY_TIMEOUT: 180s
       TAP_DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD:?}@postgres/tap?sslmode=disable
-      TAP_PLC_URL: https://plc.directory
-      TAP_RELAY_URL: http://relay:2470
-      TAP_FULL_NETWORK: "true"
-      TAP_ADMIN_PASSWORD: ${TAP_ADMIN_PASSWORD:?}
-    volumes:
-      - type: bind
-        source: /etc/ssl/certs/ca-certificates.crt
-        target: /etc/ssl/certs/ca-certificates.crt
-        read_only: true
-        bind:
-          create_host_path: false
-    healthcheck:
-      test:
-        - CMD-SHELL
-        - >-
-          wget -qO- --header="Authorization: Basic $$(printf %s "admin:$$TAP_ADMIN_PASSWORD" | base64 | tr -d "\n")"
-          http://127.0.0.1:2480/health
-      interval: 5s
-      timeout: 4s
-      retries: 20
+      TAP_RESYNC_PARALLELISM: "4"
+      TAP_OUTBOX_CAPACITY: "4000"
+  tap-counterparts:
+    <<: *tap
+    environment:
+      <<: *tap-env
+      TAP_DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD:?}@postgres/tap_counterparts?sslmode=disable
+      TAP_RESYNC_PARALLELISM: "2"
+      TAP_OUTBOX_CAPACITY: "1500"
+      TAP_COLLECTION_FILTERS: app.bsky.actor.profile,app.bsky.feed.post,app.bsky.feed.repost
   bsync:
     restart: unless-stopped
     mem_limit: 512m
@@ -234,10 +249,11 @@ services:
     command: [node, ingest.mjs]
     depends_on:
       dataplane: {condition: service_healthy}
-      tap: {condition: service_healthy}
+      tap-members: {condition: service_healthy}
     environment:
       <<: *bsky-env
-      TAP_URL: http://tap:2480
+      TAP_URL: http://tap-members:2480
+      SUNABA_TAP_SCOPE: member
       SUNABA_INLINE_AGGREGATES: "true"
       TAP_ADMIN_PASSWORD: ${TAP_ADMIN_PASSWORD}
       SUNABA_RELAY_ADMIN_URL: http://relay:2470
@@ -248,15 +264,35 @@ services:
     healthcheck:
       <<: *node-health
       test: [CMD, node, -e, "fetch('http://127.0.0.1:3000/health').then(r=>{if(!r.ok)process.exitCode=1})"]
+  ingest-counterparts:
+    restart: unless-stopped
+    mem_limit: 512m
+    <<: *appview
+    command: [node, ingest.mjs]
+    depends_on:
+      ingest: {condition: service_healthy}
+      tap-counterparts: {condition: service_healthy}
+    environment:
+      <<: *bsky-env
+      TAP_URL: http://tap-counterparts:2480
+      SUNABA_TAP_SCOPE: counterpart
+      SUNABA_INLINE_AGGREGATES: "true"
+      TAP_ADMIN_PASSWORD: ${TAP_ADMIN_PASSWORD:?}
+      SUNABA_TAP_DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD:?}@postgres/tap_counterparts
+    healthcheck:
+      <<: *node-health
+      test: [CMD, node, -e, "fetch('http://127.0.0.1:3000/health').then(r=>{if(!r.ok)process.exitCode=1})"]
   jetstream:
     restart: unless-stopped
     mem_limit: 256m
     <<: *appview
     command: [node, jetstream.mjs]
     depends_on:
-      ingest: {condition: service_healthy}
+      ingest-counterparts: {condition: service_healthy}
     environment:
       <<: *bsky-env
+      SUNABA_INLINE_AGGREGATES: "true"
+      SUNABA_LIMIT_COUNTERPART_COLLECTIONS: "true"
       SUNABA_JETSTREAM_URLS: "${SUNABA_JETSTREAM_URLS:-wss://jetstream2.us-east.bsky.network/subscribe,wss://jetstream1.us-west.bsky.network/subscribe}"
     healthcheck:
       <<: *node-health

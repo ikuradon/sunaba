@@ -1,6 +1,6 @@
 // Tap and Jetstream can see different revisions of the same record during
 // backfill. A DID lock also serializes deletes with account events.
-export function orderedIngest(db, receive, source) {
+export function orderedIngest(db, receive, source, scope = source === 'jetstream' ? 'counterpart' : undefined) {
   return async (event, { ack }) => {
     const role = await db.transaction().execute(async trx => {
       await trx.selectNoFrom(eb => eb.fn('pg_advisory_xact_lock', [
@@ -8,7 +8,7 @@ export function orderedIngest(db, receive, source) {
       ]).as('lock')).execute()
       const tracking = await trx.selectFrom('sunaba_tracking').select('role')
         .where('did', '=', event.did).executeTakeFirst()
-      if (!tracking || (source === 'jetstream' && tracking.role !== 'counterpart')) return
+      if (!tracking || (scope && tracking.role !== scope)) return
       const key = event.type === 'record'
         ? [event.did, event.collection, event.rkey].join('/') : event.did
       const rev = /^[234567abcdefghijklmnopqrstuvwxyz]{13}$/.test(event.rev) ? event.rev : null

@@ -58,17 +58,21 @@ const profileRecord = await xrpc(pds, 'com.atproto.repo.getRecord', { repo: sess
 assert(profileRecord.value.labels?.values?.some(label => label.val === '!no-unauthenticated'),
   'The permanent test profile must carry its self-label')
 
+const started = Date.now()
+const deadline = started + 60_000
 async function until(name, check) {
-  const end = Date.now() + 90_000
   let lastError
   do {
     try {
-      if (await check()) return
+      if (await check() && Date.now() <= deadline) {
+        console.log(name + ' verified after ' + (Date.now() - started) + ' ms')
+        return
+      }
     } catch (error) {
       lastError = error
     }
     await delay(1000)
-  } while (Date.now() < end)
+  } while (Date.now() < deadline)
   throw new Error('Timed out waiting for ' + name, { cause: lastError })
 }
 
@@ -124,8 +128,12 @@ try {
     return labels.some(item => item.src === issuer && item.val === label && !item.neg)
   })
   console.log('AppView serves the test post label issued by sunaba Ozone')
-  await until('test post indexing', async () =>
-    (await xrpc(pds, 'app.bsky.feed.getPosts', { uris: post.uri }, view)).posts.some(p => p.uri === post.uri))
+  await emit([], [label])
+  labeledPost = undefined
+  await until('test author feed', async () => {
+    const { feed } = await xrpc(pds, 'app.bsky.feed.getAuthorFeed', { actor: session.did }, view)
+    return feed.some(item => item.post.uri === post.uri)
+  })
   await until('self reply and like', async () => {
     const { thread } = await xrpc(pds, 'app.bsky.feed.getPostThread', { uri: post.uri }, view)
     return thread.post?.likeCount === 1 && thread.replies?.some(item => item.post?.uri === reply.uri)

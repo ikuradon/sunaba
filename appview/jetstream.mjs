@@ -9,7 +9,7 @@ import { handleTapEvent, IngestDidResolver } from './ingest-event.mjs'
 import { orderedIngest } from './ingest-order.mjs'
 import { identityFetch } from './identity-fetch.mjs'
 import { healthServer } from './worker-health.mjs'
-import { jetstreamEvent, jetstreamOptions, wantedDids } from './jetstream-event.mjs'
+import { counterpartCollections, jetstreamEvent, jetstreamOptions, wantedDids } from './jetstream-event.mjs'
 
 // Reuse the transport dependency pinned by the AppView base. The public
 // Jetstream rejects clients offering both zstd and permessage-deflate.
@@ -32,7 +32,9 @@ const plcUrl = process.env.BSKY_DID_PLC_URL
 const idResolver = new IdResolver({ plcUrl, fetch: identityFetch })
 idResolver.did = new IngestDidResolver(plcUrl, identityFetch)
 const subscription = new RepoSubscription({ service: '', db: database, idResolver, backgroundConcurrency: 1 })
-const receive = orderedIngest(db, handleTapEvent({ db: database, subscription }), 'jetstream')
+const inlineAggregates = process.env.SUNABA_INLINE_AGGREGATES === 'true'
+const receive = orderedIngest(db, handleTapEvent({ db: database, subscription, inlineAggregates }), 'jetstream')
+const collections = process.env.SUNABA_LIMIT_COUNTERPART_COLLECTIONS === 'true' ? counterpartCollections : undefined
 const dictionary = endpoints.length ? await readFile(new URL('./jetstream-zstd.dict', import.meta.url)) : null
 let overflow = 0
 async function currentDids() {
@@ -81,7 +83,7 @@ async function connect(endpoint, initialDids) {
     }
   }, 20_000)
   const sendFilter = dids => new Promise((resolve, reject) => {
-    socket.send(jetstreamOptions(dids), error => error ? reject(error) : resolve())
+    socket.send(jetstreamOptions(dids, collections), error => error ? reject(error) : resolve())
   })
   let subscribed = initialDids.join(',')
   let refreshing = false
@@ -108,7 +110,7 @@ async function connect(endpoint, initialDids) {
       const frame = JSON.parse(zstdDecompressSync(data, { dictionary, maxOutputLength: 1_048_576 }))
       if (!Number.isSafeInteger(frame?.time_us) || frame.time_us < 0 ||
           frame.time_us > Date.now() * 1000 + 60_000_000) continue
-      const event = jetstreamEvent(frame)
+      const event = jetstreamEvent(frame, collections)
       if (event) await receive(event, { ack: async () => {} })
       if (frame.time_us <= cursor) continue
       cursor = frame.time_us

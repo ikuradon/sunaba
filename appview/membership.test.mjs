@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { Database } from '@atproto/bsky'
-import { activeHosts, createIngestTables, listRepos, memberEdges, nextTracking, reconcileTracking, refreshMembers, relayInventory } from './membership.mjs'
+import { activeHosts, createIngestTables, listRepos, memberEdges, nextTracking, reconcileCounterparts, reconcileTracking, refreshMembers, relayInventory } from './membership.mjs'
 import { orderedIngest } from './ingest-order.mjs'
-import { jetstreamEvent, jetstreamOptions, wantedDids } from './jetstream-event.mjs'
+import { tapEventQueue } from './ingest-queue.mjs'
+import { counterpartCollections, jetstreamEvent, jetstreamOptions, wantedDids } from './jetstream-event.mjs'
 
 const [alice, bob, carol, dan, eve] = [...'abcde'].map(letter => 'did:plc:' + letter.repeat(24))
 const hostA = 'a.test'
@@ -100,6 +101,10 @@ test('Jetstream converts records, deletes, identity and account status', () => {
   assert.equal(jetstreamEvent({ ...base, kind: 'commit', commit: { ...post, rkey: 'x/y', operation: 'create' } }), undefined)
   assert.throws(() => jetstreamOptions([]), /unfiltered/)
   assert.deepEqual(JSON.parse(jetstreamOptions([alice])).payload.wantedDids, [alice])
+  assert.deepEqual(JSON.parse(jetstreamOptions([alice], counterpartCollections)).payload.wantedCollections, counterpartCollections)
+  const like = { ...post, collection: 'app.bsky.feed.like', operation: 'delete' }
+  assert.equal(jetstreamEvent({ ...base, kind: 'commit', commit: like }, counterpartCollections), undefined)
+  assert.equal(jetstreamEvent({ ...base, kind: 'identity' }, counterpartCollections).type, 'identity')
   assert.deepEqual(wantedDids([{ did: alice }, { did: bob }], 1), { dids: [alice], overflow: 1 })
 })
 
@@ -127,6 +132,13 @@ test('durable revision ordering and subscription scope across reconnects', async
     await tap({ ...base, action: 'create', rev: '2222222222222' }, { ack })
     await orderedIngest(db, index, 'jetstream')(latest, { ack })
     assert.deepEqual(actions, ['delete'])
+    const memberTap = orderedIngest(db, index, 'tap', 'member')
+    const counterpartTap = orderedIngest(db, index, 'tap', 'counterpart')
+    await memberTap({ ...base, action: 'rejected-counterpart' }, { ack })
+    await counterpartTap({ ...base, did: alice, action: 'rejected-member' }, { ack })
+    await memberTap({ ...base, did: alice, action: 'member-write' }, { ack })
+    await counterpartTap({ ...base, action: 'counterpart-write' }, { ack })
+    assert.deepEqual(actions, ['delete', 'member-write', 'counterpart-write'])
   } finally {
     await db.schema.dropSchema('sunaba_membership_test').cascade().execute()
     await database.close()
@@ -159,6 +171,23 @@ test('incomplete relay or PDS inventories preserve members; explicit bans and mo
   }
   assert.equal((await refresh(allBanned, async () => [])).size, 0)
   assert.equal(warnings.length, 4)
+})
+
+test('Tap queue orders each DID and coalesces a retry without blocking another DID', async () => {
+  const run = tapEventQueue()
+  const { promise: release, resolve } = Promise.withResolvers()
+  const events = []
+  const first = run({ did: alice, id: 1 }, async () => {
+    await release
+    events.push(1)
+  })
+  const second = run({ did: alice, id: 2 }, () => events.push(2))
+  await run({ did: alice, id: 1 }, () => assert.fail('duplicate in flight'))
+  await run({ did: bob, id: 3 }, () => events.push(3))
+  assert.deepEqual(events, [3])
+  resolve()
+  await Promise.all([first, second])
+  assert.deepEqual(events, [3, 1, 2])
 })
 
 test('reconcile with PostgreSQL persists edges and retries partial Tap failures', async () => {
@@ -208,6 +237,26 @@ test('reconcile with PostgreSQL persists edges and retries partial Tap failures'
     assert(!actual.has(bob))
     assert.deepEqual(calls.slice(2), [['remove', [bob]], ['remove', [bob]]])
     assert.equal(stats.counterparts, 0)
+
+    // The member registration finishes even when the other Tap API fails.
+    await db.insertInto('record').values(follow(alice, bob)).execute()
+    await reconcileTracking({ db, members, tapDids: async () => [...actual], tapRequest,
+      scope: 'member', graceMs: 7, stats, now: 112 })
+    assert.deepEqual([...actual], [alice])
+    assert.deepEqual(await counterpartDids(), [])
+    const other = new Set()
+    const counterpartRequest = async (operation, dids) => {
+      assert.equal(operation, 'add')
+      assert.deepEqual(dids, [bob])
+      other.add(bob)
+    }
+    await assert.rejects(reconcileCounterparts(db, async () => [], async () => {
+      throw new Error('Counterpart Tap unavailable')
+    }), /Counterpart Tap unavailable/)
+    assert(stats.membershipReady)
+    assert.deepEqual(await counterpartDids(), [])
+    assert.equal(await reconcileCounterparts(db, async () => [...other], counterpartRequest), 1)
+    assert.deepEqual(await counterpartDids(), [bob])
   } finally {
     try {
       await db.schema.dropSchema('sunaba_reconcile_test').ifExists().cascade().execute()

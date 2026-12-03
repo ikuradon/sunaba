@@ -152,7 +152,7 @@ async function chunks(rows, execute) {
   for (let i = 0; i < rows.length; i += 500) await execute(rows.slice(i, i + 500))
 }
 
-export async function reconcileTracking({ db, members, tapDids, tapRequest, graceMs, stats, now = Date.now() }) {
+export async function reconcileTracking({ db, members, tapDids, tapRequest, scope, graceMs, stats, now = Date.now() }) {
   const rows = [...members].map(([did, host]) => ({ did, host }))
   const desired = await db.transaction().execute(async trx => {
     await trx.deleteFrom('sunaba_member').execute()
@@ -170,22 +170,40 @@ export async function reconcileTracking({ db, members, tapDids, tapRequest, grac
     await chunks([...next.values()], batch => trx.insertInto('sunaba_tracking').values(batch).execute())
     return next
   })
-  const actual = new Set(await tapDids())
-  await chunks([...desired.keys()].filter(did => !actual.has(did)), batch => tapRequest('add', batch))
-  await chunks([...actual].filter(did => !desired.has(did)), batch => tapRequest('remove', batch))
-  // Jetstream follows only DIDs whose Tap registration was reconciled.
-  await db.transaction().execute(async trx => {
-    await trx.deleteFrom('sunaba_tap_managed').execute()
-    await chunks([...desired.keys()].map(did => ({ did })), batch =>
-      trx.insertInto('sunaba_tap_managed').values(batch).execute())
-  })
+  const wanted = scope === 'member' ? [...members.keys()] : [...desired.keys()]
+  await reconcileTap(wanted, tapDids, tapRequest)
+  if (!scope) await updateManagedDids(db, wanted)
   stats.membershipReady = true
   stats.membershipError = false
   stats.members = members.size
   stats.counterparts = desired.size - members.size
 }
 
-export function membership({ db, resolver, tapRequest, tapDids, relay, signal, stats }) {
+async function reconcileTap(wanted, tapDids, tapRequest) {
+  const desired = new Set(wanted)
+  const actual = new Set(await tapDids())
+  await chunks(wanted.filter(did => !actual.has(did)), batch => tapRequest('add', batch))
+  await chunks([...actual].filter(did => !desired.has(did)), batch => tapRequest('remove', batch))
+}
+
+async function updateManagedDids(db, dids) {
+  await db.transaction().execute(async trx => {
+    await trx.deleteFrom('sunaba_tap_managed').execute()
+    await chunks(dids.map(did => ({ did })), batch =>
+      trx.insertInto('sunaba_tap_managed').values(batch).execute())
+  })
+}
+
+export async function reconcileCounterparts(db, tapDids, tapRequest) {
+  const rows = await db.selectFrom('sunaba_tracking').select('did')
+    .where('role', '=', 'counterpart').execute()
+  const wanted = rows.map(({ did }) => did)
+  await reconcileTap(wanted, tapDids, tapRequest)
+  await updateManagedDids(db, wanted)
+  return wanted.length
+}
+
+export function membership({ db, resolver, tapRequest, tapDids, scope, relay, signal, stats }) {
   const intervalMs = Number(process.env.SUNABA_MEMBERSHIP_INTERVAL_SECONDS ?? 600) * 1000
   const graceMs = Number(process.env.SUNABA_RELATION_GRACE_SECONDS ?? 604800) * 1000
   if (!Number.isSafeInteger(intervalMs) || intervalMs < 1000 ||
@@ -214,7 +232,7 @@ export function membership({ db, resolver, tapRequest, tapDids, relay, signal, s
     const rows = await db.selectFrom('sunaba_member').selectAll().execute()
     return new Map(rows.map(({ did, host }) => [did, host]))
   }
-  const reconcile = members => reconcileTracking({ db, members, tapDids, tapRequest, graceMs, stats })
+  const reconcile = members => reconcileTracking({ db, members, tapDids, tapRequest, scope, graceMs, stats })
   const refresh = () => enqueue(async () => {
     const previous = await getMembers()
     const { active, retained } = await inventory(previous)
