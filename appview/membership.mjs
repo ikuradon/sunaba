@@ -202,7 +202,14 @@ export function membership({ db, resolver, tapRequest, tapDids, relay, signal, s
   async function ensureTapActor(did) {
     const { role } = await db.selectFrom('sunaba_tracking').select('role')
       .where('did', '=', did).executeTakeFirst() ?? {}
-    if (!role) await enqueue(() => updateFromRelay(did, false))
+    if (role) return
+    await enqueue(async () => {
+      // Tap also has nonmember repos. Only the relay can provide evidence
+      // that this unknown DID came from a relay account.
+      const status = await request(relay, '/xrpc/com.atproto.sync.getRepoStatus?' + new URLSearchParams({ did }),
+        { allow404: true })
+      if (status?.did === did && status.status !== 'deleted') await updateFromRelay(did, false)
+    })
   }
   let dirty = false
   let refreshPending = false

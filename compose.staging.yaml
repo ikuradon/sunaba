@@ -175,7 +175,7 @@ services:
     environment:
       TAP_DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD:?}@postgres/tap?sslmode=disable
       TAP_PLC_URL: https://plc.staging.sunaba.network
-      TAP_RELAY_URL: http://relay:2470
+      TAP_RELAY_URL: https://relay.staging.sunaba.network
       TAP_FULL_NETWORK: "true"
       TAP_ADMIN_PASSWORD: ${TAP_ADMIN_PASSWORD:?}
     volumes:
