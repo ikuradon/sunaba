@@ -209,7 +209,7 @@ scripts/production-compose run --rm -T --no-deps ops node production-relay.mjs r
 
 登録後は `tap-members` と `ingest` が登録 PDS のメンバーを全コレクションで取り込む。メンバーの登録解除と相手の関係は従来どおり AppView DB に反映する。メンバーの投稿やフォロー等から相手の追跡を開始する。相手のレコードから追跡範囲は広げない。定期更新を待たずにホスト一覧を再取得する場合は、`scripts/production-compose restart ingest` を実行する。公開 relay は health、subscribeRepos、listRepos、listHosts のみ。管理 API は公開しない。
 
-Tap は relay と同じ Indigo `c6fa5eee` に固定する。`repos/add` は DID を解決し、公開 IP への接続に制限した transport で PDS の `getRepo` 全体を読み、署名を検証する。Tap の登録先はメンバーに限る。相手の追跡開始時に、DID が示す公開 PDS の `getRecord` で自己プロフィール、`listRecords` の降順先頭 20 件で投稿を補う。取得済みレコードは保持し、補充による通知は生成しない。一時障害は最大 6 時間間隔の指数バックオフで再試行を続ける。プロフィール、repo、DID の不在を確認した場合は 24 時間後に再確認する。相手の live は公式 Jetstream の `wantedDids` と同じ 3 コレクションの `wantedCollections` で読み取る。相手の最初の live レコードでは DID とハンドルを照合して actor 行を初期化する。プロフィールの変更は Jetstream から反映する。identity/account イベントは継続して扱う。空集合時は接続せず、10,000 件を超えた分は警告しながら購読対象外となる。Jetstream は署名・MST の検証がなく、配信元を信頼する。再接続時は DB のカーソルから 5 秒巻き戻し、既処理の revision・時刻・CID を照合する。長期停止で配信元のリプレイ期間を超えた場合は、期間中のイベントをすべて復元できない。測定では 981 DID 指定で約 4.3 MB/日（圧縮なし）、公式 firehose 直結は約 119 GB/日だった。
+Tap は relay と同じ Indigo `c6fa5eee` に固定する。`repos/add` は DID を解決し、公開 IP への接続に制限した transport で PDS の `getRepo` 全体を読み、署名を検証する。Tap の登録先はメンバーに限る。相手の追跡開始時に、DID が示す公開 PDS の `getRecord` で自己プロフィール、`listRecords` の降順先頭 20 件で投稿を補う。取得済みレコードは保持し、補充による通知は生成しない。一時障害は最大 6 時間間隔の指数バックオフで再試行を続ける。プロフィールの不在は投稿取得を妨げない。repo や DID の不在、停止・削除を確認したジョブは自動再試行を終了する。既存の一時障害ジョブは次の予定時刻に再評価し、同じ不在が確認できれば待機列から外れる。相手の live は公式 Jetstream の `wantedDids` と同じ 3 コレクションの `wantedCollections` で読み取る。相手の最初の live レコードでは DID とハンドルを照合して actor 行を初期化する。プロフィールの変更は Jetstream から反映する。identity/account イベントは継続して扱う。空集合時は接続せず、10,000 件を超えた分は警告しながら購読対象外となる。Jetstream は署名・MST の検証がなく、配信元を信頼する。再接続時は DB のカーソルから 5 秒巻き戻し、既処理の revision・時刻・CID を照合する。長期停止で配信元のリプレイ期間を超えた場合は、期間中のイベントをすべて復元できない。測定では 981 DID 指定で約 4.3 MB/日（圧縮なし）、公式 firehose 直結は約 119 GB/日だった。
 
 相手から sunaba メンバーへのフォロー・いいねは通知やフォロワー数・いいね数に入らない。追跡中の相手の新規投稿に含まれるメンション・返信・引用と、新規リポストは通知対象。通知設定など AppView の通常の条件は適用される。相手の block、list、listitem、threadgate、postgate、feed generator、starter pack は取り込まないため、相手のブロック・リストに基づく制限や返信制限はこの AppView に反映されない。件数は結果整合で、同じ対象への同時書き込み中は差が出ることがある。
 
@@ -219,14 +219,23 @@ Tap の ACK は DB への書き込みと集計が終わってから返す。各�
 
 メンバーと追跡相手の取り込み済み投稿（初回取得の最大 20 件を含む）から、直接参照する引用先と返信の親・ルートを各投稿最大 3 URI まで取得する。作者の DID が指す HTTPS の PDS に公開 `com.atproto.repo.getRecord` を送り、投稿と不足している作者プロフィールを通知なしで索引に追加する。この経路で追加した投稿から参照をたどることはない。引用・返信を理由に Tap や Jetstream に作者を登録しない。既に独立した追跡関係がある作者は引き続き購読する。
 
-Jetstream と同居するワーカーが URI を重複排除して最大 4 件ずつ処理し、同じ PDS 宛は直列にする。リダイレクトを拒否し、各応答のタイムアウトは 8 秒、本文は最大 2 MiB。保存済み CID やライブの削除台帳を優先する。不在は 24 時間後に再確認し、一時障害は最大 6 時間間隔で再試行する。引用が削除された場合でも、その作者を購読していない間はライブの削除を受信できない。
+Jetstream と同居するワーカーが URI を重複排除し、再確認を含め最大 4 件ずつ処理する。T20 の初回取得と参照取得を合わせて PLC・PDS へのリクエスト開始を毎秒 1 件に抑え、同じ PDS のレコード取得は直列にする。リダイレクトは拒否し、応答は 8 秒・2 MiB まで。取得待ちの上限は全体 2,000 件、元作者と取得先の作者それぞれ 40 件、同じ URI につき元投稿 8 件。枠を超えたライブ参照は破棄する。URI や作者の不在は 7 日間キャッシュし、自動再試行を終了する。一時障害は最大 6 時間間隔で再試行する。
 
-既存の投稿に欠けている参照先は承認後に一回限りで補充できる。まず件数を測り、次の実行でキューに登録する。`scanned` は走査した元投稿数、`before` と `after` は参照先 URI の欠損数。キュー登録後は最大 60 秒待って集計し、未完了分の取得・再試行は Jetstream が続ける。後日の読み取り測定は `--apply` なしで実行する。
+参照だけで登録した投稿は、元の作成日時から 1 日後と 7 日後のうち、登録時点から見て将来の時点に最大 2 回だけ再確認する。既存のライブ台帳と CID を確認し、作者の PDS で不在なら索引から削除、CID が変わっていれば通知なしで更新する。停止中に両時点を過ぎていれば後者の 1 回だけ処理し、通信失敗の再試行は行わない。7 日を過ぎた後の編集・削除は、作者を別の関係で購読するまで反映されない。
+
+一回限りの補充は、開始時点から直近 7 日に作成されたメンバー・相手の投稿が直接参照する欠損に限る。まず dry run で対象を確認する。実行ごとの新規キュー登録は既定 250、`--limit=N` で 1〜1,000 件、全実行を合わせて 5,000 件まで。期間・カーソル・累積登録数は DB に保存し、同じコマンドを繰り返すと前回の位置から再開する。キューが満杯ならカーソルを保持して止める。`before` と `after` は各実行の前後で同じ参照集合に対して数えた欠損で、取得は非同期のため完了後は dry run で再計測する。
 
 ```bash
 cd /srv/compose/sunaba-prod
 scripts/production-compose exec -T jetstream node backfill-referenced-records.mjs </dev/null
-scripts/production-compose exec -T jetstream node backfill-referenced-records.mjs --apply </dev/null
+scripts/production-compose exec -T jetstream node backfill-referenced-records.mjs --apply --limit=250 </dev/null
+```
+
+参照取得・再確認を止める場合は Jetstream コンテナ内で `/tmp/sunaba-reference-paused` を作成する。処理中のバッチが終わると参照先へのリクエストを止め、補充コマンドも中断する。T20 の取得とライブ購読は継続する。再開する場合は停止ファイルを削除する。ファイルはコンテナを再作成すると失われるため、再作成予定がある場合は `SUNABA_REFERENCE_PAUSE_FILE` を永続化した場所に設定する。
+
+```bash
+scripts/production-compose exec -T jetstream touch /tmp/sunaba-reference-paused </dev/null
+scripts/production-compose exec -T jetstream unlink /tmp/sunaba-reference-paused </dev/null
 ```
 
 ### 相手用 Tap からの移行
@@ -336,7 +345,7 @@ docker stats --no-stream --format '{{.Name}} {{.MemUsage}} {{.MemPerc}}' "$jetst
 docker inspect --format 'restarts={{.RestartCount}} oom={{.State.OOMKilled}}' "$jetstream_cid"
 ```
 
-初回取得が進む間は同じ `docker stats` と `docker inspect` を繰り返し、`verify-production` が出す `snapshotCompleted`、`snapshotFailures`、一時障害で再試行待ちの `snapshotRetrying`、不在で再確認待ちの `snapshotAbsent` を確認する。台帳にある欠損 URI はライブの更新・削除を優先してスナップショットからの追加を省く。既存のプロフィール欠損だけを補う場合は suwako の本番ディレクトリで `scripts/production-compose exec -T ingest node backfill-counterpart-profiles.mjs </dev/null` を実行して件数を確認する。適用する際は同じコマンドのスクリプト名の後に `--apply` を付ける。
+初回取得が進む間は同じ `docker stats` と `docker inspect` を繰り返し、`verify-production` が出す `snapshotCompleted`、`snapshotFailures`、一時障害で再試行待ちの `snapshotRetrying`、不在で終了した `snapshotAbsent` を確認する。台帳にある欠損 URI はライブの更新・削除を優先してスナップショットからの追加を省く。既存のプロフィール欠損だけを補う場合は suwako の本番ディレクトリで `scripts/production-compose exec -T ingest node backfill-counterpart-profiles.mjs </dev/null` を実行して件数を確認する。適用する際は同じコマンドのスクリプト名の後に `--apply` を付ける。
 
 戻す場合は退避先を `T20_BACKUP_DIR` に指定して実行する。AppView と相手用 Tap の DB はそのまま使う。旧 `ingest-counterparts` が `sunaba_tap_managed` を更新し、新スナップショット表は旧コードから参照されない。相手用 Tap DB の dump は、別途復元が必要な障害に備えて保持する。
 

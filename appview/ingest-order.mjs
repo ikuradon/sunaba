@@ -23,13 +23,17 @@ export function orderedIngest(db, receive, source, scope = source === 'jetstream
       if (time_us && previous?.time_us && time_us <= Number(previous.time_us)) return
       const account = (database || observe) && event.type === 'identity' && event.status !== undefined
       if (account && !event.isActive) {
-        // Establish the guard before a potentially non-atomic upstream unindex.
+        // Tap members are also reference targets. Establish the guard before a potentially non-atomic upstream unindex.
         // Keep it even if the event must be replayed.
         await db.insertInto('sunaba_counterpart_blocked').values({ did: event.did })
           .onConflict(c => c.column('did').doNothing()).execute()
       }
       await receive(event, { ack: async () => {}, txn })
       if (observe) await observe(trx, event)
+      if (account && !event.isActive) {
+        await trx.updateTable('sunaba_counterpart_snapshot').set({ attempts: 0, retry_at: null })
+          .where('did', '=', event.did).execute()
+      }
       if (account && event.isActive) {
         const blocked = await trx.deleteFrom('sunaba_counterpart_blocked')
           .where('did', '=', event.did).returning('did').executeTakeFirst()

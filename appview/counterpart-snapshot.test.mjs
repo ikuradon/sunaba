@@ -4,7 +4,7 @@ import { Database } from '@atproto/bsky'
 import { DidNotFoundError } from '@atproto/identity'
 import { LexValidationError } from '@atproto/lex-schema'
 import { cidForLex } from '@atproto/lex-cbor'
-import { CounterpartRepoNotFound, fetchProfile, fetchPosts, insertMissingRecord, pdsOrigin } from './counterpart-records.mjs'
+import { CounterpartRepoNotFound, isRepoUnavailable, fetchProfile, fetchPosts, insertMissingRecord, pdsOrigin } from './counterpart-records.mjs'
 import { applySnapshot, snapshotBatch } from './counterpart-snapshot.mjs'
 import { orderedIngest } from './ingest-order.mjs'
 import { createIngestTables } from './membership.mjs'
@@ -42,6 +42,16 @@ test('snapshot fetch uses one bounded page and distinguishes failure from missin
   }), /Invalid PDS post page/)
   assert.throws(() => pdsOrigin('https://user:pass@pds.example/'))
   assert.throws(() => pdsOrigin('http://pds.example/'))
+})
+
+test('recognizes Bluesky missing repos without classifying unrelated HTTP 400 as absent', async () => {
+  for (const error of ['RepoNotFound', 'RepoDeactivated', 'RepoTakendown', 'RepoSuspended', 'RepoDeleted']) {
+    assert(isRepoUnavailable(403, { error }))
+  }
+  const body = { error: 'InvalidRequest', message: 'Could not find repo: ' + did }
+  await assert.rejects(fetchPosts(origin, did, () => Response.json(body, { status: 400 })), CounterpartRepoNotFound)
+  assert(!isRepoUnavailable(400, { error: 'InvalidRequest', message: 'Unsupported collection' }))
+  assert(!isRepoUnavailable(503, body))
 })
 
 test('snapshot preserves existing CID and honors delete, account guard, and role generation', async () => {
@@ -128,6 +138,7 @@ test('snapshot batch retries temporary failures and skips bad individual records
       db, resolver, stats,
       logger: { warn: (...args) => warnings.push(args) },
       fetchRecord: url => {
+        if (pdsStatus === 'repo-missing') return Response.json({ error: 'InvalidRequest', message: 'Could not find repo: ' + did }, { status: 400 })
         if (pdsStatus === 'timeout') throw new DOMException('test timeout', 'TimeoutError')
         if (pdsStatus) return Response.json({}, { status: pdsStatus })
         return Response.json(url.includes('getRecord') ? row : { records: posts })
@@ -145,11 +156,19 @@ test('snapshot batch retries temporary failures and skips bad individual records
     await batch()
     const missing = await jobs.executeTakeFirstOrThrow()
     assert.equal(missing.attempts, 0)
-    assert(Number(missing.retry_at) >= start + 24 * 60 * 60 * 1000)
+    assert.equal(missing.retry_at, null)
     assert.equal(stats.snapshotRetrying, 0)
     assert.equal(stats.snapshotAbsent, 1)
 
     didMissing = false
+    pdsStatus = 'repo-missing'
+    await due({ attempts: 12 })
+    await batch()
+    const classified = await jobs.executeTakeFirstOrThrow()
+    assert.equal(classified.retry_at, null)
+    assert.equal(classified.attempts, 0)
+
+    pdsStatus = 503
     await due({ attempts: 5, retry_at: null })
     await batch()
     const failed = await jobs.executeTakeFirstOrThrow()

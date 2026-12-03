@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { actorIsUnavailable, ensureSnapshotActor, fetchPosts, fetchProfile, insertMissingRecord, missingTtl, nextFetchRetry, pdsOrigin, profileUri, readActorState, withCounterpart } from './counterpart-records.mjs'
+import { actorIsUnavailable, ensureSnapshotActor, fetchPosts, fetchProfile, insertMissingRecord, nextFetchRetry, pdsOrigin, profileUri, readActorState, withCounterpart } from './counterpart-records.mjs'
 
 import { enqueueReferences } from './reference-queue.mjs'
 
@@ -45,8 +45,7 @@ export async function snapshotBatch({ db, index, resolver, stats, fetchRecord, l
       const { pds, handle } = await resolver.did.resolveAtprotoData(did)
       const origin = pdsOrigin(pds)
       const hostJob = (hosts.get(origin) ?? Promise.resolve()).then(async () => {
-        let profileDone = job.profile_done
-        if (!profileDone) {
+        if (!job.profile_done) {
           const existing = await db.selectFrom('record').select('uri')
             .where('uri', '=', profileUri(did)).executeTakeFirst()
           const record = existing ? undefined : await fetchProfile(origin, did, fetchRecord, logger)
@@ -56,8 +55,7 @@ export async function snapshotBatch({ db, index, resolver, stats, fetchRecord, l
           const accepted = await applySnapshot(db, job, async trx => {
             if (!actor) await ensureSnapshotActor(trx, did, verifiedHandle)
             if (record) await insertMissingRecord(trx, index, did, record, logger)
-            profileDone = record !== null
-            await update(trx, { profile_done: profileDone })
+            await update(trx, { profile_done: true })
             return true
           })
           if (!accepted) return
@@ -68,7 +66,7 @@ export async function snapshotBatch({ db, index, resolver, stats, fetchRecord, l
             await insertMissingRecord(trx, index, did, record, logger)
             await enqueueReferences(trx, record, true)
           }
-          await update(trx, { posts_done: true, attempts: 0, retry_at: profileDone ? null : Date.now() + missingTtl })
+          await update(trx, { posts_done: true, attempts: 0, retry_at: null })
           return true
         })
         if (accepted) stats.snapshotCompleted = (stats.snapshotCompleted ?? 0) + 1
@@ -85,7 +83,8 @@ export async function snapshotBatch({ db, index, resolver, stats, fetchRecord, l
   }))
   const waiting = await db.selectFrom('sunaba_counterpart_snapshot').select(eb => [
     eb.fn.countAll().filterWhere('attempts', '>', 0).as('retrying'),
-    eb.fn.countAll().filterWhere('attempts', '=', 0).filterWhere('retry_at', '>', 0).as('absent'),
+    eb.fn.countAll().filterWhere('attempts', '=', 0).filterWhere('retry_at', 'is', null)
+      .filterWhere('posts_done', '=', false).as('absent'),
   ]).executeTakeFirstOrThrow()
   stats.snapshotRetrying = Number(waiting.retrying)
   stats.snapshotAbsent = Number(waiting.absent)
