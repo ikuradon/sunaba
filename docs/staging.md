@@ -49,6 +49,26 @@ PDS の crawler、Tap の upstream、PLC 参照は staging に固定します。
 
 relay は suwako のシステム CA バンドルを読み取り専用で使い、PDS と PLC の公開証明書を検証します。
 
+### PDS 証明書の更新
+
+現在の 2 枚は 2027-03-02 UTC に期限を迎えます。Traefik の既定の更新期間では 2027-01 末から更新が始まり、同じ TXT 名への更新が重なる可能性があります。更新期には次を実行し、2 つの SNI で公開 CA の検証が通ること、SAN が各ホストを含むこと、両方の有効期限が更新されたことを確認します。 [Traefik の自動更新仕様](https://doc.traefik.io/traefik/https/acme/#automatic-certificate-renewal)
+
+```bash
+(
+  set -e -o pipefail
+  for host in pds.staging.sunaba.network moderator.pds.staging.sunaba.network; do
+    printf '%s\n' "$host"
+    openssl s_client -connect "$host:443" -servername "$host" \
+      -verify_hostname "$host" -verify_return_error </dev/null 2>/dev/null |
+      openssl x509 -noout -dates -ext subjectAltName -sha256 -fingerprint
+  done
+)
+```
+
+TXT 不一致で更新できない場合は、staging の 2 ルーターに関する ACME エラーだけを確認して共有 Traefik の管理者に連絡します。ラベルを外した証明書も自動更新され得るため、ラベルの付け直しを繰り返しても、注文を直列にできません。 [Traefik の自動更新仕様](https://doc.traefik.io/traefik/https/acme/#automatic-certificate-renewal)
+
+管理者が承認済みの発行経路で staging の自動注文と干渉しないことを確認し、DNS-01 で `pds.staging.sunaba.network` だけを注文します。発行の成功と、`_acme-challenge.pds.staging.sunaba.network` が参照する CNAME の先で、その注文の一時 TXT が削除されたことを確認します。その後に `*.pds.staging.sunaba.network` だけを別注文で発行します。管理者が承認済みの証明書配信経路で staging の 2 名に反映し、上のコマンドで両方の SAN・期限・指紋を確認します。同じ失敗が 2 回続いたら注文を止めます。共有 ACME ストアの手動編集や共有 Traefik の再起動が必要な場合は、別途管理者の手順と承認を得ます。 [DNS-01 の発行手順](https://go-acme.github.io/lego/obtain/dns01/index.html)
+
 ## デプロイ
 
 1. murasa でレビュー済みの revision を checkout します。コアは local と同じ digest の配布イメージおよび同じ固定ソースで作られた PLC・relay・AppView を使います。手元にない配布イメージは `scripts/staging-images` 記載の digest を `docker pull` し、手元にない自前イメージは `scripts/build-images core` で作ります。Compose は転送した staging 専用タグを使います。`prepare` は linux/amd64 の順序付き `RootFS.Layers` の SHA-256 をタグと一緒に記録し、`verify` がロード後の値と照合します。照合に失敗した場合は起動を保留します。

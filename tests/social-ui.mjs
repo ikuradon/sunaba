@@ -80,7 +80,7 @@ async function pageFor(name, colorScheme = 'light', storageState) {
   return page
 }
 
-const mark = async (page, name) => page.screenshot({ path: root + '/' + name + '.png' })
+const mark = async (page, name) => page.screenshot({ path: root + '/' + name + '.png', animations: 'disabled' })
 const profilePath = user => '/profile/' + user.handle
 const postPath = (user, uri) => profilePath(user) + '/post/' + uri.split('/').at(-1)
 const goto = (page, path) => page.goto(app + path, { waitUntil: 'domcontentloaded' })
@@ -139,9 +139,11 @@ async function brand(page, theme) {
   const modal = welcome(page)
   const close = modal.getByRole('button', { name: 'Close welcome modal' })
   await modal.getByText(notice, { exact: true }).waitFor()
+  const d3Bucket = 'M14 32.5h36l-3.8 19.5a3.6 3.6 0 0 1-3.6 3H21.4a3.6 3.6 0 0 1-3.6-3z'
+  await modal.locator(`svg:has(path[d="${d3Bucket}"])`).first().waitFor()
   await mark(page, 'welcome-' + theme)
   await close.click()
-  await close.waitFor({ state: 'hidden' })
+  await modal.waitFor({ state: 'hidden' })
   const home = page.getByTestId('guestHome')
   await home.getByText(notice, { exact: true }).waitFor()
   await mark(page, 'brand-' + theme)
@@ -187,21 +189,11 @@ async function completeOnboarding(page) {
   await page.getByTestId('onboardingContinue').click()
   await page.getByTestId('onboardingInterests').getByRole('checkbox').first().click()
   await page.getByTestId('onboardingContinue').click()
-  const suggestions = page.getByText('Suggested for you', { exact: true })
-  await suggestions.waitFor()
-  const next = page.getByRole('button', { name: /^(Skip|Continue) to next step$/ })
-  await next.first().click()
-  await suggestions.waitFor({ state: 'hidden' })
-  const starterPacks = page.getByText('Find people to follow', { exact: true })
   const finish = page.getByTestId('onboardingFinish')
-  await starterPacks.or(finish).first().waitFor()
-  if (await starterPacks.isVisible()) {
-    await next.first().click()
-    await starterPacks.waitFor({ state: 'hidden' })
-  }
-  await finish.click()
-  await finish.click()
-  await page.getByRole('button', { name: 'Complete onboarding and start using your account' }).click()
+  const next = finish.and(page.getByRole('button', { name: 'Next', exact: true }))
+  await next.click()
+  await next.click()
+  await finish.and(page.getByRole('button', { name: 'Complete onboarding and start using your account' })).click()
   await finish.waitFor({ state: 'hidden' })
 }
 
