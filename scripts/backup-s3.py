@@ -50,6 +50,30 @@ def connection_settings(env, override):
     return bucket, url, address, config
 
 
+def container_override(container, env, manual):
+    endpoint = urllib.parse.urlsplit(env.get("PDS_BLOBSTORE_S3_ENDPOINT") or "")
+    matching = []
+    for entry in container.get("HostConfig", {}).get("ExtraHosts") or []:
+        name, _, address = entry.replace("=", ":", 1).partition(":")
+        if name.lower() == endpoint.hostname:
+            matching.append(f"{name}:{ipaddress.ip_address(address.strip('[]')).compressed}")
+    if len(set(matching)) > 1:
+        raise ValueError("Conflicting PDS extra-host addresses for S3")
+    if matching:
+        if manual and connection_settings(env, manual)[2] != connection_settings(env, matching[0])[2]:
+            raise ValueError("SUNABA_S3_RESOLVE conflicts with the running PDS")
+        return matching[0]
+    return manual
+
+
+def metadata_result(status):
+    if status == 501:
+        return "unsupported"
+    if 500 <= status <= 599:
+        return "failed"
+    return "received"
+
+
 class DirectHTTPSConnection(http.client.HTTPSConnection):
     def __init__(self, host, port, address):
         super().__init__(host, port, timeout=20, context=ssl.create_default_context())
@@ -96,8 +120,9 @@ def signed_get(option, bucket, url, address, config):
 def main():
     inspect_path, output = map(pathlib.Path, sys.argv[1:3])
     override = sys.argv[3] if len(sys.argv) > 3 else ""
-    env = dict(line.split("=", 1) for line in json.loads(inspect_path.read_text())[0]["Config"]["Env"])
-    bucket, url, address, config = connection_settings(env, override)
+    container = json.loads(inspect_path.read_text())[0]
+    env = dict(line.split("=", 1) for line in container["Config"]["Env"])
+    bucket, url, address, config = connection_settings(env, container_override(container, env, override))
     (output / ".s3-rclone-env").write_text(
         "".join(f"RCLONE_CONFIG_PDS_{key}={value}\n" for key, value in config.items())
     )
@@ -108,6 +133,7 @@ def main():
         status, body = signed_get(option, bucket, url, address, config)
         (output / f"s3-{option}.xml").write_bytes(body)
         (output / f"s3-{option}.status").write_text(f"{status}\n")
+        (output / f"s3-{option}.result").write_text(metadata_result(status) + "\n")
 
 
 if __name__ == "__main__":

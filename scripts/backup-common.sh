@@ -99,7 +99,7 @@ s3_backup() {
   mkdir "$work/s3"
   python3 "$backup_scripts/backup-s3.py" "$pds_inspect" "$work" "${SUNABA_S3_RESOLVE:-}"
   for status in "$work/s3-versioning.status" "$work/s3-lifecycle.status"; do
-    if [[ $(<"$status") =~ ^5[0-9]{2}$ ]]; then
+    if [[ $(<"$status") =~ ^5[0-9]{2}$ && $(<"$status") != 501 ]]; then
       die "S3 metadata endpoint failed (see $work)"
     fi
   done

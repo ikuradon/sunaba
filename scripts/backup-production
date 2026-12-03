@@ -10,21 +10,22 @@ init_backup
 trap 'rc=$?; if ((rc)); then rm -f "$work/.s3-rclone-env"; printf "Incomplete backup: %s\n" "$work" >&2; fi' EXIT
 resources
 snapshot > "$work/containers.before"
-pds=$(docker ps -q --filter "label=com.docker.compose.project=$project" --filter label=com.docker.compose.service=pds)
+pds=$(docker ps -q --filter "label=com.docker.compose.project=$project" --filter label=com.docker.compose.service=sunaba-prod-pds)
 pg=$(docker ps -q --filter "label=com.docker.compose.project=$project" --filter label=com.docker.compose.service=postgres)
 [[ $pds =~ ^[a-f0-9]+$ && $pg =~ ^[a-f0-9]+$ ]] || die 'Expected one running production PDS and PostgreSQL'
 save_inspect "$pds" "$work/pds-container.json"
 jq -e --arg source "$deployment/data/pds" '.[0].Mounts | any(.Type == "bind" and .Source == $source)' \
   "$work/pds-container.json" > /dev/null || die 'Production PDS bind mount does not match the backup path'
 mkdir "$work/deployment"
+mkdir "$work/deployment/scripts"
+cp "$deployment/scripts/production-compose" "$work/deployment/scripts/"
 cp -R "$deployment/compose.production.yaml" "$deployment/env" "$work/deployment/"
 for entry in .env config; do
   if [[ -e $deployment/$entry ]]; then cp -R "$deployment/$entry" "$work/deployment/"; fi
 done
-compose=(docker compose --project-directory "$deployment" -p "$project" -f "$deployment/compose.production.yaml"
-  --env-file "$deployment/env/production.env" --env-file "$deployment/env/production-core.env"
-  --env-file "$deployment/env/production-ui.env")
-"${compose[@]}" config --format json > "$work/deployment/compose.resolved.json" 2> "$work/deployment/compose.log"
+# Resolve the same overlays and env files as the deployed stack.
+"$deployment/scripts/production-compose" --profile '*' config --format json \
+  > "$work/deployment/compose.resolved.json" 2> "$work/deployment/compose.log"
 # Inspect all resolved images and record their immutable local IDs and known registry digests.
 mapfile -t images < <(jq -r '[.services[].image] | unique[]' "$work/deployment/compose.resolved.json")
 (("${#images[@]}")) || die 'No resolved production images'

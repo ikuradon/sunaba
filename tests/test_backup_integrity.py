@@ -179,6 +179,25 @@ class BackupIntegrityTest(unittest.TestCase):
             module["connection_settings"](environ, "")[1].hostname, "s3.ap-northeast-1.amazonaws.com",
         )
 
+    def test_s3_uses_running_pds_override_and_classifies_metadata_status(self):
+        module = runpy.run_path(str(SCRIPTS / "backup-s3.py"))
+        env = {
+            "PDS_BLOBSTORE_S3_BUCKET": "example-bucket",
+            "PDS_BLOBSTORE_S3_ENDPOINT": "https://s3.example.test",
+            "PDS_BLOBSTORE_S3_ACCESS_KEY_ID": "fixture",
+            "PDS_BLOBSTORE_S3_SECRET_ACCESS_KEY": "fixture",
+        }
+        container = {"HostConfig": {"ExtraHosts": [
+            "elsewhere.example.test:192.0.2.3", "s3.example.test=192.0.2.8",
+        ]}}
+        self.assertEqual(module["container_override"](container, env, ""), "s3.example.test:192.0.2.8")
+        with self.assertRaisesRegex(ValueError, "conflicts"):
+            module["container_override"](container, env, "s3.example.test:192.0.2.9")
+        env["PDS_BLOBSTORE_S3_ENDPOINT"] = "https://example.r2.test"
+        self.assertEqual(module["container_override"](container, env, ""), "")
+        self.assertEqual(module["metadata_result"](501), "unsupported")
+        self.assertEqual(module["metadata_result"](503), "failed")
+
     def test_s3_gate_checks_full_inventory_and_actor_paths(self):
         contents = [b"first", b"second"]
         listed = []
