@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { Database } from '@atproto/bsky'
-import { activeHosts, createIngestTables, memberEdges, nextTracking, refreshMembers } from './membership.mjs'
+import { activeHosts, createIngestTables, listRepos, memberEdges, nextTracking, refreshMembers } from './membership.mjs'
 import { orderedIngest } from './ingest-order.mjs'
 import { jetstreamEvent, jetstreamOptions, wantedDids } from './jetstream-event.mjs'
 
@@ -31,6 +31,21 @@ test('A1/A2 one-hop scope, shared relations, record replacement and persisted ex
   assert.equal(nextTracking(members, changed, restarted, 108, 7).get(carol).expires, 109)
   assert(!nextTracking(members, changed, restarted, 109, 7).has(carol))
   assert.equal(nextTracking(members, edges, restarted, 108, 7).get(carol).expires, null)
+})
+
+test('PDS inventory follows all pages with explicit SSRF-safe redirect handling', async () => {
+  const seen = []
+  const repos = await listRepos(hostA, async (href, init) => {
+    const url = new URL(href)
+    assert.equal(url.origin, 'https://' + hostA)
+    assert.equal(init.redirect, 'error')
+    const cursor = url.searchParams.get('cursor')
+    seen.push(cursor)
+    return Response.json(cursor ? { repos: [{ did: bob }] } :
+      { repos: [{ did: alice }], cursor: 'next' })
+  })
+  assert.deepEqual(seen, [null, 'next'])
+  assert.deepEqual([...repos], [alice, bob])
 })
 
 test('A3/A4 relay registration, bans, new members, moves and a failed host scan', async () => {

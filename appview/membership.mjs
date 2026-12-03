@@ -20,13 +20,13 @@ function httpsHost(host) {
   return url
 }
 
-async function listRepos(host) {
+export async function listRepos(host, fetchRepos = identityFetch) {
   const url = new URL('/xrpc/com.atproto.sync.listRepos', httpsHost(host))
   url.searchParams.set('limit', '1000')
   const dids = new Set()
   const cursors = new Set()
   do {
-    const response = await identityFetch(url.toString(), { signal: AbortSignal.timeout(10_000) })
+    const response = await fetchRepos(url.toString(), { redirect: 'error', signal: AbortSignal.timeout(10_000) })
     if (!response.ok) throw new Error('listRepos HTTP ' + response.status)
     const page = await response.json()
     for (const repo of page.repos) {
