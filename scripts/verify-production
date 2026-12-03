@@ -47,7 +47,7 @@ while true; do
 done
 profile=$(get -G https://api.sunaba.network/xrpc/app.bsky.actor.getProfile \
   --data-urlencode "actor=$actor" -H "atproto-accept-labelers: $did")
-jq -e --arg did "$did" '.did and all(.labels[]?; .src == $did)' >/dev/null <<<"$profile"
+jq -e --arg did "$did" '.did as $actor | $actor and all(.labels[]?; .src == $did or .src == $actor)' >/dev/null <<<"$profile"
 avatar=$(jq -r '.avatar // empty' <<<"$profile")
 case "$avatar" in
   https://api.sunaba.network/img/*|https://cdn.sunaba.network/img/*)
