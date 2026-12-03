@@ -127,4 +127,6 @@ docker compose -p sunaba-io -f compose.yaml -f images.override.json up -d --no-b
 バックアップと本番データが同じファイルシステムにあるため、物理障害・ホスト侵害・枯渇で双方を失い得る。候補は suwako 上の専用ディスクへの世代コピーと、別障害ドメインでの blob 保管。鍵・env と本番データを扱う範囲は現状 suwako 内とし、別ホストへ保管する案はオーナー判断を得てから進める。
 
 
-本番の S3 バックアップは稼働中の `sunaba-prod-pds` から S3 設定を取得します。接続先のホストと一致する `ExtraHosts` があれば、メタデータ取得と rclone に同じ IP を使用し、SNI と TLS 検証には元のホスト名を使用します。バケットの versioning / lifecycle が HTTP 501 を返した場合は `s3-*.status` と `s3-*.result` に `501` と `unsupported` を記録し、オブジェクト検証を続けます。ほかの 5xx は失敗として扱います。R2 の実バケットでの応答確認は T17 で実施します。
+本番の S3 バックアップは稼働中の `sunaba-prod-pds` から S3 設定を取得します。PDS を R2 に切り替えると定期バックアップも R2 を読み取ります。接続先のホストと一致する `ExtraHosts` があれば、メタデータ取得と rclone に同じ IP を使用し、SNI と TLS 検証には元のホスト名を使用します。
+
+バケットの versioning / lifecycle が HTTP 501 を返した場合は `s3-*.status` と `s3-*.result` に `501` と `unsupported` を記録し、オブジェクト検証を続けます。ほかの 5xx は失敗として扱います。2026-12-03 の R2 切替後の完全世代では、両 API を `403 received` と記録し、20 件のオブジェクト（5,247,715 B）を保全して 15 件の PDS 参照 CID を照合しました。バケットの versioning と lifecycle の設定内容は未確認です。

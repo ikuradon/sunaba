@@ -504,11 +504,20 @@ scripts/verify-production --write-test
 
 公開 DNS 修正後、または別の S3 へ移行して接続先を切り替えた後は、同じ変数を空にして `scripts/production-compose up -d --wait --no-deps sunaba-prod-pds` で PDS を再作成してください。コンテナの `ExtraHosts` から `blob.gsn.im` が消えたことと、同じ実在 CID の読み取りを確認します。S3 接続先・バケット・認証情報は `PDS_BLOBSTORE_S3_*` で設定します。
 
-### Cloudflare R2 への移行（T17、別作業・未実施）
+### Cloudflare R2 への移行と切り戻し
 
-通常の切替は `SUNABA_BLOB_BACKEND=minio` で行う。オーナーは後続作業で `/srv/compose/sunaba-prod/env/r2.env`（0600）に `SUNABA_R2_BUCKET`、`SUNABA_R2_ENDPOINT`、`SUNABA_R2_ACCESS_KEY_ID`、`SUNABA_R2_SECRET_ACCESS_KEY` を記入する。このファイルを置くだけでは接続先は変わらない。
+オーナーが suwako の `/srv/compose/sunaba-prod/env/r2.env`（0600）に `SUNABA_R2_BUCKET`、`SUNABA_R2_ENDPOINT`、`SUNABA_R2_ACCESS_KEY_ID`、`SUNABA_R2_SECRET_ACCESS_KEY` を置く。R2 のリージョンは `auto`。PDS の切替には `env/production.env` の設定も変更する。
 
-T17 では既存の `sunaba-blobstore` だけを MinIO からコピーし、全 CID を照合する。承認済みの切替時に `SUNABA_BLOB_BACKEND=r2` とし、`SUNABA_BLOB_HOST_OVERRIDE` を空にして PDS を再作成する。R2 側のリージョンは `auto`。実 CID の取得と新しい接続先での `backup-production` の完走を確認する。versioning または lifecycle が HTTP 501 の場合は非対応と記録し、CID 照合を続ける。他の 5xx は失敗として扱う。戻す場合は移行後の書き込みを保全した上で `SUNABA_BLOB_BACKEND=minio` と MinIO の DNS 上書きを戻す。バケットのコピー、実物の照合、バックアップ変更、実際の切替は T12 で行わない。
+初回の移行は suwako の root で行う。以下の `scripts/migrate-production-blobs` はレビュー済みのチェックアウト内のパス。移行先の設定と資格情報は Compose と同じ方法で読み取る。生ログと一覧は suwako の root 専用ディレクトリに保管する。
+
+1. `/usr/local/libexec/sunaba-backup/backup-production` で MinIO の blob を含む完全世代を採取し、日次保持の整理で消えない場所に保全する。後で戻せるように `env/production.env` も root 専用で退避する。
+2. `scripts/migrate-production-blobs probe` で R2 の空バケットに一時オブジェクトを書き込み、読み取り、削除する。`scripts/migrate-production-blobs copy-verify` で MinIO の `sunaba-blobstore` をコピーし、全キー・サイズと PDS が参照する raw CID を照合する。MinIO へは `blob.gsn.im:149.28.29.200` の名前解決上書きを使用し TLS を検証する。
+3. 本番ディレクトリで `scripts/production-compose stop sunaba-prod-pds` を実行し、書き込みが止まった状態で `copy-verify` をもう一度実行する。照合後、`SUNABA_BLOB_BACKEND=r2` に変更して `SUNABA_BLOB_HOST_OVERRIDE` を除き、`scripts/production-compose up -d --wait --no-deps sunaba-prod-pds` で PDS のみ再作成する。
+4. 既存・新規の `getBlob` と AppView の `avatar`、`avatar_thumbnail`、`feed_thumbnail` を確認する。専用の `sunaba-test.sunaba.io` で画像付き投稿の作成・表示・削除を確認する。新しい接続先で完全バックアップと隔離復元を実行する。
+
+MinIO のバケットは切替後も保持する。削除時期はオーナーが判断する。
+
+切り戻す際は、まず R2 の完全バックアップを取得する。PDS を停止し、R2 切替後の新規 blob を保全する。オーナーが MinIO への書き戻しを承認したら、停止中に `scripts/migrate-production-blobs rollback-copy-verify` を実行する。この操作は R2 のキーのうち MinIO に存在しないものだけを書き込み、全 R2 キーのサイズと MinIO 側の PDS 参照 CID を検証する。失敗した場合は R2 側と元の一覧を保持して差分を調べる。成功後、退避した設定から `SUNABA_BLOB_BACKEND=minio` と `SUNABA_BLOB_HOST_OVERRIDE=149.28.29.200` を戻し、前述の `up` コマンドで PDS のみ再作成する。切替前と R2 運用中の各 CID を `getBlob` で取得し、新しい完全バックアップの読み取り元も確認する。
 
 ## 画像 CDN の切替と切戻し
 

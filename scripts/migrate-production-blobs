@@ -1,0 +1,126 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+
+backup_scripts=/usr/local/libexec/sunaba-backup
+source "$backup_scripts/backup-common.sh"
+backup_projects=(sunaba-prod)
+started=$(date +%s.%N)
+[[ $EUID = 0 && $(hostname -s) = suwako ]] || die 'Run as root on suwako'
+mode=${1:-}
+case "$mode" in
+  probe|copy-verify|rollback-copy-verify) ;;
+  *) die 'Usage: migrate-production-blobs {probe|copy-verify|rollback-copy-verify}' ;;
+esac
+cd /srv/compose/sunaba-prod
+work=$(mktemp -d "$backup_root/.blob-migration.XXXXXXXX")
+printf 'Private migration logs: %s\n' "$work"
+cleanup() {
+  rm -f -- "$work/rclone.env"
+  rm -rf -- "$work/pds" "$work/s3"
+}
+trap cleanup EXIT
+exec 3>>"$work/rclone.log"
+resources
+
+# Read the same settings Compose will pass to PDS. Keep credentials on suwako.
+{
+  for remote in minio r2; do
+    override=
+    provider=Cloudflare
+    if [[ $remote == minio ]]; then
+      override=149.28.29.200
+      provider=Minio
+    fi
+    SUNABA_BLOB_BACKEND=$remote SUNABA_BLOB_HOST_OVERRIDE=$override scripts/production-compose \
+      config --format json sunaba-prod-pds 2>&3 |
+      jq -er --arg remote "$remote" --arg prefix "RCLONE_CONFIG_${remote^^}_" --arg provider "$provider" '
+        .services["sunaba-prod-pds"].environment as $env |
+        $env.PDS_BLOBSTORE_S3_ENDPOINT as $endpoint |
+        $env.PDS_BLOBSTORE_S3_BUCKET as $bucket |
+        if $remote == "minio" then
+          select($endpoint == "https://blob.gsn.im" and $bucket == "sunaba-blobstore")
+        else
+          select(($endpoint | test("^https://[a-z0-9.-]+\\.r2\\.cloudflarestorage\\.com/?$"))
+            and ($bucket | test("^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$")))
+        end |
+        {
+          TYPE: "s3", PROVIDER: $provider, ENDPOINT: $endpoint, FORCE_PATH_STYLE: "true",
+          ENV_AUTH: "false", NO_CHECK_BUCKET: "true",
+          REGION: $env.PDS_BLOBSTORE_S3_REGION, ACCESS_KEY_ID: $env.PDS_BLOBSTORE_S3_ACCESS_KEY_ID,
+          SECRET_ACCESS_KEY: $env.PDS_BLOBSTORE_S3_SECRET_ACCESS_KEY
+        } | to_entries[] |
+        if (.value | type == "string" and length > 0 and (test("[\\r\\n]") | not))
+          then $prefix + .key + "=" + .value
+          else error("Invalid S3 setting")
+        end' 2>&3
+  done
+} >"$work/rclone.env"
+bucket=$(SUNABA_BLOB_BACKEND=r2 SUNABA_BLOB_HOST_OVERRIDE= scripts/production-compose \
+  config --format json sunaba-prod-pds 2>&3 |
+  jq -er '.services["sunaba-prod-pds"].environment.PDS_BLOBSTORE_S3_BUCKET' 2>&3)
+minio=minio:sunaba-blobstore
+r2=r2:$bucket
+image=${SUNABA_RCLONE_IMAGE:-sha256:7b0a418f54905e51c15f0fd2ba2bfeb887a7ec6a9d95ca611f2c416c76ae4576}
+[[ $image =~ ^sha256:[a-f0-9]{64}$ ]] || die 'SUNABA_RCLONE_IMAGE must be a local image ID'
+rclone() {
+  docker run --rm --pull=never --memory=384m --label traefik.enable=false \
+    --add-host blob.gsn.im:149.28.29.200 --env-file "$work/rclone.env" \
+    --mount "type=bind,src=$work,dst=/migration" "$image" \
+    --contimeout 10s --timeout 30s --retries 1 --low-level-retries 1 "$@" 2>&3
+}
+
+list() {
+  rclone lsjson --recursive --files-only "$1"
+}
+
+if [[ $mode == probe ]]; then
+  list "$r2" >"$work/probe-before.json"
+  jq -e 'length == 0' "$work/probe-before.json" >/dev/null || die 'R2 bucket is not empty'
+  printf '%s\n' 'sunaba R2 migration write probe' >"$work/probe"
+  probe="$r2/.sunaba-migration-probe-${work##*.}"
+  # Try cleanup even when the client reports a failed or interrupted upload.
+  trap 'rclone deletefile "$probe" >/dev/null || true; cleanup' EXIT
+  rclone copyto /migration/probe "$probe"
+  rclone cat "$probe" | cmp "$work/probe" -
+  rclone deletefile "$probe"
+  trap cleanup EXIT
+  list "$r2" >"$work/probe-after.json"
+  jq -e 'length == 0' "$work/probe-after.json" >/dev/null || die 'R2 bucket is not empty after probe'
+  printf '%s\n' 'R2 empty; write/read/delete probe passed'
+  exit
+fi
+
+source_remote=$minio
+destination=$r2
+if [[ $mode == rollback-copy-verify ]]; then
+  [[ -z $(docker ps -q --filter label=com.docker.compose.project=sunaba-prod \
+    --filter label=com.docker.compose.service=sunaba-prod-pds) ]] ||
+    die 'Stop the production PDS before reverse copying'
+  source_remote=$r2
+  destination=$minio
+fi
+
+python3 "$backup_scripts/backup-pds.py" copy "$PWD/data/pds" "$work/pds" \
+  "$work/references.json" "$work/missing.json"
+rm -r -- "$work/pds"
+jq -e 'length == 0' "$work/missing.json" >/dev/null || die 'PDS has unresolved blob references'
+copy_options=(--checksum)
+if [[ $mode == rollback-copy-verify ]]; then copy_options=(--ignore-existing); fi
+rclone copy --transfers 2 --checkers 4 "${copy_options[@]}" "$source_remote" "$destination"
+list "$source_remote" >"$work/source.json"
+list "$destination" >"$work/s3-objects.json"
+jq -en --slurpfile source "$work/source.json" --slurpfile dest "$work/s3-objects.json" --arg mode "$mode" '
+  def sizes: map({key: .Path, value: .Size}) | from_entries;
+  ($source[0] | sizes) as $expected | ($dest[0] | sizes) as $actual |
+  if $mode == "rollback-copy-verify" then
+    all($expected | to_entries[]; $actual[.key] == .value)
+  else $expected == $actual end' >/dev/null || die 'Bucket key/size inventory differs'
+
+# Fetch fresh bytes from the destination for CID verification.
+mkdir "$work/s3"
+rclone copy --transfers 2 --checkers 4 "$destination" /migration/s3
+list "$destination" >"$work/s3-objects.after.json"
+python3 "$backup_scripts/backup-s3-inventory.py" verify "$work" "$work/references.json"
+jq '{count: length, bytes: (map(.Size) | add // 0)}' "$work/s3-objects.json"
+resources
