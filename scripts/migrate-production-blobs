@@ -9,9 +9,10 @@ started=$(date +%s.%N)
 [[ $EUID = 0 && $(hostname -s) = suwako ]] || die 'Run as root on suwako'
 mode=${1:-}
 case "$mode" in
-  probe|copy-verify|rollback-copy-verify) ;;
-  *) die 'Usage: migrate-production-blobs {probe|copy-verify|rollback-copy-verify}' ;;
+  probe|copy-verify|rollback-plan|rollback-check|rollback-copy-verify) ;;
+  *) die 'Usage: migrate-production-blobs {probe|copy-verify|rollback-plan|rollback-check|rollback-copy-verify sunaba-blobstore COUNT}' ;;
 esac
+sha256sum -- "$0"
 cd /srv/compose/sunaba-prod
 work=$(mktemp -d "$backup_root/.blob-migration.XXXXXXXX")
 printf 'Private migration logs: %s\n' "$work"
@@ -20,6 +21,8 @@ cleanup() {
   rm -rf -- "$work/pds" "$work/s3"
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 exec 3>>"$work/rclone.log"
 resources
 
@@ -93,27 +96,56 @@ fi
 
 source_remote=$minio
 destination=$r2
-if [[ $mode == rollback-copy-verify ]]; then
-  [[ -z $(docker ps -q --filter label=com.docker.compose.project=sunaba-prod \
-    --filter label=com.docker.compose.service=sunaba-prod-pds) ]] ||
-    die 'Stop the production PDS before reverse copying'
+require_stopped_pds() {
+  local states
+  states=$(docker ps -a --filter label=com.docker.compose.project=sunaba-prod \
+    --filter label=com.docker.compose.service=sunaba-prod-pds --format '{{.State}}')
+  [[ $states == exited ]] || die 'Expected one stopped production PDS container'
+}
+if [[ $mode == rollback-* ]]; then
+  require_stopped_pds
   source_remote=$r2
   destination=$minio
+  list "$source_remote" >"$work/source-before.json"
+  list "$destination" >"$work/destination-before.json"
+  jq -en --slurpfile source "$work/source-before.json" --slurpfile dest "$work/destination-before.json" '
+    ($dest[0] | map({key: .Path, value: .Size}) | from_entries) as $existing |
+    if any($source[0][]; .Path as $key | ($existing | has($key)) and $existing[$key] != .Size)
+    then error("An existing MinIO object has a different size")
+    else [$source[0][] | .Path as $key | select($existing | has($key) | not) | $key]
+    end' >"$work/new-keys.json"
+  count=$(jq 'length' "$work/new-keys.json")
+  printf 'Destination bucket: %s; PDS: stopped; new objects: %s\n' "${minio#*:}" "$count"
+  case "$mode" in
+    rollback-plan) exit 0 ;;
+    rollback-check) [[ $count == 0 ]] || die 'R2 has objects absent from MinIO' ;;
+    rollback-copy-verify)
+      [[ ${2:-} == "${minio#*:}" && ${3:-} == "$count" ]] ||
+        die 'Confirm MinIO bucket and new object count from rollback-plan'
+      jq -r '.[] | if test("[\\u0000\\r\\n\\t]") or
+        (split("/") | any(. == "" or . == "." or . == ".."))
+        then error("Invalid S3 key") else . end' "$work/new-keys.json" >"$work/new-keys.txt"
+      ;;
+  esac
 fi
 
 python3 "$backup_scripts/backup-pds.py" copy "$PWD/data/pds" "$work/pds" \
   "$work/references.json" "$work/missing.json"
 rm -r -- "$work/pds"
 jq -e 'length == 0' "$work/missing.json" >/dev/null || die 'PDS has unresolved blob references'
-copy_options=(--checksum)
-if [[ $mode == rollback-copy-verify ]]; then copy_options=(--ignore-existing); fi
-rclone copy --transfers 2 --checkers 4 "${copy_options[@]}" "$source_remote" "$destination"
+if [[ $mode == copy-verify ]]; then
+  rclone copy --transfers 2 --checkers 4 --checksum "$source_remote" "$destination"
+elif [[ $mode == rollback-copy-verify && $count != 0 ]]; then
+  require_stopped_pds
+  rclone copy --transfers 2 --checkers 4 --ignore-existing --files-from-raw /migration/new-keys.txt \
+    "$source_remote" "$destination"
+fi
 list "$source_remote" >"$work/source.json"
 list "$destination" >"$work/s3-objects.json"
 jq -en --slurpfile source "$work/source.json" --slurpfile dest "$work/s3-objects.json" --arg mode "$mode" '
   def sizes: map({key: .Path, value: .Size}) | from_entries;
   ($source[0] | sizes) as $expected | ($dest[0] | sizes) as $actual |
-  if $mode == "rollback-copy-verify" then
+  if $mode != "copy-verify" then
     all($expected | to_entries[]; $actual[.key] == .value)
   else $expected == $actual end' >/dev/null || die 'Bucket key/size inventory differs'
 

@@ -97,7 +97,11 @@ s3_backup() {
   local -a previous_arg=()
   if [[ -n $previous ]]; then previous_arg+=("$previous"); fi
   mkdir "$work/s3"
-  python3 "$backup_scripts/backup-s3.py" "$pds_inspect" "$work" "${SUNABA_S3_RESOLVE:-}"
+  local -a metadata_args=("$pds_inspect" "$work" "${SUNABA_S3_RESOLVE:-}")
+  if [[ -n ${3:-} ]]; then
+    metadata_args+=("$3")
+  fi
+  python3 "$backup_scripts/backup-s3.py" "${metadata_args[@]}"
   for status in "$work/s3-versioning.status" "$work/s3-lifecycle.status"; do
     if [[ $(<"$status") =~ ^5[0-9]{2}$ && $(<"$status") != 501 ]]; then
       die "S3 metadata endpoint failed (see $work)"

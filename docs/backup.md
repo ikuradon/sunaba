@@ -15,6 +15,8 @@ scripts/restore-test-production
 
 S3 の接続先・リージョン・バケットは PDS の稼働環境から取得する。HTTPS endpoint を省略するとリージョンの AWS S3 endpoint を使う。suwako から DNS 切替前の MinIO に接続するときは `SUNABA_S3_RESOLVE=blob.gsn.im:149.28.29.200 scripts/backup-legacy` を使う。同じ設定は `backup-production` にも使える。名前解決だけを上書きし、TLS は元のホスト名で検証する。DNS が復旧した後は追加設定を外す。
 
+本番が R2 を使う場合、オーナーは対象バケットに限定した読み取り専用の S3 API キーを発行できる。suwako で root 専用の `/etc/sunaba-backup/`（0700）を作り、`umask 077` で同ディレクトリの一時ファイルをエディターで開く。JSON の `ACCESS_KEY_ID` と `SECRET_ACCESS_KEY` に値を記入し、root:root 0600 の通常ファイルであることを確認してから `/etc/sunaba-backup/r2-credentials.json` へ改名する。更新時も同じ方法で原子的に置き換える。ファイルが無ければ稼働 PDS のキーを使う。ファイルがあり、形式またはアクセス権に問題があれば処理は失敗する。新しいキーは次回のバックアップから使われるため、設置後は `/usr/local/libexec/sunaba-backup/backup-production` を実行して世代が確定することを確認する。
+
 切替直前は書き込み停止のタイミングを担当間で合わせ、旧バックアップと復元試験を繰り返す。`backup-legacy --local-only` は S3 障害時にローカル部分を保全する調査用モードで、完全世代の代わりにはならない。調査世代は `restore-test-production --legacy-local` で指定できる。
 
 - 旧構成では参照されている全イメージと `alpine:latest` を ID で保存し、tar manifest・構成 ID・レイヤー参照を確認する。旧 bigsky・bsky の data tar は稼働時の補助データで、時点整合性は保証しない。旧 repos は status、diff、stash 一覧を保管する。
@@ -129,4 +131,4 @@ docker compose -p sunaba-io -f compose.yaml -f images.override.json up -d --no-b
 
 本番の S3 バックアップは稼働中の `sunaba-prod-pds` から S3 設定を取得します。PDS を R2 に切り替えると定期バックアップも R2 を読み取ります。接続先のホストと一致する `ExtraHosts` があれば、メタデータ取得と rclone に同じ IP を使用し、SNI と TLS 検証には元のホスト名を使用します。
 
-バケットの versioning / lifecycle が HTTP 501 を返した場合は `s3-*.status` と `s3-*.result` に `501` と `unsupported` を記録し、オブジェクト検証を続けます。ほかの 5xx は失敗として扱います。2026-12-03 の R2 切替後の完全世代では、両 API を `403 received` と記録し、20 件のオブジェクト（5,247,715 B）を保全して 15 件の PDS 参照 CID を照合しました。バケットの versioning と lifecycle の設定内容は未確認です。
+バケットの versioning / lifecycle が HTTP 403、404、501 を返した場合、`s3-*.status` にステータス番号、`s3-*.result` にそれぞれ `denied`（権限なし）、`unavailable`（取得不可）、`unsupported`（非対応）を記録し、オブジェクト検証を続けます。ほかの 5xx は失敗として扱います。2026-12-03 の R2 切替後の完全世代では、両 API が HTTP 403 を返し、20 件のオブジェクト（5,247,715 B）を保全して 15 件の PDS 参照 CID を照合しました。バケット設定を API で確認できない場合、オーナーが R2 ダッシュボードで意図しない lifecycle の期限切れルールがないことを確認します。

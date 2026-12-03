@@ -41,7 +41,7 @@ pds_backup "$deployment/data/pds"
 db_backup "$pg" relay tap appview bsync ozone
 checkpoint
 previous=$(find "$backup_root" -maxdepth 1 -type d -name '*-production' | sort | tail -1)
-s3_backup "$work/pds-container.json" "$previous"
+s3_backup "$work/pds-container.json" "$previous" /etc/sunaba-backup/r2-credentials.json
 finish_backup "$backup_root/$stamp-production"
 
 # Keep one daily generation for each of the latest 14 backup dates and
