@@ -1,14 +1,8 @@
 --- a/packages/bsky/src/data-plane/server/indexing/processor.ts
 +++ b/packages/bsky/src/data-plane/server/indexing/processor.ts
-@@ -68 +68 @@
--    opts?: { disableNotifs?: boolean },
-+    opts?: { disableNotifs?: boolean; notificationDids?: ReadonlySet<string> },
 @@ -90 +90 @@
 -      this.aggregateOnCommit(inserted)
 +      await this.scheduleAggregate(inserted)
-@@ -92 +92 @@
--        await this.handleNotifs({ inserted })
-+        await this.handleNotifs({ inserted }, opts?.notificationDids)
 @@ -155 +155 @@
 -      return this.insertRecord(uri, cid, obj, timestamp)
 +      return this.insertRecord(uri, cid, obj, timestamp, opts)
@@ -24,20 +18,10 @@
 @@ -222 +222 @@
 -        this.aggregateOnCommit(inserted)
 +        await this.scheduleAggregate(inserted)
-@@ -228 +228,4 @@
--  async handleNotifs(op: { deleted?: TRow; inserted?: TRow }) {
-+  async handleNotifs(
-+    op: { deleted?: TRow; inserted?: TRow },
-+    notificationDids?: ReadonlySet<string>,
-+  ) {
-@@ -249,0 +253,3 @@
-+    if (notificationDids) {
-+      notifs = notifs.filter((notif) => notificationDids.has(notif.did))
-+    }
-@@ -289 +295 @@
+@@ -289 +289 @@
 -  aggregateOnCommit(indexed: TRow) {
 +  async scheduleAggregate(indexed: TRow) {
-@@ -291,0 +298,4 @@
+@@ -291,0 +292,4 @@
 +    if (process.env.SUNABA_INLINE_AGGREGATES === 'true') {
 +      await updateAggregates(this.db, indexed)
 +      return

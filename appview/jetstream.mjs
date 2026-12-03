@@ -13,7 +13,7 @@ import { pacedFetch, referencesPaused } from './reference-fetch-budget.mjs'
 import { referenceBatch } from './referenced-records.mjs'
 import { snapshotBatch } from './counterpart-snapshot.mjs'
 import { healthServer } from './worker-health.mjs'
-import { applyInboundFrame, inboundStream } from './jetstream-inbound.mjs'
+import { inboundFrameHandler, inboundHealthy, inboundStream } from './jetstream-inbound.mjs'
 import { profileQueue } from './jetstream-inbound-profile.mjs'
 import { inboundJetstreamOptions, counterpartCollections, jetstreamEvent, jetstreamOptions, wantedDids } from './jetstream-event.mjs'
 
@@ -35,9 +35,11 @@ const endpoints = (urls ?? '').split(',').filter(Boolean).map(value => {
 })
 const stats = { state: endpoints.length ? 'starting' : 'disabled', ...(inbound
   ? { candidates: 0, indexed: 0, deleted: 0, profiles: 0, profilePending: 0, profileFailed: 0, profileRetries: 0,
-      poisoned: 0, skipped: 0, frames: 0, compressedBytes: 0, startedAt: new Date().toISOString() }
+      poisoned: 0, consecutivePoisoned: 0, capped: 0, invalid: 0, frames: 0, compressedBytes: 0, startedAt: new Date().toISOString() }
   : { tracked: 0, snapshotRetrying: 0, snapshotAbsent: 0 }) }
-const health = healthServer(() => ['disabled', 'idle', 'connected'].includes(stats.state), stats)
+const frames = inbound ? inboundFrameHandler(stats) : undefined
+const health = healthServer(() => inbound ? inboundHealthy(stats) :
+  ['disabled', 'idle', 'connected'].includes(stats.state), stats)
 const shutdown = new AbortController()
 process.once('SIGTERM', () => shutdown.abort())
 const database = new Database({ url: process.env.DATABASE_URL })
@@ -148,7 +150,8 @@ async function connect(endpoint, initialDids) {
   try {
     await once(socket, 'open', { signal })
     await sendFilter(initialDids)
-    stats.state = 'connected'
+    if (stats.state !== 'degraded') stats.state = 'connected'
+    if (inbound) stats.lastFrameAt = Date.now()
     stats.endpoint = url.host
     for await (const [data, binary] of messages) {
       let frame
@@ -165,12 +168,18 @@ async function connect(endpoint, initialDids) {
         frame = JSON.parse(body)
       } catch (error) {
         if (!inbound) throw error
-        stats.skipped++
+        frames.invalid()
         continue
       }
       if (!Number.isSafeInteger(frame?.time_us) || frame.time_us < 0 ||
-          frame.time_us > Date.now() * 1000 + 60_000_000) continue
-      if (inbound) await applyInboundFrame(() => inboundWorker.receive(frame, bytes), stats, frame.time_us)
+          frame.time_us > Date.now() * 1000 + 60_000_000) {
+        if (inbound) frames.invalid()
+        continue
+      }
+      if (inbound) {
+        await frames.apply(() => inboundWorker.receive(frame, bytes), frame.time_us, frame)
+        stats.lastFrameAt = Date.now()
+      }
       else {
         const event = jetstreamEvent(frame, collections)
         if (event) await receive(event, { ack: async () => {} })
@@ -191,7 +200,7 @@ async function connect(endpoint, initialDids) {
     socket.terminate()
     await refreshTask
     if (inbound) await saveCursor()
-    if (!shutdown.signal.aborted) stats.state = 'reconnecting'
+    if (!shutdown.signal.aborted && stats.state !== 'degraded') stats.state = 'reconnecting'
   }
 }
 let snapshotTask
@@ -228,7 +237,8 @@ try {
         } catch (error) {
           if (!shutdown.signal.aborted && (inbound || stats.tracked)) console.warn('Jetstream reconnect', error.message)
         }
-        endpoint = (endpoint + 1) % endpoints.length
+        // Resume the blocked frame from the same endpoint's history.
+        if (stats.state !== 'degraded') endpoint = (endpoint + 1) % endpoints.length
       }
     }
     await delay(2000, undefined, { signal: shutdown.signal })

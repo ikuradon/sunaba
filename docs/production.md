@@ -242,23 +242,29 @@ scripts/production-compose exec -T jetstream unlink /tmp/sunaba-reference-paused
 
 `jetstream-inbound` を有効にすると、公式 Jetstream を DID で絞らず、post・like・repost・follow のコミットと台帳にある作者の account/identity を読みます。AppView に索引する書き込みは、現時点の sunaba メンバー宛てに限定します。投稿は返信の親・ルート、引用、メンション、いいねは元投稿と `via` の宛先を確認します。追跡中の相手からのいいね・フォローもこのサービスで扱います。相手の post/repost は既存の Jetstream と URI・CID・リビジョンで重複排除します。これらの通知を理由に相手を追跡に加える処理はありません。
 
-独立レビューと staging 試験が通った revision を適用する際は、`scripts/build-images appview` と `scripts/build-images appview-ingest` の順に実行し、変更後のパッチを含む AppView イメージを作ります。通常タグを参照する API・dataplane・ingest・jetstream・labels と ops の RootFS レイヤーを照合して更新します。別のタグを使う CDN 用 API を稼働させている場合は、CDN 節の手順で `appview-cdn` を作って切り替えます。公開 API の応答を確認してから inbound を起動します。
+独立レビューと staging 試験が通った revision の `scripts/build-images appview-ingest` を murasa で実行し、配布前後で RootFS を照合します。既存の AppView ベースを使います。旧イメージ ID と Compose・env を保全し、取り込みワーカーに新イメージを指定します。以下の順序で `ingest` のテーブル作成と healthy を確認し、`jetstream`、ops 用イメージの確認、新しい inbound の順に進めます。
 
 ```bash
 scripts/production-compose --profile inbound-notifications config --quiet
-scripts/production-compose --profile inbound-notifications up -d --wait jetstream-inbound
+scripts/production-compose up -d --no-deps --wait ingest
+scripts/production-compose up -d --no-deps --wait jetstream
+scripts/production-compose run --rm -T --no-deps ops node prune-inbound.mjs --dry-run
+scripts/production-compose --profile inbound-notifications up -d --no-deps --wait jetstream-inbound
 scripts/production-compose --profile inbound-notifications exec -T jetstream-inbound node -e 'fetch("http://127.0.0.1:3000/health").then(async r=>{console.log(await r.text());if(!r.ok)process.exitCode=1})'
 ```
 
-`indexed`・`deleted` はプロセス起動後の取り込み数。`profilePending`・`profileFailed` は待機・上限到達の DB 件数。`poisoned` は連続 3 回失敗したフレーム、`skipped` はその件数も含む破棄数です。`compressedBytes` は WebSocket の圧縮ペイロードの累積バイト数。`cpuMicros.user` と `cpuMicros.system` は Node プロセスの起動後の累積 CPU 時間（µs）で、差の合計を測定区間の µs で割ると 1 コアに対する使用率になります。384 MiB を上限とし、作者ごとの新規・更新索引は取り込み時刻の UTC 日あたり 200 件です。削除とアカウント状態は日次枠に含めません。
+`indexed`・`deleted` はプロセス起動後の取り込み数。`profilePending`・`profileFailed` は待機・上限到達の DB 件数。`capped` は作者の日次枠、`invalid` は入力制限や検証失敗、`poisoned` は 3 回失敗したフレームの件数です。連続 10 件目はカーソルを進めず、再試行中は degraded で 503 を返します。フレーム処理が 120 秒進まない場合も 503 です。`lastFrameAt` は最終処理時刻（接続直後は接続時刻）、`compressedBytes` は WebSocket の圧縮ペイロードの累積バイト数。`cpuMicros.user` と `cpuMicros.system` は Node プロセス起動後の累積 CPU 時間（µs）で、差の合計を測定区間の µs で割ると 1 コアに対する使用率になります。384 MiB を上限とし、作者ごとの新規・更新索引は取り込み時刻の UTC 日あたり 200 件です。削除とアカウント状態は日次枠に含めません。
 
-台帳の作者は Jetstream の deactivation・suspension・takedown を AppView の upstream status に反映します。deleted は台帳のレコードを削除して作者を非表示にし、後着のコミットはアクティブ化を確認するまで取り込みません。アクティブ化後は以降のイベントを取り込みます。identity でハンドルを再検証し、逆引きが成立しない間は上限付きで再試行します。公式ラベラーを購読せず、外部作者や投稿への処置は sunaba の Ozone で行います。公式アカウントへの書き込みはありません。
+オーナー決定に従い、PDS が報告する停止・削除は既存のメンバーと同様にホスティング状態として反映し、モデレーションのラベルには公式を使いません。台帳の作者は Jetstream の deactivation・suspension・takedown を AppView の upstream status に反映します。deleted は台帳のレコードを削除して作者を非表示にし、後着のコミットはアクティブ化を確認するまで取り込みません。アクティブ化後は以降のイベントを取り込みます。identity でハンドルを再検証し、逆引きが成立しない間は上限付きで再試行します。公式ラベラーを購読せず、外部作者や投稿への処置は sunaba の Ozone で行います。公式アカウントへの書き込みはありません。適用後は sunaba の Ozone から外部の試験作者・投稿に `!hide` 単独を付け、通知・プロフィール・投稿の表示を確認し、取り消して表示が戻ることを確認します。
+
+本番適用後は health が 200 になった時点と 24 時間後の UTC 時刻、`startedAt`、`compressedBytes` を保全します。両方の `startedAt` が一致することを確認し、累積バイト数の差を 10⁹ で割った実測日量（GB/24 時間）をこの節に追記します。正確に 24 時間で採取できなかった場合は観測時間と 24 時間換算を併記します。計測途中でワーカーが再起動しカウンターがリセットされた場合は、連続した 24 時間を測り直します。
 
 一時停止は下記の `stop` だけを実行します。再開時は保存カーソルの 5 秒前から再購読し、Jetstream 側に残っている範囲を再生します。保持期間を越えた不通やエンドポイントの履歴欠落では、通知・削除・アカウント状態の欠けを自動修復できません。カーソルの時刻と停止期間を照合し、履歴を連続して読めなかった場合は放置せず、現状を保全した上で台帳を取り除き、再開時点から受信します。
 
 ```bash
 scripts/production-compose --profile inbound-notifications stop jetstream-inbound
 # 恒久停止、または欠損した台帳を再作成する場合のみ。先に AppView DB を保全する。
+scripts/production-compose run --rm -T --no-deps ops node prune-inbound.mjs --dry-run
 scripts/production-compose run --rm -T --no-deps -e SUNABA_INLINE_AGGREGATES=true ops node prune-inbound.mjs --apply
 ```
 

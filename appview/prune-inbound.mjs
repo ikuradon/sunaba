@@ -7,8 +7,10 @@ import { counterpartCollections } from './jetstream-event.mjs'
 
 // Stop jetstream-inbound first. Keep any records that also belong to
 // membership, the counterpart stream, or the referenced-record fetcher.
-if (process.argv[2] !== '--apply' || process.env.SUNABA_INLINE_AGGREGATES !== 'true') {
-  throw new Error('Pruning requires --apply and SUNABA_INLINE_AGGREGATES=true')
+const mode = process.argv[2]
+const dryRun = mode === '--dry-run'
+if (!dryRun && (mode !== '--apply' || process.env.SUNABA_INLINE_AGGREGATES !== 'true')) {
+  throw new Error('Use --dry-run, or --apply with SUNABA_INLINE_AGGREGATES=true')
 }
 const database = new Database({ url: process.env.DATABASE_URL })
 const resolver = new IdResolver({ plcUrl: process.env.BSKY_DID_PLC_URL, fetch: identityFetch })
@@ -20,15 +22,18 @@ try {
   if (!await db.selectFrom('sunaba_member').select('did').limit(1).executeTakeFirst()) {
     throw new Error('Populate membership before pruning inbound records')
   }
+  let cursor = ''
   while (true) {
-    const authors = await db.selectFrom('sunaba_inbound_author').select('did').orderBy('did').limit(64).execute()
+    const authors = await db.selectFrom('sunaba_inbound_author').select('did')
+      .where('did', '>', cursor).orderBy('did').limit(64).execute()
     if (!authors.length) break
     for (const { did } of authors) {
       const result = await database.transaction(async txn => {
         const trx = txn.db
-        await lockDid(trx, did)
+        if (!dryRun) await lockDid(trx, did)
         const member = await trx.selectFrom('sunaba_member').select('did').where('did', '=', did).executeTakeFirst()
-        const tracking = await trx.selectFrom('sunaba_tracking').select('role').where('did', '=', did).forShare().executeTakeFirst()
+        const tracked = trx.selectFrom('sunaba_tracking').select('role').where('did', '=', did)
+        const tracking = await (dryRun ? tracked : tracked.forShare()).executeTakeFirst()
         const records = await trx.selectFrom('sunaba_inbound_record').select('uri').where('did', '=', did).execute()
         const index = indexingSvc.transact(txn)
         let deleted = 0
@@ -37,10 +42,13 @@ try {
           if (member || (tracking?.role === 'counterpart' && counterpartCollections.includes(uri.collection))) continue
           const reference = await trx.selectFrom('sunaba_reference_only').select('uri').where('uri', '=', row.uri).executeTakeFirst()
           if (reference) continue
-          await index.findIndexerForCollection(uri.collection).deleteRecord(uri, true)
-          await trx.deleteFrom('sunaba_event_version').where('key', '=', row.uri.slice(5)).execute()
+          if (!dryRun) {
+            await index.findIndexerForCollection(uri.collection).deleteRecord(uri, true)
+            await trx.deleteFrom('sunaba_event_version').where('key', '=', row.uri.slice(5)).execute()
+          }
           deleted++
         }
+        if (dryRun) return { removed: deleted, retained: records.length - deleted }
         await trx.deleteFrom('sunaba_inbound_record').where('did', '=', did).execute()
         await trx.deleteFrom('sunaba_inbound_profile').where('did', '=', did).execute()
         await trx.deleteFrom('sunaba_inbound_profile_version').where('did', '=', did).execute()
@@ -53,10 +61,11 @@ try {
       })
       removed += result.removed
       retained += result.retained
+      cursor = did
     }
   }
-  await db.deleteFrom('sunaba_jetstream_cursor').where('stream', '=', 'inbound').execute()
-  console.log(JSON.stringify({ removed, retained }))
+  if (!dryRun) await db.deleteFrom('sunaba_jetstream_cursor').where('stream', '=', 'inbound').execute()
+  console.log(JSON.stringify(dryRun ? { wouldRemove: removed, wouldRetain: retained } : { removed, retained }))
 } finally {
   await database.close()
 }

@@ -21,7 +21,7 @@ const server = createServer((req, res) => {
   if (req.url !== '/state') return res.writeHead(404).end()
   res.setHeader('content-type', 'application/json')
   res.end(JSON.stringify({ wantedDids: [...filters.values()].flatMap(filter => [...(filter.dids ?? [])]),
-    inbound: [...filters.values()].filter(filter => !filter.dids).length, buffered: buffered.length, lastUri }))
+    inbound: [...filters.values()].filter(filter => !filter.dids).length, buffered: buffered.length, lastUri, lastTimeUs }))
 })
 function matches(filter, event) {
   return (!filter.dids || filter.dids.has(event.did)) &&
@@ -82,7 +82,11 @@ for await (const bytes of websocket(() => {
       const commit = { collection, rkey, operation: op.action, rev: body.rev }
       if (op.action !== 'delete') {
         const record = await xrpc(pds, 'com.atproto.repo.getRecord', { repo: body.repo, collection, rkey,
-          cid: String(op.cid) }, { allow404: true })
+          cid: String(op.cid) }, { allow404: true }).catch(error => {
+          // The repository may have deleted the record before this fixture
+          // can fetch it. Its separate delete event still gets forwarded.
+          if (error.code !== 'RecordNotFound') throw error
+        })
         if (!record || record.cid !== String(op.cid)) continue
         commit.cid = record.cid
         commit.record = record.value

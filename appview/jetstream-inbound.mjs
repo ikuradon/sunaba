@@ -59,26 +59,94 @@ export function inboundSqlFailure(error) {
   // require recovery. Unknown failures get the bounded per-frame retry.
   if (typeof code === 'string' && (/^(08|28|40|42|53|55|57|58|XX)/.test(code) ||
       ['ECONNRESET', 'ECONNREFUSED', 'ETIMEDOUT', 'EPIPE'].includes(code))) return 'system'
+  if (!code && /connection terminated|timeout exceeded|ECONN|ETIMEDOUT/i.test(error?.message ?? '')) return 'system'
   return 'frame'
 }
 
-export async function applyInboundFrame(apply, stats, timeUs, { pause = delay, logger = console } = {}) {
-  for (let attempt = 1; ; attempt++) {
-    try {
-      const result = await apply()
-      if (result === 'skipped') stats.skipped++
-      return
-    } catch (error) {
-      const failure = inboundSqlFailure(error)
-      if (failure === 'system') throw error
-      if (failure === 'invalid' || attempt === 3) {
-        if (failure === 'frame') stats.poisoned++
-        stats.skipped++
-        logger.warn('Inbound frame skipped', { timeUs, attempt, failure, code: error.code })
-        return
-      }
-      await pause(100 * attempt)
+export const inboundPoisonLimit = 10
+const inboundStallMs = 120_000
+export function inboundHealthy(stats, now = Date.now()) {
+  return stats.state === 'disabled' ||
+    (stats.state === 'connected' && now - stats.lastFrameAt < inboundStallMs)
+}
+
+export function inboundFrameHandler(stats, { pause = delay, logger = console, now = Date.now } = {}) {
+  let nextInvalidLog = 0
+  let latestPoison = 0
+  let blocked
+  // Keep skipped event keys across reconnects so the cursor rewind cannot
+  // spend the same skip budget twice.
+  const skipped = new Set()
+  function invalid(timeUs, error) {
+    stats.invalid++
+    if (now() >= nextInvalidLog) {
+      nextInvalidLog = now() + 60_000
+      logger.warn('Invalid inbound frame', { timeUs, code: error?.code, invalid: stats.invalid })
     }
+  }
+
+  return {
+    invalid,
+    async apply(apply, timeUs, frame) {
+      // Jetstream can assign the same timestamp to distinct events.
+      const key = () => JSON.stringify([timeUs, ...[
+        frame?.did, frame?.kind, frame?.commit?.collection, frame?.commit?.rkey, frame?.commit?.operation,
+        frame?.commit?.cid, frame?.account?.active, frame?.account?.status,
+      ].map(value => typeof value === 'string' || typeof value === 'boolean' ? value : null)])
+      if (skipped.size && skipped.has(key())) return
+      if (blocked && timeUs > blocked.timeUs) {
+        throw new Error('Inbound stream did not replay the blocked frame')
+      }
+      const unblock = () => {
+        skipped.clear()
+        latestPoison = 0
+        blocked = undefined
+        stats.consecutivePoisoned = 0
+        if (stats.state === 'degraded') stats.state = 'connected'
+      }
+      for (let attempt = 1; ; attempt++) {
+        try {
+          const result = await apply()
+          if (result === 'invalid') invalid(timeUs)
+          if (result === 'capped') stats.capped++
+          // Unrelated, invalid and capped traffic does not demonstrate that
+          // the failing database path is healthy. Replayed older writes
+          // cannot clear a newer failure either.
+          if ((blocked && timeUs === blocked.timeUs && key() === blocked.key) ||
+              (!blocked && result === 'processed' && timeUs >= latestPoison)) {
+            unblock()
+          }
+          return
+        } catch (error) {
+          const failure = inboundSqlFailure(error)
+          if (failure === 'system') throw error
+          if (failure === 'invalid') {
+            if (blocked && key() === blocked.key) unblock()
+            return invalid(timeUs, error)
+          }
+          if (attempt < 3) {
+            await pause(100 * attempt)
+            continue
+          }
+          if (blocked || skipped.size + 1 >= inboundPoisonLimit) {
+            if (!blocked) {
+              blocked = { timeUs, key: key() }
+              stats.poisoned++
+              stats.consecutivePoisoned = inboundPoisonLimit
+              stats.state = 'degraded'
+              logger.error('Inbound poison limit reached', { timeUs, code: error.code })
+            }
+            throw error
+          }
+          skipped.add(key())
+          latestPoison = Math.max(latestPoison, timeUs)
+          stats.poisoned++
+          stats.consecutivePoisoned = skipped.size
+          logger.warn('Poisoned inbound frame skipped', { timeUs, attempt, code: error.code })
+          return
+        }
+      }
+    },
   }
 }
 
@@ -124,6 +192,7 @@ export async function inboundStream(database, index, stats, { now = Date.now } =
           .where('did', '=', did).executeTakeFirst()
         if ((!author.status || author.status === 'active') && time_us > Number(prior?.time_us ?? 0)) {
           await queueProfile(trx, did, time_us)
+          return 'processed'
         }
         return
       }
@@ -145,7 +214,7 @@ export async function inboundStream(database, index, stats, { now = Date.now } =
           await trx.deleteFrom('sunaba_inbound_record').where('did', '=', did).execute()
         }
       }
-      return
+      return 'processed'
     }
 
     const { collection, action, cid } = event
@@ -187,17 +256,17 @@ export async function inboundStream(database, index, stats, { now = Date.now } =
       if (existing?.cid === cid && !reference) return
       const day = Math.floor(now() / 86_400_000)
       const writes = Number(author?.day) === day ? author.writes : 0
-      if (writes >= dailyInboundWrites) return 'skipped'
+      if (writes >= dailyInboundWrites) return 'capped'
       let parsedCid
-      try { parsedCid = parseCid(cid) } catch { return 'skipped' }
+      try { parsedCid = parseCid(cid) } catch { return 'invalid' }
       // A replacement can change recipients. Remove prior rows so plugins
       // that only emit notifications on insert can index the new recipients.
       if (existing) await indexer.deleteRecord(uri, true)
-      const recipients = await trx.selectFrom('sunaba_member').select('did').execute()
-      const notificationDids = new Set(recipients.map(row => row.did))
-      await indexer.insertRecord(uri, parsedCid, event.record, timestamp, { notificationDids })
+      await indexer.insertRecord(uri, parsedCid, event.record, timestamp)
+      await trx.deleteFrom('notification').where('recordUri', '=', value)
+        .where('did', 'not in', trx.selectFrom('sunaba_member').select('did')).execute()
       if (!await trx.selectFrom('record').select('cid').where('uri', '=', value)
-        .where('cid', '=', cid).executeTakeFirst()) return 'skipped'
+        .where('cid', '=', cid).executeTakeFirst()) return 'invalid'
       if (broad) await observePostReferences(trx, event)
       else if (reference) await trx.deleteFrom('sunaba_reference_only').where('uri', '=', value).execute()
       await trx.insertInto('sunaba_inbound_record').values({ uri: value, did })
@@ -226,12 +295,12 @@ export async function inboundStream(database, index, stats, { now = Date.now } =
         if ((bytes ?? Buffer.byteLength(JSON.stringify(commit))) > maxInboundBytes ||
             (typeof frame.did === 'string' && typeof commit.rkey === 'string' &&
               frame.did.length + commit.collection.length + commit.rkey.length + 7 > maxUriLength) ||
-            !boundedInboundRecord(commit.record)) return 'skipped'
+            !boundedInboundRecord(commit.record)) return 'invalid'
         if (!inboundTargets({ did: frame.did, collection: commit.collection, record: commit.record })
           .some(did => members.has(did)) && !(known && commit.operation !== 'create')) return
       } else if (!known) return
       const event = jetstreamEvent(frame, inboundCollections)
-      if (!event) return 'skipped'
+      if (!event) return 'invalid'
       stats.candidates++
       const result = await database.transaction(txn => persist(txn, event))
       if (result === 'indexed') {
@@ -239,7 +308,7 @@ export async function inboundStream(database, index, stats, { now = Date.now } =
         if (authors.size < maxCachedAuthors) authors.add(event.did)
       }
       if (result === 'deleted') stats.deleted++
-      return result
+      return result === 'indexed' || result === 'deleted' ? 'processed' : result
     },
   }
 }

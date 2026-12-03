@@ -4,7 +4,8 @@ import { Database, RepoSubscription } from '@atproto/bsky'
 import { IdResolver } from '@atproto/identity'
 import { cidForLex } from '@atproto/lex-cbor'
 import { inboundCollections, inboundJetstreamOptions } from './jetstream-event.mjs'
-import { applyInboundFrame, dailyInboundWrites, inboundSqlFailure, inboundStream, inboundTargets } from './jetstream-inbound.mjs'
+import { dailyInboundWrites, inboundFrameHandler, inboundHealthy, inboundPoisonLimit,
+  inboundSqlFailure, inboundStream, inboundTargets } from './jetstream-inbound.mjs'
 import { fetchInboundProfile, profileQueue } from './jetstream-inbound-profile.mjs'
 import { createIngestTables } from './membership.mjs'
 
@@ -113,7 +114,7 @@ test('inbound handles counterparts, member-only recipients, account events, repl
     assert.deepEqual(rows.map(row => row.did), [local])
     await db.db.updateTable('sunaba_inbound_author').set({ writes: dailyInboundWrites })
       .where('did', '=', outside).execute()
-    assert.equal(await worker.receive(await frame(outside, local, 'create', 'rate-limited')), 'skipped')
+    assert.equal(await worker.receive(await frame(outside, local, 'create', 'rate-limited')), 'capped')
     await worker.receive({ did: outside, time_us: ++time, kind: 'commit',
       commit: { collection: like, rkey: 'one', operation: 'delete' } })
     assert(!await db.db.selectFrom('record').select('uri').where('uri', '=', uri(outside, like)).executeTakeFirst())
@@ -131,21 +132,63 @@ test('inbound handles counterparts, member-only recipients, account events, repl
 })
 
 test('54000 skips the poisoned like after three attempts and the next like is applied', async () => {
-  const stats = { poisoned: 0, skipped: 0 }
+  const stats = { poisoned: 0, capped: 0, invalid: 0 }
+  const frames = inboundFrameHandler(stats, { pause: async () => {}, logger: { warn() {} } })
   let attempts = 0
-  const context = { pause: async () => {}, logger: { warn() {} } }
-  await applyInboundFrame(() => {
+  await frames.apply(() => {
     attempts++
     throw Object.assign(new Error('program limit'), { code: '54000' })
-  }, stats, 100, context)
+  }, 100, { did: outside })
   let applied = false
-  await applyInboundFrame(() => { applied = true }, stats, 101, context)
+  await frames.apply(() => { applied = true; return 'processed' }, 100, { did: tracked })
   assert.equal(attempts, 3)
   assert.equal(applied, true)
-  assert.deepEqual(stats, { poisoned: 1, skipped: 1 })
+  assert.deepEqual(stats, { poisoned: 1, consecutivePoisoned: 0, capped: 0, invalid: 0 })
   assert.equal(inboundSqlFailure({ code: '42P01' }), 'system')
   assert.equal(inboundSqlFailure({ code: '22001' }), 'invalid')
   assert.equal(inboundSqlFailure({ code: 'ZZ001' }), 'frame')
+})
+
+test('systemic errors open the poison circuit across replay and retry the blocked frame', async () => {
+  const stats = { poisoned: 0, capped: 0, invalid: 0, state: 'connected', lastFrameAt: 0 }
+  const frames = inboundFrameHandler(stats, { pause: async () => {}, logger: { warn() {}, error() {} } })
+  const fail = () => { throw new TypeError('index.transact unavailable') }
+  for (let time = 1; time < inboundPoisonLimit; time++) {
+    await frames.apply(fail, time)
+    await frames.apply(() => undefined, time + 100)
+  }
+  await assert.rejects(frames.apply(fail, inboundPoisonLimit), TypeError)
+  assert.equal(stats.state, 'degraded')
+  assert.equal(inboundHealthy(stats, 1), false)
+  await frames.apply(fail, inboundPoisonLimit - 1)
+  await assert.rejects(frames.apply(fail, inboundPoisonLimit), TypeError)
+  assert.equal(stats.poisoned, inboundPoisonLimit)
+  await assert.rejects(frames.apply(() => assert.fail('must hold cursor'), inboundPoisonLimit + 1),
+    /did not replay the blocked frame/)
+  await frames.apply(() => 'processed', inboundPoisonLimit)
+  assert.equal(inboundHealthy(stats, 1), true)
+  assert.equal(inboundHealthy(stats, 120_000), false)
+})
+
+test('pg connection failures without a code are retried by the connection, and invalid warnings are limited', async () => {
+  let now = 0
+  let warnings = 0
+  const stats = { poisoned: 0, capped: 0, invalid: 0 }
+  const frames = inboundFrameHandler(stats, { now: () => now,
+    pause: () => assert.fail('connection errors must escape the frame handler'),
+    logger: { warn() { warnings++ } } })
+  for (const message of ['Connection terminated unexpectedly', 'timeout exceeded when trying to connect',
+    'connect ECONNRESET', 'connect ETIMEDOUT']) {
+    await assert.rejects(frames.apply(() => { throw new Error(message) }, 1), { message })
+  }
+  await frames.apply(() => 'capped', 2)
+  frames.invalid()
+  frames.invalid()
+  assert.equal(warnings, 1)
+  now = 60_000
+  frames.invalid()
+  assert.equal(warnings, 2)
+  assert.deepEqual(stats, { poisoned: 0, capped: 1, invalid: 3 })
 })
 
 test('rejects oversized URI and facet work before selecting a target', () => {
