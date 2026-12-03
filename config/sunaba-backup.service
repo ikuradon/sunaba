@@ -1,0 +1,11 @@
+[Unit]
+Description=Back up sunaba production on suwako
+After=docker.service network-online.target
+Wants=network-online.target
+Requires=docker.service
+
+[Service]
+Type=oneshot
+UMask=0077
+ExecStart=/srv/compose/sunaba-prod/scripts/backup-production
+TimeoutStartSec=2h

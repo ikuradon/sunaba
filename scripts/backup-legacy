@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+backup_scripts=$(cd -- "$(dirname -- "$0")" && pwd)
+source "$backup_scripts/backup-common.sh"
+
+io=/srv/compose/sunaba-io
+network=/srv/compose/sunaba-network
+pds=sunaba-io-pds-1
+pg=sunaba-network-database-1
+stamp=$(date -u +%Y%m%dT%H%M%SZ)
+
+source_state() {
+  find "$io" "$network" -maxdepth 1 -name compose.yaml -print0
+  find "$io/env" "$network/env" "$network/config" "$io/data/pds" -type f ! -name '*.sqlite-shm' -print0
+}
+
+init_backup
+trap 'rc=$?; if ((rc)); then rm -f "$work/.s3-rclone-env"; printf "Incomplete backup: %s\n" "$work" >&2; fi' EXIT
+resources
+snapshot > "$work/containers.before"
+source_state | sort -z | xargs -0 sha256sum > "$work/legacy-sources.before"
+for project in "$io" "$network"; do
+  mkdir "$work/${project##*/}"
+  cp -R "$project/compose.yaml" "$project/env" "$work/${project##*/}/"
+  if [[ -d $project/config ]]; then cp -R "$project/config" "$work/${project##*/}/"; fi
+done
+
+mkdir "$work/inspect" "$work/repos"
+docker ps -a --format '{{.Names}}' | awk '/^sunaba-(io|network)-/' > "$work/legacy-containers"
+while IFS= read -r container; do
+  save_inspect "$container" "$work/inspect/$container.json"
+done < "$work/legacy-containers"
+jq -rs 'map(.[0] | {name: .Name, id: .Image, reference: .Config.Image, service: .Config.Labels["com.docker.compose.service"]})' \
+  "$work"/inspect/*.json > "$work/images.json"
+mapfile -t images < <(jq -r 'map(.id) | unique[]' "$work/images.json")
+(("${#images[@]}")) || die 'No legacy images'
+docker image save "${images[@]}" > "$work/images.tar"
+tar -xOf "$work/images.tar" manifest.json > "$work/images-manifest.json"
+python3 - "$work" <<'PY'
+import json
+import pathlib
+import sys
+import tarfile
+
+work = pathlib.Path(sys.argv[1])
+manifest = json.loads((work / "images-manifest.json").read_text())
+expected = {item["id"].removeprefix("sha256:") for item in json.loads((work / "images.json").read_text())}
+with tarfile.open(work / "images.tar") as archive:
+    configs = {pathlib.PurePosixPath(item["Config"]).stem for item in manifest}
+    if not expected <= configs:
+        raise SystemExit("Image manifest is missing saved image IDs")
+    for item in manifest:
+        if not all(archive.getmember(path).size > 0 for path in [item["Config"], *item["Layers"]]):
+            raise SystemExit("Empty archive member")
+PY
+checkpoint
+
+pds_backup "$io/data/pds"
+db_backup "$pg" moderation sync appview bgs carstore search
+docker exec "$pg" sh -ec 'export PGPASSWORD=${POSTGRES_PASSWORD:-}; exec pg_dumpall -U "${POSTGRES_USER:-postgres}"' > "$work/postgres/all.sql"
+tar -C "$network/data" -cf "$work/legacy-network-data.tar" bigsky bsky
+for repo in "$network"/repos/*; do
+  name=${repo##*/}
+  GIT_OPTIONAL_LOCKS=0 git -c safe.directory="$repo" -C "$repo" status --porcelain=v1 > "$work/repos/$name.status"
+  git -c safe.directory="$repo" -C "$repo" diff --binary --no-ext-diff HEAD > "$work/repos/$name.diff"
+  git -c safe.directory="$repo" -C "$repo" stash list > "$work/repos/$name.stash"
+done
+checkpoint
+
+s3_backup "$work/inspect/$pds.json"
+source_state | sort -z | xargs -0 sha256sum > "$work/legacy-sources.after"
+cmp -s "$work/legacy-sources.before" "$work/legacy-sources.after" || die "Legacy source files changed (see $work)"
+finish_backup "$backup_root/$stamp-pre-cutover"

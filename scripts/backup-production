@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+backup_scripts=$(cd -- "$(dirname -- "$0")" && pwd)
+source "$backup_scripts/backup-common.sh"
+
+project=sunaba-prod
+deployment=/srv/compose/sunaba-prod
+stamp=$(date -u +%Y%m%dT%H%M%SZ)
+init_backup
+trap 'rc=$?; if ((rc)); then rm -f "$work/.s3-rclone-env"; printf "Incomplete backup: %s\n" "$work" >&2; fi' EXIT
+resources
+snapshot > "$work/containers.before"
+pds=$(docker ps -q --filter "label=com.docker.compose.project=$project" --filter label=com.docker.compose.service=pds)
+pg=$(docker ps -q --filter "label=com.docker.compose.project=$project" --filter label=com.docker.compose.service=postgres)
+[[ $pds =~ ^[a-f0-9]+$ && $pg =~ ^[a-f0-9]+$ ]] || die 'Expected one running production PDS and PostgreSQL'
+save_inspect "$pds" "$work/pds-container.json"
+jq -e --arg source "$deployment/data/pds" '.[0].Mounts | any(.Type == "bind" and .Source == $source)' \
+  "$work/pds-container.json" > /dev/null || die 'Production PDS bind mount does not match the backup path'
+mkdir "$work/deployment"
+cp -R "$deployment/compose.production.yaml" "$deployment/env" "$work/deployment/"
+for entry in .env config; do
+  if [[ -e $deployment/$entry ]]; then cp -R "$deployment/$entry" "$work/deployment/"; fi
+done
+pds_backup "$deployment/data/pds"
+db_backup "$pg" relay tap appview bsync ozone
+checkpoint
+previous=$(find "$backup_root" -maxdepth 1 -type d -name '*-production' | sort | tail -1)
+s3_backup "$work/pds-container.json" "$previous"
+finish_backup "$backup_root/$stamp-production"
+
+# Keep one daily generation for each of the latest 14 backup dates and
+# one generation from each of the latest eight ISO weeks.
+python3 - "$backup_root" <<'PY'
+from datetime import datetime
+from pathlib import Path
+import re
+import shutil
+import sys
+
+dates = set()
+weeks = set()
+for path in sorted(Path(sys.argv[1]).glob("*-production"), reverse=True):
+    if path.is_symlink() or not (path / "SHA256SUMS").is_file():
+        continue
+    if not re.fullmatch(r"\d{8}T\d{6}Z-production", path.name):
+        continue
+    date = datetime.strptime(path.name[:8], "%Y%m%d").date()
+    week = date.isocalendar()[:2]
+    daily = date not in dates and len(dates) < 14
+    weekly = week not in weeks and len(weeks) < 8
+    if daily or weekly:
+        dates.add(date)
+        weeks.add(week)
+    else:
+        shutil.rmtree(path)
+PY

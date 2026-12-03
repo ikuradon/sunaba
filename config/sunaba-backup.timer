@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily sunaba production backup
+
+[Timer]
+OnCalendar=*-*-* 03:15:00 UTC
+Persistent=true
+Unit=sunaba-backup.service
+
+[Install]
+WantedBy=timers.target
