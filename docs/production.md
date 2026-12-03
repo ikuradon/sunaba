@@ -219,10 +219,33 @@ Tap の ACK は DB への書き込みと集計が終わってから返す。各�
 
 独立レビューと適用指示の後、suwako で root として実行する。最初のブロックで相手用 Tap の ACK の進行を確認して停止し、停止後の DB を退避する。未取得の全履歴はここで打ち切り、既存の AppView 履歴は保持する。実行中は PDS・Web・Ozone・AppView API を稼働させたまま、メンバー ingest と Jetstream の再作成中に取り込みが短時間中断する。
 
+murasa で承認済み HEAD のイメージを作り、`scripts/production-images save core | ssh root@suwako docker load` で転送する。suwako の root 専用ディレクトリへ同じ HEAD の `compose.production.yaml` と `scripts/verify-production`、ビルドが生成した `env/production-core.env`（`PRODUCTION_APPVIEW_IMAGE` と `# APPVIEW_ROOTFS_SHA256` を含む）を相対パスどおりに配置し、そのディレクトリを `T20_RELEASE_DIR` に設定する。配布物の RootFS は `scripts/production-images verify core "$T20_RELEASE_DIR/env/production-core.env"` で照合する。`T20_APPVIEW_ID` には照合済み AppView イメージを `docker image inspect --format '{{.Id}}'` して得られる `sha256:` 付きの完全 ID を指定する。各ブロックを Bash ファイルに保存して実行できる。
+
 ```bash
 set -euo pipefail
 cd /srv/compose/sunaba-prod
 umask 077
+: "${T20_RELEASE_DIR:?}" "${T20_APPVIEW_ID:?}"
+release=$(realpath "$T20_RELEASE_DIR")
+[[ $T20_APPVIEW_ID =~ ^sha256:[a-f0-9]{64}$ ]]
+test -s "$release/compose.production.yaml"
+test -s "$release/scripts/verify-production"
+test -s "$release/env/production-core.env"
+scripts/production-images verify core "$release/env/production-core.env"
+image=$(sed -n 's/^PRODUCTION_APPVIEW_IMAGE=//p' "$release/env/production-core.env")
+[[ $(docker image inspect --format '{{.Id}}' "$image") == "$T20_APPVIEW_ID" ]]
+# 稼働中のファイルを変えずに、新 Compose と本番の環境・上書き設定を解決する。
+preview=(docker compose -p sunaba-prod --project-directory "$PWD" -f "$release/compose.production.yaml"
+  --env-file env/production.env --env-file "$release/env/production-core.env" --env-file env/production-ui.env)
+backend=${SUNABA_BLOB_BACKEND-$(sed -n 's/^SUNABA_BLOB_BACKEND=//p' env/production.env)}
+blob_override=${SUNABA_BLOB_HOST_OVERRIDE-$(sed -n 's/^SUNABA_BLOB_HOST_OVERRIDE=//p' env/production.env)}
+case "${backend:-minio}:$blob_override" in
+  minio:) ;;
+  minio:149.28.29.200) preview+=(-f "$PWD/config/production-blob-override.yaml") ;;
+  r2:) preview+=(-f "$PWD/config/production-r2.yaml" --env-file env/r2.env) ;;
+  *) exit 2 ;;
+esac
+"${preview[@]}" config --quiet
 stamp=$(date -u +%Y%m%dt%H%M%Sz)
 backup=$(mktemp -d "/srv/backup/sunaba/t20-${stamp}.XXXXXXXX")
 compose=(scripts/production-compose)
@@ -246,7 +269,7 @@ for service in ingest jetstream tap-counterparts ingest-counterparts; do
 done
 
 tap_sql() {
-  "${compose[@]}" exec -T postgres psql -XqAt -v ON_ERROR_STOP=1 -U postgres -d tap_counterparts -c "$1"
+  "${compose[@]}" exec -T postgres psql -XqAt -v ON_ERROR_STOP=1 -U postgres -d tap_counterparts -c "$1" </dev/null
 }
 tap_sql 'SELECT state,count(*) FROM repos GROUP BY state ORDER BY state'
 outbox_sql='SELECT count(*),coalesce(min(id),0) FROM outbox_buffers'
@@ -263,30 +286,33 @@ for service in ingest-counterparts tap-counterparts; do
   [[ $(docker inspect --format '{{.State.Running}}' "$cid") == false ]]
 done
 tap_sql "$outbox_sql" > "$backup/outbox-count.txt"
-"${compose[@]}" exec -T postgres pg_dump -U postgres -Fc tap_counterparts > "$backup/tap_counterparts.dump"
+"${compose[@]}" exec -T postgres pg_dump -U postgres -Fc tap_counterparts </dev/null > "$backup/tap_counterparts.dump"
 "${compose[@]}" exec -T postgres pg_restore --list < "$backup/tap_counterparts.dump" > "$backup/archive-list.txt"
 grep -q 'TABLE DATA public outbox_buffers ' "$backup/archive-list.txt"
 grep -q 'TABLE DATA public firehose_cursors ' "$backup/archive-list.txt"
 (cd "$backup" && sha256sum old-config.tar rollback-images.yaml images.txt tap_counterparts.dump > SHA256SUMS &&
   sha256sum -c SHA256SUMS)
-printf '%s\n' "$backup"
+printf 'T20_BACKUP_DIR=%s\n' "$backup"
 ```
 
-以下は同じシェルで続行する。`T20_RELEASE_DIR` はレビュー済みの配布一式を置いたディレクトリ、`T20_APPVIEW_ID` は RootFS を照合した本番 AppView イメージのローカル ID。旧相手用 DB と停止済みコンテナを保持するため、この期間は Compose の `--remove-orphans` と `down -v` を使わない。既存の停止条件に加え、再開後に Jetstream のメモリと再起動を確認する。
+表示された退避先を `T20_BACKUP_DIR` に設定し、同じ配布一式を使って次のブロックを実行する。旧相手用 DB と停止済みコンテナを保持するため、この期間は Compose の `--remove-orphans` と `down -v` を使わない。既存の停止条件に加え、再開後に Jetstream のメモリと再起動を確認する。
 
 ```bash
 set -euo pipefail
-: "${T20_RELEASE_DIR:?}" "${T20_APPVIEW_ID:?}" "${backup:?}"
+cd /srv/compose/sunaba-prod
+: "${T20_RELEASE_DIR:?}" "${T20_APPVIEW_ID:?}" "${T20_BACKUP_DIR:?}"
+backup=$(realpath "$T20_BACKUP_DIR")
+compose=(scripts/production-compose)
 (cd "$backup" && sha256sum -c SHA256SUMS)
 image=$(sed -n 's/^PRODUCTION_APPVIEW_IMAGE=//p' "$T20_RELEASE_DIR/env/production-core.env")
 [[ $(docker image inspect --format '{{.Id}}' "$image") == "$T20_APPVIEW_ID" ]]
 install -m 0644 "$T20_RELEASE_DIR/compose.production.yaml" compose.production.yaml
-install -m 0644 "$T20_RELEASE_DIR/env/production-core.env" env/production-core.env
+install -m 0600 "$T20_RELEASE_DIR/env/production-core.env" env/production-core.env
 install -m 0755 "$T20_RELEASE_DIR/scripts/verify-production" scripts/verify-production
 "${compose[@]}" config --quiet
 "${compose[@]}" stop -t 60 jetstream
 "${compose[@]}" exec -T postgres psql -XqAt -v ON_ERROR_STOP=1 -U postgres -d appview \
-  -c "SELECT time_us FROM sunaba_jetstream_cursor WHERE stream='counterparts'" > "$backup/jetstream-cursor.txt"
+  -c "SELECT time_us FROM sunaba_jetstream_cursor WHERE stream='counterparts'" </dev/null > "$backup/jetstream-cursor.txt"
 "${compose[@]}" up -d --no-deps --wait ingest
 "${compose[@]}" up -d --no-deps --wait jetstream
 scripts/verify-production
@@ -296,7 +322,7 @@ docker stats --no-stream --format '{{.Name}} {{.MemUsage}} {{.MemPerc}}' "$jetst
 docker inspect --format 'restarts={{.RestartCount}} oom={{.State.OOMKilled}}' "$jetstream_cid"
 ```
 
-初回取得が進む間は同じ `docker stats` と `docker inspect` を繰り返し、`verify-production` が出す `snapshotCompleted`、`snapshotFailures`、一時障害で再試行待ちの `snapshotRetrying`、不在で再確認待ちの `snapshotAbsent` を確認する。台帳にある欠損 URI はライブの更新・削除を優先してスナップショットからの追加を省く。既存のプロフィール欠損だけを補う場合は `node backfill-counterpart-profiles.mjs` の件数を確認してから `--apply` 付きで実行する。
+初回取得が進む間は同じ `docker stats` と `docker inspect` を繰り返し、`verify-production` が出す `snapshotCompleted`、`snapshotFailures`、一時障害で再試行待ちの `snapshotRetrying`、不在で再確認待ちの `snapshotAbsent` を確認する。台帳にある欠損 URI はライブの更新・削除を優先してスナップショットからの追加を省く。既存のプロフィール欠損だけを補う場合は suwako の本番ディレクトリで `scripts/production-compose exec -T ingest node backfill-counterpart-profiles.mjs </dev/null` を実行して件数を確認する。適用する際は同じコマンドのスクリプト名の後に `--apply` を付ける。
 
 戻す場合は退避先を `T20_BACKUP_DIR` に指定して実行する。AppView と相手用 Tap の DB はそのまま使う。旧 `ingest-counterparts` が `sunaba_tap_managed` を更新し、新スナップショット表は旧コードから参照されない。相手用 Tap DB の dump は、別途復元が必要な障害に備えて保持する。
 
