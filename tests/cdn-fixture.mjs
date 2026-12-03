@@ -1,8 +1,9 @@
 import { createServer } from 'node:http'
 import { readFileSync } from 'node:fs'
+import { connect, createServer as createTcpServer } from 'node:net'
 
 const root = process.env.FIXTURES
-
+const profileDelay = 60
 
 const actors = new Set(['did:plc:abcdefghijklmnopqrstuvwx', 'did:web:known.example.test'])
 
@@ -12,8 +13,8 @@ createServer((request, response) => {
     const did = url.searchParams.get('actor')
     if (did === 'did:web:unavailable.example.test') return response.writeHead(500).end()
     if (!actors.has(did)) return response.writeHead(400).end()
-    return response.writeHead(200, { 'Content-Type': 'application/json' })
-      .end(JSON.stringify({ did }))
+    return setTimeout(() => response.writeHead(200, { 'Content-Type': 'application/json' })
+      .end(JSON.stringify({ did })), profileDelay)
   }
   if (request.url === '/requests') return response.end(String(requests))
   requests++
@@ -34,10 +35,18 @@ createServer((request, response) => {
     response.writeHead(302, { Location: 'http://fixture:3000/redirect-target' }).end()
     return
   }
-  if (mode === 'slow') return setTimeout(() => response.end(bytes), 900)
+  if (mode === 'timeline') return setTimeout(() => response.end(bytes), 250)
   response.writeHead(200, mode === 'chunked' ? {} : { 'Content-Length': bytes.length })
   response.end(bytes)
 }).listen(3000)
 
 let requests = 0
 let recovered = false
+
+// Forward bytes unchanged so the contract also exercises NGINX's HTTP parser.
+createTcpServer(client => {
+  const upstream = connect(8080, 'cdn')
+  client.on('error', () => upstream.destroy())
+  upstream.on('error', () => client.destroy())
+  client.pipe(upstream).pipe(client)
+}).listen(8080)

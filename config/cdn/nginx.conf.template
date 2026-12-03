@@ -31,8 +31,8 @@ map $request_method $image_method {
     HEAD 1;
 }
 
-limit_req_zone $binary_remote_addr zone=images_per_client:2m rate=20r/s;
-limit_req_zone $server_name zone=images_total_rate:1m rate=100r/s;
+limit_req_zone $binary_remote_addr zone=images_per_client:2m rate=60r/s;
+limit_req_zone $server_name zone=images_total_rate:1m rate=240r/s;
 limit_conn_zone $binary_remote_addr zone=images_client_connections:2m;
 limit_conn_zone $server_name zone=images_total_connections:1m;
 
@@ -82,11 +82,11 @@ server {
         if ($image_path = 0) { return 400; }
         if ($image_method = 0) { return 400; }
 
-        limit_req zone=images_per_client burst=20 nodelay;
-        limit_req zone=images_total_rate burst=50 nodelay;
+        limit_req zone=images_per_client burst=96 delay=20;
+        limit_req zone=images_total_rate burst=256 delay=60;
         limit_req_status 429;
-        limit_conn images_client_connections 8;
-        limit_conn images_total_connections 32;
+        limit_conn images_client_connections 80;
+        limit_conn images_total_connections 192;
         limit_conn_status 429;
 
         set $transformer imgproxy:8080;
@@ -95,15 +95,15 @@ server {
         proxy_pass_request_body off;
         proxy_set_header Content-Length "";
         proxy_connect_timeout 2s;
-        proxy_read_timeout 18s;
+        proxy_read_timeout 43s;
         proxy_intercept_errors on;
 
         proxy_cache images;
         proxy_cache_key "${CDN_CACHE_GENERATION}|$did|$cid|$preset|$format";
         proxy_cache_valid 200 30m;
         proxy_cache_lock on;
-        proxy_cache_lock_timeout 18s;
-        proxy_cache_lock_age 18s;
+        proxy_cache_lock_timeout 43s;
+        proxy_cache_lock_age 43s;
         proxy_no_cache $skip_cache $skip_large_output;
         proxy_max_temp_file_size 0;
         proxy_ignore_headers Cache-Control Expires;

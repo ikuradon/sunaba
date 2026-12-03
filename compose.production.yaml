@@ -543,6 +543,6 @@ volumes:
     driver_opts:
       type: none
       o: bind
-      device: ${CDN_CACHE_DIR:-/srv/sunaba-cdn-cache}
+      device: ${CDN_CACHE_DIR:-/srv/sunaba-cdn-cache/data}
   postgres:
   relay:

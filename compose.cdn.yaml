@@ -5,6 +5,7 @@ services:
     restart: unless-stopped
     mem_limit: 128m
     cpus: 0.50
+    stop_grace_period: 50s
     logging: &bounded-logs
       driver: json-file
       options:
@@ -12,9 +13,10 @@ services:
         max-file: "3"
     environment:
       CDN_CACHE_GENERATION: ${CDN_CACHE_GENERATION:-v2}
-      CDN_TRUSTED_PROXY: ${CDN_TRUSTED_PROXY:-127.0.0.1}
+      CDN_TRUSTED_PROXY: ${CDN_TRUSTED_PROXY:-}
       NGINX_ENVSUBST_FILTER: "^CDN_(CACHE_GENERATION|TRUSTED_PROXY)$"
     volumes:
+      - ./config/cdn/check-proxy.sh:/docker-entrypoint.d/05-check-proxy.sh:ro
       - ./config/cdn/nginx.conf:/etc/nginx/nginx.conf:ro
       - ./config/cdn/nginx.conf.template:/etc/nginx/templates/default.conf.template:ro
       - cdn-cache:/var/cache/nginx
@@ -32,6 +34,7 @@ services:
     restart: unless-stopped
     mem_limit: 1g
     cpus: 2
+    stop_grace_period: 50s
     logging: *bounded-logs
     read_only: true
     tmpfs: [/tmp:size=64m]
@@ -50,9 +53,11 @@ services:
       IMGPROXY_ONLY_PRESETS: "true"
       IMGPROXY_PRESETS_PATH: /etc/imgproxy/presets
       IMGPROXY_WORKERS: "2"
-      IMGPROXY_REQUESTS_QUEUE_SIZE: "4"
+      IMGPROXY_REQUESTS_QUEUE_SIZE: "80"
       IMGPROXY_DOWNLOAD_TIMEOUT: "5"
-      IMGPROXY_TIMEOUT: "15"
+      IMGPROXY_TIMEOUT: "40"
+      IMGPROXY_WRITE_RESPONSE_TIMEOUT: "45"
+      IMGPROXY_GRACEFUL_STOP_TIMEOUT: "45"
       IMGPROXY_MAX_SRC_FILE_SIZE: "8388608"
       IMGPROXY_MAX_SRC_RESOLUTION: "25"
       IMGPROXY_MAX_RESULT_DIMENSION: "8192"

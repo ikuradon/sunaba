@@ -55,9 +55,16 @@ def populate(directory):
         data = io.BytesIO()
         Image.new('RGB', (75, 50), 'red').save(data, format=format)
         add(name, data.getvalue())
+    for index in range(40):
+        data = io.BytesIO()
+        photo = Image.new('RGB', (1600, 1000), 'darkgreen')
+        drawing = ImageDraw.Draw(photo)
+        drawing.rectangle((index * 20, 100, index * 20 + 400, 660), fill='blue')
+        photo.save(data, format='JPEG', quality=88)
+        add(f'timeline-{index}', data.getvalue(), 'timeline')
     data = io.BytesIO()
-    Image.new('RGB', (400, 310), 'purple').save(data, format='PNG')
-    add('slow', data.getvalue(), 'slow')
+    Image.new('RGBA', (5000, 4980), (100, 20, 240, 128)).save(data, format='PNG')
+    add('large-alpha', data.getvalue())
     data = io.BytesIO()
     size = (2300, 2100)
     Image.frombytes('RGB', size, random.Random(42).randbytes(size[0] * size[1] * 3)).save(
@@ -93,7 +100,7 @@ def contract(compose, port, cids, fixtures):
                            capture_output=True).stdout)
 
     def request(path, method='GET', headers=None):
-        connection = http.client.HTTPConnection('127.0.0.1', port, timeout=25)
+        connection = http.client.HTTPConnection('127.0.0.1', port, timeout=48)
         try:
             connection.request(method, path, headers=headers or {})
             response = connection.getresponse()
@@ -225,9 +232,6 @@ def contract(compose, port, cids, fixtures):
     image(url('feed_thumbnail', 'partial'), (300, 200), 'webp')
     image(url('feed_thumbnail', 'partial'), (300, 200), 'webp', 'HIT')
 
-    paths = [url(preset, 'slow', '@' + extension)
-             for preset in dimensions for extension in FORMATS]
-
     def burst(paths, clients):
         start = threading.Barrier(len(paths))
 
@@ -239,38 +243,45 @@ def contract(compose, port, cids, fixtures):
         with ThreadPoolExecutor(max_workers=len(paths)) as pool:
             return list(pool.map(simultaneous, range(len(paths))))
 
-    scenarios = [
-        ('one-client', paths, lambda _: '192.0.2.1'),
-        ('transform-queue', [p.replace(DID, 'did:web:known.example.test') for p in paths],
-         lambda i: f'192.0.2.{i + 10}'),
-        ('global-rate', [good] * 150, lambda i: f'198.51.100.{i + 1}'),
-    ]
-    for label, targets, clients in scenarios:
-        outcomes = burst(targets, clients)
+    timeline = [url('feed_thumbnail', f'timeline-{index}') for index in range(40)]
+    client = lambda _: '192.0.2.1'
+    for expected_cache in ('MISS', 'HIT'):
+        started = time.monotonic()
+        outcomes = burst(timeline, client)
         counts = Counter(result[0] for result in outcomes)
-        print(f'load {label}: {dict(counts)}', flush=True)
-        assert counts[200] and (counts[429] or counts[503]), counts
-        for result in outcomes:
-            if result[0] != 200:
-                assert result[0] in (429, 503)
-                assert_error(result, result[0], label)
-        time.sleep(1)
-    single_client = Counter()
-    for _ in range(48):
-        result = request(good, headers={'X-Forwarded-For': '192.0.2.250'})
-        single_client[result[0]] += 1
+        print(f'timeline {expected_cache}: {dict(counts)}, {time.monotonic() - started:.3f}s', flush=True)
+        assert counts == {200: 40}, counts
+        for _, headers, body in outcomes:
+            assert headers['x-cache'] == expected_cache, headers
+            assert image_size(body, 'webp') == (1000, 625)
+        time.sleep(2)
+
+    large = [url(preset, 'large-alpha', '@png') for preset in ('feed_fullsize', 'download')]
+    outcomes = burst(large, client)
+    for status, headers, body in outcomes:
+        assert status == 200 and headers['x-cache'] == 'MISS', (status, headers)
+        assert image_size(body, 'png') == (5000, 4980)
+    print('large alpha: two simultaneous 24.9 MP conversions returned 200', flush=True)
+
+    abusive = burst([good] * 160, lambda _: '192.0.2.250')
+    counts = Counter(result[0] for result in abusive)
+    print(f'abusive one-client burst: {dict(counts)}', flush=True)
+    assert counts[200] and counts[429]
+    for result in abusive:
         if result[0] != 200:
-            assert_error(result, 429, 'client-rate')
-    print(f'load client-rate: {dict(single_client)}', flush=True)
-    assert single_client[200] and single_client[429]
-    time.sleep(1)
-    logs = compose('logs', '--no-color', 'cdn', capture_output=True).stdout
-    assert 'by zone "images_client_connections"' in logs
-    assert 'by zone "images_per_client"' in logs
-    assert 'by zone "images_total_rate"' in logs
-    processing_logs = compose('logs', '--no-color', 'imgproxy', capture_output=True).stdout
-    assert 'status=429' in processing_logs or 'status=503' in processing_logs
+            assert_error(result, 429, 'abusive one-client burst')
+    time.sleep(2)
     assert image(good, (1000, 750), 'webp', 'HIT')
+
+    for service in ('cdn', 'imgproxy', 'cdn-blob'):
+        peak, limit, oom = map(int, compose(
+            'exec', '-T', service, 'sh', '-ec',
+            'cat /sys/fs/cgroup/memory.peak /sys/fs/cgroup/memory.max; '
+            "awk '$1 == \"oom_kill\" {print $2}' /sys/fs/cgroup/memory.events",
+            capture_output=True,
+        ).stdout.split())
+        print(f'{service} memory: peak={peak} limit={limit} oom_kill={oom}', flush=True)
+        assert peak < limit and oom == 0
 
     print('imgproxy after:\n' + resources(), flush=True)
     stats = subprocess.check_output(
@@ -299,7 +310,15 @@ def main():
 
         try:
             compose('up', '-d', '--wait', '--wait-timeout', '60')
-            endpoint = compose('port', 'cdn', '8080', capture_output=True).stdout.strip()
+            for invalid in ('', '127.0.0.1', '0.0.0.0/0', 'traefik-typo'):
+                refused = subprocess.run(
+                    [*command, 'run', '--rm', '-T', '--no-deps', '-e',
+                     'CDN_TRUSTED_PROXY=' + invalid, 'cdn', 'nginx', '-t'],
+                    cwd=ROOT, env=env, text=True, capture_output=True,
+                )
+                assert refused.returncode != 0 and 'CDN_TRUSTED_PROXY must be set' in refused.stderr
+            print('startup rejected unset, loopback, wildcard and mistyped proxy configuration', flush=True)
+            endpoint = compose('port', 'fixture', '8080', capture_output=True).stdout.strip()
             contract(compose, int(endpoint.rsplit(':', 1)[-1]), cids, fixtures)
         except Exception:
             compose('logs', '--tail', '50')
