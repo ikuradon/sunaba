@@ -152,7 +152,7 @@ T14 では 11 コンテナのヘルス、2 メンバーと 980 相手 DID、事�
    scripts/check-production-plc compare "$plc_before" "$plc_ready"
    ```
 
-   起動した時点から spaces migration の PLC 公開が始まる。新 PDS のルーターはまだ非公開。起動直後の比較では、2 DID の既存 `#atproto_pds`、`#atproto_labeler`、`#atproto_label`、alsoKnownAs と既存 audit 履歴の一致を確認する。許容する追加は、それぞれの `#atproto_kem` 公開操作 1 件まで。想定外の変更、巻き戻り、整合しない応答を検知したら公開へ進まず、必要に応じて新 PDS を停止して切替担当者に連絡する。公式 PLC を手動で編集しない。
+   起動した時点から spaces migration の PLC 公開が始まる。新 PDS のルーターはまだ非公開。起動直後の比較では、2 DID の既存 `#atproto_pds`、`#atproto_labeler`、`#atproto_label`、alsoKnownAs と既存 audit 履歴の一致を確認する。許容する追加は、各 DID の P-256 `#atproto_kem` 公開操作 1 件と、それに伴う DID 文書の `@context` 末尾への `https://w3id.org/security/suites/ecdsa-2019/v1` 追加だけ。想定外の変更、巻き戻り、整合しない応答を検知したら公開へ進まず、必要に応じて新 PDS を停止して切替担当者に連絡する。公式 PLC を手動で編集しない。
 
    **3b. 鍵公開の完了を待ち、比較に合格してから公開する。**
 
@@ -216,6 +216,8 @@ Tap は relay と同じ Indigo `c6fa5eee` に固定する。`repos/add` は DID 
 ## 戻し方
 
 新側の書き込みを停止し、PDS データと Ozone DB を保全してから旧系を再開する。切替後の repo・アカウント・モデレーションの変更を再反映するかは、退避内容と旧側の状態を比較して判断する。S3 の blob は既存バケットに保持する。**公開済みの PLC 操作（spaces migration を含む）は、DB・SQLite・Compose を戻しても取り消せない。**
+
+spaces migration が KEM 公開鍵を登録した時点で、対応する秘密鍵を含む新 PDS の `data/pds` が正本となる。旧 `data/pds` には対応する秘密鍵がない。KEM 公開後は下記の旧 PDS 起動部分を保留し、新データを正本とする復旧手順を切替担当者と決める。旧イメージでは移行済みの新データを開けない場合がある。
 
 ```bash
 set -euo pipefail
