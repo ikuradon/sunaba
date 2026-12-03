@@ -13,6 +13,25 @@ export function activeHosts(rows) {
     .map(row => row.Host))
 }
 
+function unusuallySmall(received, previous) {
+  return previous > 0 && received * 2 < previous
+}
+
+export function relayInventory(rows, previous, warn = console.warn) {
+  const active = activeHosts(rows)
+  const reported = new Set(rows.map(row => row.Host))
+  const priorHosts = new Set(previous.values())
+  const missing = [...priorHosts].filter(host => !reported.has(host))
+  const retained = new Set()
+  if (unusuallySmall(priorHosts.size - missing.length, priorHosts.size)) {
+    for (const host of missing) retained.add(host)
+    warn('Relay host list shrank unexpectedly, keeping accounts on missing hosts', {
+      previous: priorHosts.size, missing: missing.length,
+    })
+  }
+  return { active, retained }
+}
+
 function httpsHost(host) {
   const url = new URL('https://' + host)
   if (url.host !== host || url.pathname !== '/' || url.search || url.hash ||
@@ -40,17 +59,22 @@ export async function listRepos(host, fetchRepos = identityFetch) {
   return dids
 }
 
-export async function refreshMembers({ hosts, previous, list = listRepos, resolveHost, warn = console.warn }) {
+export async function refreshMembers({ hosts, retained = new Set(), previous, list = listRepos, resolveHost, warn = console.warn }) {
   const resolution = new Map()
   const lookup = did => {
     if (!resolution.has(did)) resolution.set(did, Promise.resolve().then(() => resolveHost(did)))
     return resolution.get(did)
   }
-  const next = new Map()
+  const next = new Map([...previous].filter(([, host]) => retained.has(host)))
   for (const host of hosts) {
+    const oldAccounts = [...previous].filter(([, oldHost]) => oldHost === host)
     try {
+      const inventory = new Set(await list(host))
+      if (unusuallySmall(inventory.size, oldAccounts.length)) {
+        throw new Error('repo list shrank from ' + oldAccounts.length + ' to ' + inventory.size)
+      }
       const confirmed = []
-      for (const did of await list(host)) {
+      for (const did of inventory) {
         try {
           if (await lookup(did) === host) confirmed.push(did)
         } catch (error) {
@@ -60,8 +84,8 @@ export async function refreshMembers({ hosts, previous, list = listRepos, resolv
       }
       for (const did of confirmed) next.set(did, host)
     } catch (error) {
-      for (const [did, oldHost] of previous) {
-        if (host === oldHost && !next.has(did)) next.set(did, host)
+      for (const [did] of oldAccounts) {
+        if (!next.has(did)) next.set(did, host)
       }
       warn('Membership listRepos failed, keeping previous accounts', { host, reason: error.message })
     }
@@ -71,7 +95,8 @@ export async function refreshMembers({ hosts, previous, list = listRepos, resolv
     if (host !== previous.get(did)) continue
     // This also removes moved accounts when the old host is unreachable.
     try {
-      if (await lookup(did) !== host) next.delete(did)
+      const current = await lookup(did)
+      if (current && current !== host) next.delete(did)
     } catch { /* Failures preserve the previous account assignment. */ }
   }
   return next
@@ -127,13 +152,47 @@ async function chunks(rows, execute) {
   for (let i = 0; i < rows.length; i += 500) await execute(rows.slice(i, i + 500))
 }
 
+export async function reconcileTracking({ db, members, tapDids, tapRequest, graceMs, stats, now = Date.now() }) {
+  const rows = [...members].map(([did, host]) => ({ did, host }))
+  const desired = await db.transaction().execute(async trx => {
+    await trx.deleteFrom('sunaba_member').execute()
+    await chunks(rows, batch => trx.insertInto('sunaba_member').values(batch).execute())
+    const records = await trx.selectFrom('record').innerJoin('sunaba_member', 'sunaba_member.did', 'record.did')
+      .select(['record.did', 'record.uri', 'record.json'])
+      .where(eb => eb.or(collections.map(name => eb('record.uri', 'like', '%/' + name + '/%'))))
+      .execute()
+    const edges = memberEdges(members, records)
+    const previous = await trx.selectFrom('sunaba_tracking').selectAll().execute()
+    const next = nextTracking(members, edges, previous, now, graceMs)
+    await trx.deleteFrom('sunaba_edge').execute()
+    await chunks(edges, batch => trx.insertInto('sunaba_edge').values(batch).execute())
+    await trx.deleteFrom('sunaba_tracking').execute()
+    await chunks([...next.values()], batch => trx.insertInto('sunaba_tracking').values(batch).execute())
+    return next
+  })
+  const actual = new Set(await tapDids())
+  await chunks([...desired.keys()].filter(did => !actual.has(did)), batch => tapRequest('add', batch))
+  await chunks([...actual].filter(did => !desired.has(did)), batch => tapRequest('remove', batch))
+  // Jetstream follows only DIDs whose Tap registration was reconciled.
+  await db.transaction().execute(async trx => {
+    await trx.deleteFrom('sunaba_tap_managed').execute()
+    await chunks([...desired.keys()].map(did => ({ did })), batch =>
+      trx.insertInto('sunaba_tap_managed').values(batch).execute())
+  })
+  stats.membershipReady = true
+  stats.membershipError = false
+  stats.members = members.size
+  stats.counterparts = desired.size - members.size
+}
+
 export function membership({ db, resolver, tapRequest, tapDids, relay, signal, stats }) {
   const intervalMs = Number(process.env.SUNABA_MEMBERSHIP_INTERVAL_SECONDS ?? 600) * 1000
   const graceMs = Number(process.env.SUNABA_RELATION_GRACE_SECONDS ?? 604800) * 1000
   if (!Number.isSafeInteger(intervalMs) || intervalMs < 1000 ||
       !Number.isSafeInteger(graceMs) || graceMs < 0) throw new Error('Invalid membership timing')
   const auth = basic(process.env.RELAY_ADMIN_PASSWORD)
-  const hosts = async () => activeHosts(await request(relay, '/admin/pds/list', { auth }))
+  const inventory = async previous =>
+    relayInventory(await request(relay, '/admin/pds/list', { auth }), previous)
   const resolveHost = async did => {
     const doc = await resolver.resolve(did, true)
     const endpoint = doc?.service?.find(service => service.id === '#atproto_pds' ||
@@ -155,48 +214,22 @@ export function membership({ db, resolver, tapRequest, tapDids, relay, signal, s
     const rows = await db.selectFrom('sunaba_member').selectAll().execute()
     return new Map(rows.map(({ did, host }) => [did, host]))
   }
-  async function reconcile(members) {
-    const rows = [...members].map(([did, host]) => ({ did, host }))
-    const desired = await db.transaction().execute(async trx => {
-      await trx.deleteFrom('sunaba_member').execute()
-      await chunks(rows, batch => trx.insertInto('sunaba_member').values(batch).execute())
-      const records = await trx.selectFrom('record').innerJoin('sunaba_member', 'sunaba_member.did', 'record.did')
-        .select(['record.did', 'record.uri', 'record.json'])
-        .where(eb => eb.or(collections.map(name => eb('record.uri', 'like', '%/' + name + '/%'))))
-        .execute()
-      const edges = memberEdges(members, records)
-      const previous = await trx.selectFrom('sunaba_tracking').selectAll().execute()
-      const next = nextTracking(members, edges, previous, Date.now(), graceMs)
-      await trx.deleteFrom('sunaba_edge').execute()
-      await chunks(edges, batch => trx.insertInto('sunaba_edge').values(batch).execute())
-      await trx.deleteFrom('sunaba_tracking').execute()
-      await chunks([...next.values()], batch => trx.insertInto('sunaba_tracking').values(batch).execute())
-      return next
-    })
-    const actual = new Set(await tapDids())
-    await chunks([...desired.keys()].filter(did => !actual.has(did)), batch => tapRequest('add', batch))
-    await chunks([...actual].filter(did => !desired.has(did)), batch => tapRequest('remove', batch))
-    // Jetstream follows only DIDs whose Tap registration was reconciled.
-    await db.transaction().execute(async trx => {
-      await trx.deleteFrom('sunaba_tap_managed').execute()
-      await chunks([...desired.keys()].map(did => ({ did })), batch =>
-        trx.insertInto('sunaba_tap_managed').values(batch).execute())
-    })
-    stats.membershipReady = true
-    stats.membershipError = false
-    stats.members = members.size
-    stats.counterparts = desired.size - members.size
-  }
-  const refresh = () => enqueue(async () => reconcile(await refreshMembers({
-    hosts: await hosts(), previous: await getMembers(), resolveHost,
-  })))
+  const reconcile = members => reconcileTracking({ db, members, tapDids, tapRequest, graceMs, stats })
+  const refresh = () => enqueue(async () => {
+    const previous = await getMembers()
+    const { active, retained } = await inventory(previous)
+    await reconcile(await refreshMembers({ hosts: active, retained, previous, resolveHost }))
+  })
   async function updateFromRelay(did, deleted) {
-    const registered = await hosts()
     const members = await getMembers()
-    for (const [member, host] of members) if (!registered.has(host)) members.delete(member)
+    const { active, retained } = await inventory(members)
+    for (const [member, host] of members) {
+      if (!active.has(host) && !retained.has(host)) members.delete(member)
+    }
     const host = deleted ? undefined : await resolveHost(did)
-    if (registered.has(host)) members.set(did, host)
-    else members.delete(did)
+    const oldHost = members.get(did)
+    if (active.has(host)) members.set(did, host)
+    else if (deleted || !retained.has(oldHost) || (host && host !== oldHost)) members.delete(did)
     await reconcile(members)
   }
   async function ensureTapActor(did) {

@@ -1,5 +1,5 @@
 services:
-  pds:
+  sunaba-prod-pds:
     environment:
       PDS_BLOBSTORE_S3_FORCE_PATH_STYLE: "true"
     extra_hosts:

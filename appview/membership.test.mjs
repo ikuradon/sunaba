@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { Database } from '@atproto/bsky'
-import { activeHosts, createIngestTables, listRepos, memberEdges, nextTracking, refreshMembers } from './membership.mjs'
+import { activeHosts, createIngestTables, listRepos, memberEdges, nextTracking, reconcileTracking, refreshMembers, relayInventory } from './membership.mjs'
 import { orderedIngest } from './ingest-order.mjs'
 import { jetstreamEvent, jetstreamOptions, wantedDids } from './jetstream-event.mjs'
 
@@ -130,5 +130,89 @@ test('durable revision ordering and subscription scope across reconnects', async
   } finally {
     await db.schema.dropSchema('sunaba_membership_test').cascade().execute()
     await database.close()
+  }
+})
+
+test('incomplete relay or PDS inventories preserve members; explicit bans and moves still apply', async () => {
+  const third = 'c.test'
+  const previous = new Map([[alice, hostA], [bob, hostA], [carol, hostA], [dan, hostB], [eve, third]])
+  const warnings = []
+  const warn = message => warnings.push(message)
+  const host = (Host, Blocked = false) => ({ Host, Registered: !Blocked, Blocked })
+  const empty = relayInventory([], previous, warn)
+  assert.deepEqual([...empty.retained], [hostA, hostB, third])
+  const allBanned = relayInventory([host(hostA, true), host(hostB, true), host(third, true)], previous, warn)
+  assert.equal(allBanned.retained.size, 0)
+  assert.equal(allBanned.active.size, 0)
+  const short = relayInventory([host(hostA)], previous, warn)
+  assert.deepEqual([...short.retained], [hostB, third])
+  const endpoints = new Map(previous)
+  endpoints.set(bob, 'migrated.test')
+  endpoints.delete(eve)
+  const refresh = (inventory, list) => refreshMembers({
+    hosts: inventory.active, retained: inventory.retained, previous, list,
+    resolveHost: async did => endpoints.get(did), warn,
+  })
+  for (const list of [async () => [], async () => [alice]]) {
+    const actual = await refresh(short, list)
+    assert.deepEqual([...actual].sort(), [...previous].filter(([did]) => did !== bob).sort())
+  }
+  assert.equal((await refresh(allBanned, async () => [])).size, 0)
+  assert.equal(warnings.length, 4)
+})
+
+test('reconcile with PostgreSQL persists edges and retries partial Tap failures', async () => {
+  const database = new Database({ url: process.env.DATABASE_URL, schema: 'sunaba_reconcile_test' })
+  const db = database.db
+  const members = new Map([[alice, hostA]])
+  const actual = new Set([alice])
+  const calls = []
+  const stats = {}
+  let unavailable = 'add'
+  const tapRequest = async (operation, dids) => {
+    calls.push([operation, dids])
+    if (operation === unavailable) throw new Error('Tap unavailable')
+    for (const did of dids) actual[operation === 'add' ? 'add' : 'delete'](did)
+  }
+  const reconcile = now => reconcileTracking({
+    db, members, tapDids: async () => [...actual], tapRequest, graceMs: 7, stats, now,
+  })
+  const counterpartDids = async () => (await db.selectFrom('sunaba_tracking')
+    .innerJoin('sunaba_tap_managed', 'sunaba_tap_managed.did', 'sunaba_tracking.did')
+    .select('sunaba_tracking.did').where('role', '=', 'counterpart').execute()).map(row => row.did)
+  try {
+    await db.schema.createSchema('sunaba_reconcile_test').ifNotExists().execute()
+    await db.schema.createTable('record').addColumn('uri', 'text', col => col.primaryKey())
+      .addColumn('did', 'text').addColumn('json', 'text').execute()
+    await createIngestTables(db)
+    await db.insertInto('record').values([follow(alice, bob), follow(bob, carol)]).execute()
+    await assert.rejects(reconcile(100), /Tap unavailable/)
+    assert.deepEqual(await counterpartDids(), [])
+    assert.deepEqual(await db.selectFrom('sunaba_edge').select('target').execute(), [{ target: bob }])
+    unavailable = undefined
+    await reconcile(101)
+    await reconcile(102)
+    assert.deepEqual(await counterpartDids(), [bob])
+    assert.deepEqual(calls, [['add', [bob]], ['add', [bob]]])
+    await db.deleteFrom('record').where('did', '=', alice).execute()
+    await reconcile(103)
+    assert.equal((await db.selectFrom('sunaba_tracking').select('expires').where('did', '=', bob)
+      .executeTakeFirst()).expires, 110)
+    assert.deepEqual(await counterpartDids(), [bob])
+    unavailable = 'remove'
+    await assert.rejects(reconcile(110), /Tap unavailable/)
+    assert.deepEqual(await counterpartDids(), [])
+    assert(actual.has(bob))
+    unavailable = undefined
+    await reconcile(111)
+    assert(!actual.has(bob))
+    assert.deepEqual(calls.slice(2), [['remove', [bob]], ['remove', [bob]]])
+    assert.equal(stats.counterparts, 0)
+  } finally {
+    try {
+      await db.schema.dropSchema('sunaba_reconcile_test').ifExists().cascade().execute()
+    } finally {
+      await database.close()
+    }
   }
 })

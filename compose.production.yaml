@@ -27,6 +27,7 @@ x-node-health: &node-health
 
 services:
   postgres:
+    restart: unless-stopped
     mem_limit: 2g
     image: ${PRODUCTION_POSTGRES_IMAGE:?load env/production-core.env}
     pull_policy: never
@@ -41,7 +42,8 @@ services:
       interval: 5s
       timeout: 4s
       retries: 20
-  pds:
+  sunaba-prod-pds:
+    restart: unless-stopped
     networks:
       default:
         gw_priority: 1
@@ -99,7 +101,8 @@ services:
         bind:
           create_host_path: false
     healthcheck: *node-health
-  relay:
+  sunaba-prod-relay:
+    restart: unless-stopped
     networks:
       default:
         gw_priority: 1
@@ -141,11 +144,12 @@ services:
       timeout: 4s
       retries: 20
   tap:
+    restart: unless-stopped
     mem_limit: 2g
     image: ${PRODUCTION_TAP_IMAGE:?load env/production-core.env}
     pull_policy: never
     depends_on:
-      relay: {condition: service_healthy}
+      sunaba-prod-relay: {condition: service_healthy}
     environment:
       TAP_DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD:?}@postgres/tap?sslmode=disable
       TAP_PLC_URL: https://plc.directory
@@ -169,6 +173,7 @@ services:
       timeout: 4s
       retries: 20
   bsync:
+    restart: unless-stopped
     mem_limit: 512m
     image: ${PRODUCTION_BSYNC_IMAGE:?load env/production-core.env}
     pull_policy: never
@@ -182,6 +187,7 @@ services:
       <<: *node-health
       test: [CMD, node, -e, "fetch('http://127.0.0.1:3000/_health').then(r=>{if(!r.ok)process.exitCode=1})"]
   dataplane:
+    restart: unless-stopped
     mem_limit: 1g
     <<: *appview
     command: [node, dataplane.mjs]
@@ -191,10 +197,12 @@ services:
     healthcheck:
       <<: *node-health
       test: [CMD, node, health-dataplane.mjs]
-  api:
+  sunaba-prod-api:
+    restart: unless-stopped
     networks:
       default:
         gw_priority: 1
+        aliases: [api]
       ingress: {}
     labels:
       traefik.enable: "${SUNABA_PUBLIC:-false}"
@@ -220,13 +228,13 @@ services:
     environment: *bsky-env
     healthcheck: *node-health
   ingest:
+    restart: unless-stopped
     mem_limit: 512m
     <<: *appview
     command: [node, ingest.mjs]
     depends_on:
       dataplane: {condition: service_healthy}
       tap: {condition: service_healthy}
-    restart: on-failure
     environment:
       <<: *bsky-env
       TAP_URL: http://tap:2480
@@ -241,10 +249,10 @@ services:
       <<: *node-health
       test: [CMD, node, -e, "fetch('http://127.0.0.1:3000/health').then(r=>{if(!r.ok)process.exitCode=1})"]
   jetstream:
+    restart: unless-stopped
     mem_limit: 256m
     <<: *appview
     command: [node, jetstream.mjs]
-    restart: on-failure
     depends_on:
       ingest: {condition: service_healthy}
     environment:
@@ -253,10 +261,12 @@ services:
     healthcheck:
       <<: *node-health
       test: [CMD, node, -e, "fetch('http://127.0.0.1:3000/health').then(r=>{if(!r.ok)process.exitCode=1})"]
-  ozone:
+  sunaba-prod-ozone:
+    restart: unless-stopped
     networks:
       default:
         gw_priority: 1
+        aliases: [ozone]
       ingress: {}
     labels:
       traefik.enable: "${SUNABA_PUBLIC:-false}"
@@ -273,8 +283,8 @@ services:
     image: ${PRODUCTION_OZONE_IMAGE:?load env/production-core.env}
     pull_policy: never
     depends_on:
-      api: {condition: service_healthy}
-    environment:
+      sunaba-prod-api: {condition: service_healthy}
+    environment: &production-ozone-env
       OZONE_PORT: "3000"
       OZONE_PUBLIC_URL: https://mod.sunaba.network
       OZONE_SERVER_DID: did:plc:hjhlwomi2kwyrss5w5i5l7xq
@@ -282,20 +292,38 @@ services:
       OZONE_ADMIN_PASSWORD: ${OZONE_ADMIN_PASSWORD:?}
       OZONE_SIGNING_KEY_HEX: ${OZONE_SIGNING_KEY_HEX:?}
       OZONE_DID_PLC_URL: https://plc.directory
-      OZONE_APPVIEW_URL: https://api.sunaba.network
-      OZONE_PDS_URL: https://sunaba.io
+      OZONE_APPVIEW_URL: http://api:3000
+      OZONE_APPVIEW_PUSH_EVENTS: "true"
+      OZONE_PDS_URL: http://pds:3000
       OZONE_PDS_DID: did:web:sunaba.io
       OZONE_APPVIEW_DID: did:web:api.sunaba.network
       OZONE_DB_POSTGRES_URL: postgres://postgres:${POSTGRES_PASSWORD:?}@postgres/ozone
       OZONE_DB_MIGRATE: "1"
     healthcheck: *node-health
+  ozone-daemon:
+    restart: unless-stopped
+    mem_limit: 512m
+    image: ${PRODUCTION_OZONE_IMAGE:?load env/production-core.env}
+    pull_policy: never
+    command: [node, --enable-source-maps, --import=./tracer.ts, daemon.ts]
+    depends_on:
+      sunaba-prod-ozone: {condition: service_healthy}
+      sunaba-prod-pds: {condition: service_healthy}
+    environment:
+      <<: *production-ozone-env
+      OZONE_DB_MIGRATE: "0"
+      OZONE_DAEMON_METRICS_PORT: "3900"
+    healthcheck:
+      <<: *node-health
+      test: [CMD, node, -e, "fetch('http://127.0.0.1:3900/readyz').then(r=>{if(!r.ok)process.exitCode=1})"]
+
   labels:
+    restart: unless-stopped
     mem_limit: 512m
     <<: *appview
     command: [node, labels.mjs]
     depends_on:
-      ozone: {condition: service_healthy}
-    restart: on-failure
+      sunaba-prod-ozone: {condition: service_healthy}
     environment:
       <<: *bsky-env
       OZONE_URL: http://ozone:3000
@@ -303,7 +331,8 @@ services:
     healthcheck:
       <<: *node-health
       test: [CMD, node, -e, "fetch('http://127.0.0.1:3000/health').then(r=>{if(!r.ok)process.exitCode=1})"]
-  ozone-ui:
+  sunaba-prod-ozone-ui:
+    restart: unless-stopped
     networks:
       default:
         gw_priority: 1
@@ -329,7 +358,8 @@ services:
     healthcheck:
       <<: *node-health
       test: [CMD, node, -e, "fetch('http://127.0.0.1:3000/oauth-client.json').then(r=>{if(!r.ok)process.exitCode=1})"]
-  social-app:
+  sunaba-prod-social-app:
+    restart: unless-stopped
     networks:
       default:
         gw_priority: 1

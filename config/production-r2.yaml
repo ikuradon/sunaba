@@ -1,5 +1,5 @@
 services:
-  pds:
+  sunaba-prod-pds:
     environment:
       PDS_BLOBSTORE_S3_BUCKET: ${SUNABA_R2_BUCKET:?set SUNABA_R2_BUCKET in env/r2.env}
       PDS_BLOBSTORE_S3_REGION: auto
