@@ -107,8 +107,6 @@ async function emit(createLabelVals, negateLabelVals) {
 }
 try {
   const post = await create('app.bsky.feed.post', { text: 'sunaba の動作確認' })
-  await until('test post indexing', async () =>
-    (await xrpc(pds, 'app.bsky.feed.getPosts', { uris: post.uri }, view)).posts.some(p => p.uri === post.uri))
   const reply = await create('app.bsky.feed.post', {
     text: 'sunaba の返信確認', reply: { root: ref(post), parent: ref(post) },
   })
@@ -118,6 +116,16 @@ try {
   })
   assert(!follows.records.length, 'Remove pre-existing test-account follows before running this check')
   const follow = await create('app.bsky.graph.follow', { subject: session.did })
+  console.log('PDS accepted the test post, reply, like and self-follow')
+  labeledPost = post
+  await emit([label], [])
+  await until('sunaba Ozone label', async () => {
+    const { labels } = await xrpc(api, 'com.atproto.label.queryLabels', { sources: issuer, uriPatterns: post.uri })
+    return labels.some(item => item.src === issuer && item.val === label && !item.neg)
+  })
+  console.log('AppView serves the test post label issued by sunaba Ozone')
+  await until('test post indexing', async () =>
+    (await xrpc(pds, 'app.bsky.feed.getPosts', { uris: post.uri }, view)).posts.some(p => p.uri === post.uri))
   await until('self reply and like', async () => {
     const { thread } = await xrpc(pds, 'app.bsky.feed.getPostThread', { uri: post.uri }, view)
     return thread.post?.likeCount === 1 && thread.replies?.some(item => item.post?.uri === reply.uri)
@@ -125,12 +133,6 @@ try {
   await until('test follow notification', async () => {
     const { notifications } = await xrpc(pds, 'app.bsky.notification.listNotifications', { limit: 50 }, view)
     return notifications.some(item => item.reason === 'follow' && item.uri === follow.uri && item.author.did === session.did)
-  })
-  labeledPost = post
-  await emit([label], [])
-  await until('sunaba Ozone label', async () => {
-    const { labels } = await xrpc(api, 'com.atproto.label.queryLabels', { sources: issuer, uriPatterns: post.uri })
-    return labels.some(item => item.src === issuer && item.val === label && !item.neg)
   })
   console.log('Production test post, reply, like, follow, notification and Ozone label verified')
 } finally {
