@@ -1,0 +1,14 @@
+[Unit]
+Description=Archive rotated Traefik access logs for sunaba
+
+[Service]
+Type=oneshot
+UMask=0077
+LogsDirectory=sunaba-access
+LogsDirectoryMode=0700
+ExecStart=/usr/bin/python3 /usr/local/libexec/sunaba-accesslog/sunaba-accesslog.py collect
+ProtectSystem=strict
+ReadOnlyPaths=/srv/compose/traefik
+Nice=10
+IOSchedulingClass=idle
+TimeoutStartSec=8min
