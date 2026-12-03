@@ -292,9 +292,9 @@ services:
       OZONE_ADMIN_PASSWORD: ${OZONE_ADMIN_PASSWORD:?}
       OZONE_SIGNING_KEY_HEX: ${OZONE_SIGNING_KEY_HEX:?}
       OZONE_DID_PLC_URL: https://plc.directory
-      OZONE_APPVIEW_URL: http://api:3000
+      OZONE_APPVIEW_URL: https://api.sunaba.network
       OZONE_APPVIEW_PUSH_EVENTS: "true"
-      OZONE_PDS_URL: http://pds:3000
+      OZONE_PDS_URL: https://sunaba.io
       OZONE_PDS_DID: did:web:sunaba.io
       OZONE_APPVIEW_DID: did:web:api.sunaba.network
       OZONE_DB_POSTGRES_URL: postgres://postgres:${POSTGRES_PASSWORD:?}@postgres/ozone
@@ -311,6 +311,8 @@ services:
       sunaba-prod-pds: {condition: service_healthy}
     environment:
       <<: *production-ozone-env
+      OZONE_APPVIEW_URL: http://api:3000
+      OZONE_PDS_URL: http://pds:3000
       OZONE_DB_MIGRATE: "0"
       OZONE_DAEMON_METRICS_PORT: "3900"
     healthcheck:

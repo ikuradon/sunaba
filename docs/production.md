@@ -67,7 +67,7 @@ scripts/production-compose run --rm -T --no-deps ops node production-ozone-ident
 
 Ozone の PLC DID 文書は読み取りで `#atproto_labeler` と `#atproto_label` を照合する。上記の `production-ozone-identity.mjs` は旧署名鍵から公開鍵を導いて比較する。サービス DID は `did:plc:hjhlwomi2kwyrss5w5i5l7xq`。同じ鍵・DID・DB 履歴を引き継ぐ。
 
-旧 `OZONE_APPVIEW_PUSH_EVENTS=true` を明示して、固定 Ozone イメージの `daemon.ts` を別サービスで実行する。API だけが DB のマイグレーションを行い、daemon は API と PDS のヘルス確認後、同じ DB でイベントの配信・期限処理を行う。AppView と PDS の URL は内部ネットワークに向け、公開 URL と認証用 DID は継続する。旧 `OZONE_IMG_URI_ENDPOINT` は固定版で読み込まれない。Ozone UI は AppView の URL を使い、`OZONE_CDN_PATHS` は任意のキャッシュ無効化に使う別設定なので移さない。
+旧 `OZONE_APPVIEW_PUSH_EVENTS=true` を明示して、固定 Ozone イメージの `daemon.ts` を別サービスで実行する。API だけが DB のマイグレーションを行い、daemon は API と PDS のヘルス確認後、同じ DB でイベントの配信・期限処理を行う。daemon の AppView・PDS の接続先は内部ネットワークに向ける。Ozone API は UI に返す公開 URL と認証用 DID を継続する。旧 `OZONE_IMG_URI_ENDPOINT` は固定版で読み込まれない。Ozone UI は AppView の URL を使い、`OZONE_CDN_PATHS` は任意のキャッシュ無効化に使う別設定なので移さない。
 
 ## 切替
 
