@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
-import { randomBytes } from 'node:crypto'
+import { randomInt } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
 import { basic, bearer, xrpc } from './local-xrpc.mjs'
 
@@ -73,10 +73,20 @@ async function until(name, check) {
 }
 
 const created = []
+const tidAlphabet = '234567abcdefghijklmnopqrstuvwxyz'
+const clockId = BigInt(randomInt(1024))
+let lastTime = 0
 async function create(collection, fields) {
-  const rkey = 'verify-' + randomBytes(12).toString('hex')
+  lastTime = Math.max(Date.now() * 1000, lastTime + 1)
+  let bits = (BigInt(lastTime) << 10n) | clockId
+  let rkey = ''
+  for (let digit = 0; digit < 13; digit++) {
+    rkey = tidAlphabet[Number(bits & 31n)] + rkey
+    bits >>= 5n
+  }
   // Record the key before the write so even a lost HTTP response is cleaned up.
   created.push({ repo: session.did, collection, rkey })
+  console.log('Test record', `at://${session.did}/${collection}/${rkey}`)
   return xrpc(pds, 'com.atproto.repo.createRecord', null, {
     auth, body: { repo: session.did, collection, rkey,
       record: { $type: collection, createdAt: new Date().toISOString(), ...fields } },
