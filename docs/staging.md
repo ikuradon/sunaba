@@ -178,3 +178,6 @@ a5=(scripts/staging-compose -f compose.staging.a5.yaml --env-file env/a5.env --p
 ```
 
 テストは公開の PDS 2 台目の DID を照合してから外部アカウントの追跡を試します。初回のプロフィールと投稿 20 件、Jetstream での更新・削除、追跡が連鎖しないこと、主 relay への登録と解除によるロール移動を検証します。メンバーの引用・返信と相手の初回 20 件の引用が解決し、引用先から先の参照や追跡が増えないことも確認します。実行結果は stdout に JSON 行で出ます。profile と staging 専用 DB・PDS volume は次回の試験用に保持します。通常運用ではベース構成だけを使い、試験 profile は停止します。
+
+
+フォロー外通知の試験は A5 の 2 台目 PDS が主 relay のメンバー外にある状態で実行します。`scripts/staging-compose -f compose.staging.a5.yaml --env-file env/a5.env --profile a5 --profile moderation run --rm -T --no-deps ops node staging-inbound.mjs` は通知と削除、追跡中の相手のいいね・フォロー、staging Ozone での付与と取り消し、SQLSTATE 54000 の後の取り込みを確認します。試験専用の PostgreSQL トリガーを作成するため、staging の ops でだけ実行します。A5 の試験が終わったらボリュームを保持して停止します。

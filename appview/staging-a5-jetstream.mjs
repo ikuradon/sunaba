@@ -5,6 +5,7 @@ import { createRequire } from 'node:module'
 import { zstdCompressSync } from 'node:zlib'
 import { decodeAll } from '@atproto/lex-cbor'
 import { websocket } from '@atproto/ws-client'
+import { inboundCollections } from './jetstream-event.mjs'
 import { xrpc } from './local-xrpc.mjs'
 
 const { WebSocketServer } = createRequire(import.meta.resolve('@atproto/ws-client'))('ws')
@@ -19,8 +20,13 @@ function frame(data) {
 const server = createServer((req, res) => {
   if (req.url !== '/state') return res.writeHead(404).end()
   res.setHeader('content-type', 'application/json')
-  res.end(JSON.stringify({ wantedDids: [...filters.values()].flatMap(set => [...set]), buffered: buffered.length, lastUri }))
+  res.end(JSON.stringify({ wantedDids: [...filters.values()].flatMap(filter => [...(filter.dids ?? [])]),
+    inbound: [...filters.values()].filter(filter => !filter.dids).length, buffered: buffered.length, lastUri }))
 })
+function matches(filter, event) {
+  return (!filter.dids || filter.dids.has(event.did)) &&
+    (!filter.collections || event.kind !== 'commit' || filter.collections.has(event.commit.collection))
+}
 const wss = new WebSocketServer({ server, path: '/subscribe', maxPayload: 1_048_576, perMessageDeflate: false })
 wss.on('connection', (socket, req) => {
   const url = new URL(req.url, 'http://a5-jetstream')
@@ -32,15 +38,17 @@ wss.on('connection', (socket, req) => {
   socket.on('message', data => {
     try {
       const message = JSON.parse(data)
-      const dids = message.payload?.wantedDids
-      assert(message.type === 'options_update' && Array.isArray(dids) && dids.length > 0)
+      const { wantedDids, wantedCollections } = message.payload ?? {}
+      assert(message.type === 'options_update')
+      if (wantedDids === undefined) assert.deepEqual(wantedCollections, inboundCollections)
+      else assert(Array.isArray(wantedDids) && wantedDids.length > 0)
       const first = !filters.has(socket)
-      const wanted = new Set(dids)
-      filters.set(socket, wanted)
+      const filter = { dids: wantedDids && new Set(wantedDids), collections: wantedCollections && new Set(wantedCollections) }
+      filters.set(socket, filter)
       if (first) {
         const cursor = Number(url.searchParams.get('cursor') ?? Infinity)
         for (const event of buffered) {
-          if (event.time_us >= cursor && wanted.has(event.did)) socket.send(frame(event))
+          if (event.time_us >= cursor && matches(filter, event)) socket.send(frame(event))
         }
       }
     } catch {
@@ -54,8 +62,8 @@ function emit(event) {
   const data = { ...event, time_us }
   buffered.push(data)
   if (buffered.length > 2000) buffered.shift()
-  for (const [socket, wanted] of filters) {
-    if (wanted.has(data.did)) socket.send(frame(data))
+  for (const [socket, filter] of filters) {
+    if (matches(filter, data)) socket.send(frame(data))
   }
 }
 

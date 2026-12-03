@@ -1,4 +1,4 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
-exec scripts/compose run --rm -T --no-deps ops node --test ingest.test.mjs membership.test.mjs counterpart-snapshot.test.mjs referenced-records.test.mjs
+exec scripts/compose run --rm -T --no-deps ops node --test ingest.test.mjs membership.test.mjs counterpart-snapshot.test.mjs referenced-records.test.mjs inbound.test.mjs

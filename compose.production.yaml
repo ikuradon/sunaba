@@ -350,6 +350,21 @@ services:
     healthcheck:
       <<: *node-health
       test: [CMD, node, -e, "fetch('http://127.0.0.1:3000/health').then(r=>{if(!r.ok)process.exitCode=1})"]
+  jetstream-inbound:
+    profiles: [inbound-notifications]
+    restart: unless-stopped
+    mem_limit: 384m
+    <<: *appview
+    command: [node, jetstream.mjs, inbound]
+    depends_on:
+      ingest: {condition: service_healthy}
+    environment:
+      <<: *bsky-env
+      SUNABA_INLINE_AGGREGATES: "true"
+      SUNABA_JETSTREAM_INBOUND_URLS: "${SUNABA_JETSTREAM_INBOUND_URLS:-wss://jetstream2.us-east.bsky.network/subscribe,wss://jetstream1.us-west.bsky.network/subscribe}"
+    healthcheck:
+      <<: *node-health
+      test: [CMD, node, -e, "fetch('http://127.0.0.1:3000/health').then(r=>{if(!r.ok)process.exitCode=1})"]
   sunaba-prod-ozone:
     restart: unless-stopped
     networks:

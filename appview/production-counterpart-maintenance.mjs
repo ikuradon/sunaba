@@ -48,6 +48,8 @@ export async function pruneCounterpartRecords(db, index, log = console.log) {
         .where(collectionOf, 'not in', counterpartCollections)
         .where(eb => eb.not(eb.exists(eb.selectFrom('sunaba_member').select('did')
           .whereRef('sunaba_member.did', '=', 'record.did'))))
+        .where(eb => eb.not(eb.exists(eb.selectFrom('sunaba_inbound_record').select('uri')
+          .whereRef('sunaba_inbound_record.uri', '=', 'record.uri'))))
         .orderBy('record.uri').limit(128).execute()
       const indexingTx = index.transact(txn)
       for (const row of rows) {

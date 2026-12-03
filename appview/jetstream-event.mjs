@@ -3,6 +3,7 @@ import { jsonToLex } from '@atproto/lex-json'
 
 const accountStatuses = new Set(['active', 'deactivated', 'deleted', 'suspended', 'takendown'])
 export const counterpartCollections = ['app.bsky.actor.profile', 'app.bsky.feed.post', 'app.bsky.feed.repost']
+export const inboundCollections = ['app.bsky.feed.post', 'app.bsky.feed.like', 'app.bsky.feed.repost', 'app.bsky.graph.follow']
 
 export function jetstreamEvent(frame, collections) {
   const { did, time_us, kind, commit, account } = frame
@@ -40,5 +41,12 @@ export function jetstreamOptions(dids, collections) {
   if (!dids.length) throw new Error('Refusing an unfiltered Jetstream subscription')
   return JSON.stringify({
     type: 'options_update', payload: { wantedDids: dids, wantedCollections: collections, maxMessageSizeBytes: 1_048_576 },
+  })
+}
+
+export function inboundJetstreamOptions() {
+  return JSON.stringify({
+    type: 'options_update',
+    payload: { wantedCollections: inboundCollections, maxMessageSizeBytes: 1_048_576 },
   })
 }
