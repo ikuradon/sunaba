@@ -53,6 +53,11 @@ checkout() {
   git -C "$cache/$name" archive "$sha" | tar -x -C "$context/$name"
 }
 
+build_tap() {
+  docker build -f images/tap.Dockerfile --label "org.opencontainers.image.revision=$relay_rev" \
+    -t "sunaba-tap:$relay_rev" "$context/indigo"
+}
+
 case "$target" in
   core)
     docker build -f images/coredns.Dockerfile -t sunaba-coredns:986f04c2e15e147d00bdd51e8c51bcef3644b13ff806be7d2ff1b261d6dfbae1 images
@@ -60,7 +65,12 @@ case "$target" in
     docker build -f images/plc.Dockerfile -t "sunaba-plc:$plc_rev" "$context/plc"
     checkout indigo https://github.com/bluesky-social/indigo.git "$relay_rev"
     docker build -f images/relay.Dockerfile -t "sunaba-relay:$relay_rev" "$context/indigo"
+    build_tap
     "$root/scripts/build-images" appview
+    ;;
+  tap)
+    checkout indigo https://github.com/bluesky-social/indigo.git "$relay_rev"
+    build_tap
     ;;
   appview)
     checkout atproto https://github.com/bluesky-social/atproto.git "$app_rev"
@@ -140,5 +150,5 @@ case "$target" in
       --build-arg "EXPO_PUBLIC_DEFAULT_FEEDS_DID=did:web:feeds.$SUNABA_DOMAIN" \
       "$context/social-app"
     ;;
-  *) echo "usage: $0 [core|appview|appview-ingest|ozone|social-app|staging-ozone DID|staging-social-app DID|production-ozone|production-social-app]" >&2; exit 2 ;;
+  *) echo "usage: $0 [core|tap|appview|appview-ingest|ozone|social-app|staging-ozone DID|staging-social-app DID|production-ozone|production-social-app]" >&2; exit 2 ;;
 esac

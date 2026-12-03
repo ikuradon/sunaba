@@ -9,7 +9,8 @@
 murasa で以下を実行する。両 UI は各ビルドに約 8 GiB を見込み、順番にビルドする。
 
 ```bash
-# 固定された AppView のベースが無ければ先に scripts/build-images appview
+# 固定された relay・Tap・AppView のベースが無ければ先に scripts/build-images core
+# Tap だけを更新する場合は scripts/build-images tap
 scripts/build-images appview-ingest
 scripts/build-images production-ozone
 scripts/build-images production-social-app
@@ -64,9 +65,10 @@ Ozone の PLC DID 文書は読み取りで `#atproto_labeler` と `#atproto_labe
    umask 077
    cd /srv/compose/sunaba-network
    docker compose stop moderation moderation-daemon
-   docker compose exec -T database pg_dump -U postgres --format=custom moderation \
+   docker compose exec -T database sh -ec 'pg_dump -U "$POSTGRES_USER" -Fc moderation' \
      > /srv/compose/sunaba-prod/moderation-cutover.dump
-   pg_restore --list /srv/compose/sunaba-prod/moderation-cutover.dump >/dev/null
+   (cd /srv/compose/sunaba-prod && scripts/production-compose exec -T postgres \
+     pg_restore --list < moderation-cutover.dump >/dev/null)
    docker compose stop
    ```
 
@@ -117,7 +119,7 @@ scripts/production-compose run --rm -T --no-deps ops node production-relay.mjs r
 
 登録後 Tap は sunaba relay のイベントと新メンバーの backfill を扱う。移行やホスト解除後はメンバー由来の関係が再計算される。定期更新を待たずにホスト一覧を再取得する場合は、`scripts/production-compose restart ingest` を実行する。公開 relay は health、subscribeRepos、listRepos、listHosts のみ。管理 API は公開しない。
 
-Tap の `repos/add` は DID を解決し、その PDS で `getRepo` して署名を検証する。公式 Jetstream は相手の live のみを `wantedDids` と zstd で読み取る。空集合時は接続せず、10,000 件を超えた分は警告しながら購読対象外となる。Jetstream は署名・MST の検証がなく、配信元を信頼する。再接続時は DB のカーソルから 5 秒巻き戻し、既処理の revision・時刻・CID を照合する。長期停止で配信元のリプレイ期間を超えた場合は、期間中のイベントをすべて復元できない。測定では 981 DID 指定で約 4.3 MB/日（圧縮なし）、公式 firehose 直結は約 119 GB/日だった。
+Tap は relay と同じ Indigo `c6fa5eee` に固定する。`repos/add` は DID を解決し、公開 IP への接続に制限した transport で PDS の `getRepo` を読み、署名を検証する。公式 Jetstream は相手の live のみを `wantedDids` と zstd で読み取る。空集合時は接続せず、10,000 件を超えた分は警告しながら購読対象外となる。Jetstream は署名・MST の検証がなく、配信元を信頼する。再接続時は DB のカーソルから 5 秒巻き戻し、既処理の revision・時刻・CID を照合する。長期停止で配信元のリプレイ期間を超えた場合は、期間中のイベントをすべて復元できない。測定では 981 DID 指定で約 4.3 MB/日（圧縮なし）、公式 firehose 直結は約 119 GB/日だった。
 
 外向きのデータ取り込みは PLC/DID 解決、PDS の GET、Jetstream 購読。公式ラベラーや公式のラベルストリームは使わず、Ozone からローカル DID のラベルだけを保存する。Web の公式通信先は PLC と既存の DM（`api.bsky.chat`）。PDS は既存の公式 AppView 既定値と `bsky.network` crawler 動作を維持する。移行手順や取り込みワーカーから公式へ requestCrawl や書き込みは送らない。
 

@@ -40,13 +40,17 @@ function scan(directory, root) {
     for (const value of required) {
       if (content.includes(value)) required.delete(value)
     }
-    // These pinned literals are package metadata, translated alt text and a
-    // lexicon description. Mask the complete literal before checking hosts.
+    // Match the fork's narrow allow-list for inert package metadata and
+    // the GrowthBook SDK default. The Web build configures no GrowthBook key.
+    // Demo handles are examples stored in fields, never service endpoints.
     let executable = content
     if (app === 'social-app' && /^_expo\/static\/js\/web\/index-.*\.js$/.test(file)) {
       executable = content
         .replace(/(?<=\bname:)["']bsky\.app["']/g, '""')
         .replace(/["']@bsky\.app\/[a-z0-9-]+["'](?=:)/g, '""')
+        .replace(/(?<=apiHost\|\|)"https:\/\/cdn\.growthbook\.io"/g, '""')
+      if (production) executable = executable
+        .replace(/(?<=\bhandle:)"(?:forkedriverband|dinh-designs|rodyalbuerne)\.sunaba\.io"/g, '""')
     } else if (app === 'social-app' && /^_expo\/static\/js\/web\/messages-.*\.js$/.test(file)) {
       executable = content.replace(/@jcsalterego\.bsky\.social\b/g, '@example')
     } else if (app === 'ozone-ui') {

@@ -178,6 +178,13 @@ services:
       TAP_RELAY_URL: http://relay:2470
       TAP_FULL_NETWORK: "true"
       TAP_ADMIN_PASSWORD: ${TAP_ADMIN_PASSWORD:?}
+    volumes:
+      - type: bind
+        source: /etc/ssl/certs/ca-certificates.crt
+        target: /etc/ssl/certs/ca-certificates.crt
+        read_only: true
+        bind:
+          create_host_path: false
     healthcheck:
       test:
         - CMD-SHELL
