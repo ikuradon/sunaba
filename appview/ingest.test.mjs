@@ -163,6 +163,21 @@ test('backfill and redelivery after lost ack', async t => {
         else process.env.SUNABA_INLINE_AGGREGATES = previous
       }
     })
+    await t.test('indexes a post with an empty image embed without an empty SQL insert', async () => {
+      const collection = 'app.bsky.feed.post'
+      const rkey = 'empty-images'
+      const record = {
+        $type: collection, text: 'legacy empty embed', createdAt: new Date().toISOString(),
+        embed: { $type: 'app.bsky.embed.images', images: [] },
+      }
+      const uri = 'at://' + did + '/' + collection + '/' + rkey
+      await makeHandler()({ ...base, collection, record, rkey, cid: String(await cidForLex(record)) }, {
+        ack: async () => {
+          assert.equal(await count('post', 'uri', uri), 1)
+          assert.equal(await count('post_embed_image', 'postUri', uri), 0)
+        },
+      })
+    })
   } finally {
     await db.db.schema.dropSchema('sunaba_ingest_test').ifExists().cascade().execute()
     await db.close()
