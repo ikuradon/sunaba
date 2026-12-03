@@ -304,7 +304,7 @@ test "$updated" = 1
 
 ## 常設の動作確認アカウント
 
-切替後、リーダーの指示で `test.sunaba.io` を一度だけ作成する。suwako の `/srv/compose/sunaba-prod/env/test-account.json` を 0600 で作り、専用のメールとパスワードを JSON の `email` と `password` に保存する。履歴や端末に値を出さないよう、`umask 077` でエディターを使う。アカウントと認証情報は本番にのみ置く。
+切替後、リーダーの指示で `sunaba-test.sunaba.io` を一度だけ作成する。suwako の `/srv/compose/sunaba-prod/env/test-account.json` を 0600 で作り、専用のメールとパスワードを JSON の `email` と `password` に保存する。履歴や端末に値を出さないよう、`umask 077` でエディターを使う。アカウントと認証情報は本番にのみ置く。
 
 ```bash
 cd /srv/compose/sunaba-prod
@@ -314,7 +314,7 @@ scripts/verify-production --write-test
 
 作成モードは PDS 管理 API で単回招待コードを発行し、アカウントと「sunaba の動作確認用アカウント」のプロフィールを作り、自己ラベル `!no-unauthenticated` を設定する。アカウント作成後にプロフィール保存だけ失敗した場合は `scripts/verify-production --configure-test-account` で再設定する。
 
-書き込みモードは同じアカウントの投稿、返信、いいね、自己フォローによる通知と、sunaba Ozone のラベル反映を確認する。固定版 AppView は自己返信・自己いいねの通知を抑制するため、通知の検査には自己フォローのレコードに対する通知を使う。終了時は試験ラベルの解除と、その実行で作ったフォロー・いいね・返信・投稿の削除を試みる。停止などで残った場合は `test.sunaba.io` の `verify-` で始まるレコードキーを確認して削除し、Ozone でその試験ラベルを解除する。常設アカウントは保持する。公式側の相手はフォローせず、手動確認も sunaba 内（`ikuradon.id` または sunaba の人）に限定する。オーナーは `ikuradon.id` の UI でも確認する。
+書き込みモードは同じアカウントの投稿、返信、いいね、自己フォローによる通知と、sunaba Ozone のラベル反映を確認する。固定版 AppView は自己返信・自己いいねの通知を抑制するため、通知の検査には自己フォローのレコードに対する通知を使う。終了時は試験ラベルの解除と、その実行で作ったフォロー・いいね・返信・投稿の削除を試みる。停止などで残った場合は `sunaba-test.sunaba.io` の `verify-` で始まるレコードキーを確認して削除し、Ozone でその試験ラベルを解除する。常設アカウントは保持する。公式側の相手はフォローせず、手動確認も sunaba 内（`ikuradon.id` または sunaba の人）に限定する。オーナーは `ikuradon.id` の UI でも確認する。
 
 ### Blob の DNS が切替時点で未修正の場合
 

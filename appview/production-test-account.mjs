@@ -8,7 +8,7 @@ const pds = 'https://sunaba.io'
 const api = 'https://api.sunaba.network'
 const ozone = 'https://mod.sunaba.network'
 const issuer = 'did:plc:hjhlwomi2kwyrss5w5i5l7xq'
-const handle = 'test.sunaba.io'
+const handle = 'sunaba-test.sunaba.io'
 const [mode] = process.argv.slice(2)
 assert(['create-account', 'configure-account', 'verify'].includes(mode), 'Invalid production test mode')
 let credentials
@@ -44,7 +44,7 @@ if (mode !== 'verify') {
       labels: { $type: 'com.atproto.label.defs#selfLabels', values: [{ val: '!no-unauthenticated' }] },
     } },
   })
-  console.log('Saved test.sunaba.io self-labeled profile')
+  console.log('Saved ' + handle + ' self-labeled profile')
   process.exit(0)
 }
 
