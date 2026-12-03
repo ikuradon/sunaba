@@ -272,7 +272,7 @@ services:
   api-cdn:
     profiles: [cdn-api]
     restart: unless-stopped
-    mem_limit: 1536m
+    mem_limit: 1g
     <<: *appview
     image: ${CDN_APPVIEW_IMAGE:-${STAGING_APPVIEW_IMAGE}}
     command: [node, api.mjs]

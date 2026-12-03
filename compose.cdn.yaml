@@ -32,7 +32,7 @@ services:
   imgproxy:
     image: darthsim/imgproxy:v4.0.26@sha256:f7011ddaba504ef0db94c6c7259568c8b58ae1031405397838afd6be7f079164
     restart: unless-stopped
-    mem_limit: 1g
+    mem_limit: 1536m
     cpus: 2
     stop_grace_period: 50s
     logging: *bounded-logs

@@ -518,7 +518,7 @@ T17 では既存の `sunaba-blobstore` だけを MinIO からコピーし、全 
 2. `env/production.env` に `CDN_TRUSTED_PROXY=traefik` を設定します。NGINX の起動時に `traefik_network` 上の Traefik の DNS 別名を解決します。未設定、別名の誤記、DNS 解決失敗では起動を停止します。Traefik が未信頼の外部 `X-Forwarded-For` を破棄する設定を確認します。`scripts/production-compose --profile cdn --profile cdn-api --profile cdn-routes config --quiet` と `scripts/production-compose up -d --wait cdn-blob imgproxy cdn` を実行し、`scripts/production-compose exec -T cdn wget -S -O /dev/null http://127.0.0.1:8080/img/feed_thumbnail/plain/<did>/<cid>` で既知画像の 200 を確認します。Cloudflare の切替対象キャッシュはこの時点で bypass にしておきます。
 3. `scripts/production-compose up -d cdn-route` で CDN ルーターを有効にします。公開 HTTPS で画像の内容・ヘッダと MISS→HIT を確認します。次に `scripts/production-compose up -d cdn-compat-route` を実行し、旧 `api.sunaba.network/img/` が新 CDN に届くことを確認します。両ルーターは Traefik の既存 backend を参照するため、NGINX はそのまま稼働します。ここまで API 本体は旧レプリカが担当します。
 4. `scripts/production-compose up -d --wait --no-deps api-cdn` で新 API レプリカを立ち上げます。公開 URL、サービス DID、署名鍵、dataplane、bsync は旧 API と共通です。新 API には `BSKY_CDN_URL=https://cdn.sunaba.network/img` を設定済みです。内部から `/xrpc/_health` と既知の投稿応答を確認してから、`scripts/production-compose up -d api-cdn-route` で新 API の優先度の高いルーターを有効にします。公開 XRPC と social-app の表示・保存・OG・favicon を確認します。
-5. 安定するまで旧 API を保持します。旧 API を止める前に、別段階で `scripts/build-images appview-cdn` により画像パッチを省いた別タグを作成・配布します。先に `api-cdn-route` を停止して旧 API に戻し、`CDN_APPVIEW_IMAGE` にそのタグを指定して `api-cdn` を再作成します。内部確認後、`api-cdn-route` を再起動します。image-presets.patch と既定ビルドからの撤去はレビュー後に行い、パッチ済みイメージを切戻し用に保持します。旧 API を停止する段階では、新 API の `/blob/` を確認し、Ozone など内部の `http://api:3000` 利用元を新 API に移します。旧 API に接続できなくなった場合、blob 検証サービスは同じ Compose 内の `api-cdn` に接続します。
+5. 安定するまで旧 API を保持します。旧 API を止める前に、別段階で `scripts/build-images appview-cdn` により画像パッチを省いた別タグを作成・配布します。先に `api-cdn-route` を停止して旧 API に戻し、murasa と suwako で `docker image inspect --platform linux/amd64 --format '{{json .RootFS.Layers}}' <tag>` が返す順序付きレイヤー一覧を照合します。`CDN_APPVIEW_IMAGE` にその専用タグを指定して `api-cdn` だけを再作成します。内部確認後、`api-cdn-route` を再起動します。失敗時は同ルーターを止め、`CDN_APPVIEW_IMAGE` を直前の値に戻すか初回の既定構成なら外し、`api-cdn` だけを戻してから公開側を確認します。image-presets.patch と既定ビルドからの撤去はレビュー後に行い、パッチ済みイメージを切戻し用に保持します。旧 API を停止する段階では、新 API の `/blob/` を確認し、Ozone など内部の `http://api:3000` 利用元を新 API に移します。旧 API に接続できなくなった場合、blob 検証サービスは同じ Compose 内の `api-cdn` に接続します。
 
 画像パッチを実際に外す作業では、`scripts/build-images` の既定ビルドからパッチ適用を外す前に、`appview/image-presets.test.mjs` が担っていたサムネイルと保存の契約を `tests/test_cdn.py` で確認します。ローカルの `compose.yaml` は AppView の内蔵変換を使うため、その利用経路を CDN 化するかパッチ済みローカルビルドを保持するかを決めます。旧パッチ済みイメージの ID を記録し、切戻し期間が完了するまで保管します。
 
@@ -564,6 +564,12 @@ df -h /srv/sunaba-cdn-cache/data /var/lib/docker
 ```
 
 CDN 起動前に毎回 `findmnt --mountpoint /srv/sunaba-cdn-cache` と `test -d /srv/sunaba-cdn-cache/data` を実行し、失敗したら中止します。別の配置先は `CDN_CACHE_DIR` にマウント配下のディレクトリを指定します。既存の同名 volume がある場合は `docker volume inspect sunaba-prod_cdn-cache --format '{{index .Options "device"}}'` で一致を確認します。再起動時にマウントできなければ下層のディレクトリに bind 元の `data` が存在しないため、Docker の CDN 起動も失敗します。復旧はマウントの確認から再開します。
+
+### キャッシュ領域の撤去
+
+まず画像ルーターと外部 CDN を有効にした API のルーターを旧系に戻し、公開画像の 200 を確認します。`scripts/production-compose stop cdn imgproxy cdn-blob` で専用領域を使うサービスを止め、`findmnt --mountpoint /srv/sunaba-cdn-cache` で対象の ext4 とループデバイスを確認してから `umount /srv/sunaba-cdn-cache` を実行します。アンマウントに失敗した場合は、利用中のコンテナを特定して停止を確認してから再実行します。
+
+開始時に `/srv/backup/sunaba/t24-fstab-before.*` に 0600 で保存した控えと照合し、`/etc/fstab` から今回追加した `/var/lib/sunaba-cdn/cache.ext4 /srv/sunaba-cdn-cache` の 1 行だけを取り除きます。他の変更は保持します。`findmnt --mountpoint /srv/sunaba-cdn-cache` が何も返さず、`losetup -j /var/lib/sunaba-cdn/cache.ext4` で参照が残っていないことを確認してから `unlink /var/lib/sunaba-cdn/cache.ext4` を実行します。通常のルーター切戻しだけなら、専用領域を保持したまま再切替できます。
 
 ### 容量・レート制限
 
