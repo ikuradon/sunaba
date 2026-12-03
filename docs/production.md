@@ -150,3 +150,9 @@ scripts/verify-production --write-test
 作成モードは PDS 管理 API で単回招待コードを発行し、アカウントと「sunaba の動作確認用アカウント」のプロフィールを作り、自己ラベル `!no-unauthenticated` を設定する。アカウント作成後にプロフィール保存だけ失敗した場合は `scripts/verify-production --configure-test-account` で再設定する。
 
 書き込みモードは同じアカウントの投稿、返信、いいね、自己フォローによる通知と、sunaba Ozone のラベル反映を確認する。固定版 AppView は自己返信・自己いいねの通知を抑制するため、通知の検査には自己フォローのレコードに対する通知を使う。終了時は試験ラベルの解除と、その実行で作ったフォロー・いいね・返信・投稿の削除を試みる。停止などで残った場合は `test.sunaba.io` の `verify-` で始まるレコードキーを確認して削除し、Ozone でその試験ラベルを解除する。常設アカウントは保持する。公式側の相手はフォローせず、手動確認も sunaba 内（`ikuradon.id` または sunaba の人）に限定する。オーナーは `ikuradon.id` の UI でも確認する。
+
+### Blob の DNS が切替時点で未修正の場合
+
+`blob.gsn.im` の公開 DNS が MinIO に届かない間だけ、`env/production.env` の `SUNABA_BLOB_HOST_OVERRIDE=149.28.29.200` を設定できます。`scripts/production-compose` が PDS に限り補助 Compose の `extra_hosts` を適用します。接続は既存の `https://blob.gsn.im` と同じ TLS ホスト名を使い、suwako の Traefik を経由します。保全用のコピーと CID 照合を含む切替条件はそのまま適用します。
+
+公開 DNS 修正後、または別の S3 へ移行して接続先を切り替えた後は、同じ変数を空にして `scripts/production-compose up -d --wait --no-deps pds` で PDS を再作成してください。コンテナの `ExtraHosts` から `blob.gsn.im` が消えたことと、同じ実在 CID の読み取りを確認します。S3 接続先・バケット・認証情報は `PDS_BLOBSTORE_S3_*` で設定します。

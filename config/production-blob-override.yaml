@@ -1,0 +1,4 @@
+services:
+  pds:
+    extra_hosts:
+      blob.gsn.im: "149.28.29.200"
