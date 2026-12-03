@@ -1,11 +1,15 @@
+export async function lockDid(trx, did) {
+  await trx.selectNoFrom(eb => eb.fn('pg_advisory_xact_lock', [
+    eb.fn('hashtext', [eb.val(did)]),
+  ]).as('lock')).execute()
+}
+
 // Tap and Jetstream can see different revisions of the same record during
 // backfill. A DID lock also serializes deletes with account events.
 export function orderedIngest(db, receive, source, scope = source === 'jetstream' ? 'counterpart' : undefined) {
   return async (event, { ack }) => {
     const role = await db.transaction().execute(async trx => {
-      await trx.selectNoFrom(eb => eb.fn('pg_advisory_xact_lock', [
-        eb.fn('hashtext', [eb.val(event.did)]),
-      ]).as('lock')).execute()
+      await lockDid(trx, event.did)
       const tracking = await trx.selectFrom('sunaba_tracking').select('role')
         .where('did', '=', event.did).executeTakeFirst()
       if (!tracking || (scope && tracking.role !== scope)) return

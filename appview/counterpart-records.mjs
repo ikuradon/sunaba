@@ -1,0 +1,104 @@
+import { cidForLex } from '@atproto/lex-cbor'
+import { parseCid } from '@atproto/lex-data'
+import { jsonToLex } from '@atproto/lex-json'
+import { WriteOpAction } from '@atproto/repo'
+import { AtUri, isValidRecordKey } from '@atproto/syntax'
+import { identityFetch } from './identity-fetch.mjs'
+import { lockDid } from './ingest-order.mjs'
+
+export const profileCollection = 'app.bsky.actor.profile'
+export const postCollection = 'app.bsky.feed.post'
+export const profileUri = did => `at://${did}/${profileCollection}/self`
+
+export function pdsOrigin(endpoint) {
+  const url = new URL(endpoint)
+  if (url.protocol !== 'https:' || url.username || url.password || url.pathname !== '/' ||
+      url.search || url.hash) throw new Error('Invalid PDS origin')
+  return url.origin
+}
+
+async function boundedJson(response) {
+  const reader = response.body.getReader()
+  const chunks = []
+  let size = 0
+  try {
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      size += value.length
+      if (size > 2 * 1024 * 1024) throw new Error('PDS response exceeds size limit')
+      chunks.push(Buffer.from(value))
+    }
+  } finally {
+    await reader.cancel()
+  }
+  return JSON.parse(Buffer.concat(chunks))
+}
+
+async function recordRequest(origin, method, params, fetchRecord) {
+  const url = new URL('/xrpc/com.atproto.repo.' + method, pdsOrigin(origin))
+  url.search = new URLSearchParams(params).toString()
+  const response = await fetchRecord(url.toString(), {
+    method: 'GET', redirect: 'error', signal: AbortSignal.timeout(8000),
+  })
+  if (!response.ok) {
+    if (method === 'getRecord' && [400, 404].includes(response.status)) {
+      const error = await boundedJson(response)
+      if (error?.error === 'RecordNotFound') return null
+    } else {
+      await response.body?.cancel()
+    }
+    throw new Error('PDS ' + method + ' HTTP ' + response.status)
+  }
+  return boundedJson(response)
+}
+
+async function verifiedRecord(did, collection, row) {
+  const uri = new AtUri(row.uri)
+  if (uri.host !== did || uri.collection !== collection || !isValidRecordKey(uri.rkey) ||
+      uri.toString() !== row.uri || (collection === profileCollection && uri.rkey !== 'self')) {
+    throw new Error('Unexpected PDS record URI')
+  }
+  const value = jsonToLex(row.value, { strict: true })
+  const cid = parseCid(row.cid)
+  if (value?.$type !== collection || !(await cidForLex(value)).equals(cid)) {
+    throw new Error('Unexpected PDS record type or CID')
+  }
+  return { uri, cid, value }
+}
+
+export async function fetchProfile(origin, did, fetchRecord = identityFetch) {
+  const row = await recordRequest(origin, 'getRecord', {
+    repo: did, collection: profileCollection, rkey: 'self',
+  }, fetchRecord)
+  return row === null ? null : verifiedRecord(did, profileCollection, row)
+}
+
+export async function fetchPosts(origin, did, fetchRecord = identityFetch) {
+  const page = await recordRequest(origin, 'listRecords', {
+    repo: did, collection: postCollection, limit: '20', reverse: 'false',
+  }, fetchRecord)
+  if (!Array.isArray(page?.records) || page.records.length > 20) throw new Error('Invalid PDS post page')
+  return Promise.all(page.records.map(row => verifiedRecord(did, postCollection, row)))
+}
+
+export async function insertMissingRecord(db, index, did, record) {
+  const uri = record.uri.toString()
+  const version = await db.selectFrom('sunaba_event_version').select('key')
+    .where('key', '=', [did, record.uri.collection, record.uri.rkey].join('/')).executeTakeFirst()
+  const existing = await db.selectFrom('record').select('uri').where('uri', '=', uri).executeTakeFirst()
+  // A version with no record can be a tombstone from before this deployment.
+  if (version || existing) return false
+  await index.indexRecord(record.uri, record.cid, record.value, WriteOpAction.Create,
+    new Date().toISOString(), { disableNotifs: true })
+  return true
+}
+
+export function withCounterpart(db, did, apply) {
+  return db.transaction().execute(async trx => {
+    await lockDid(trx, did)
+    const tracked = await trx.selectFrom('sunaba_tracking').selectAll()
+      .where('did', '=', did).forShare().executeTakeFirst()
+    if (tracked?.role === 'counterpart') return apply(trx, tracked)
+  })
+}
