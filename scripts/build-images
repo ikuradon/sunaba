@@ -72,7 +72,7 @@ case "$target" in
     checkout indigo https://github.com/bluesky-social/indigo.git "$relay_rev"
     build_tap
     ;;
-  appview)
+  appview|appview-cdn)
     checkout atproto https://github.com/bluesky-social/atproto.git "$app_rev"
     service="$context/atproto/services/sunaba-appview"
     mkdir "$service"
@@ -81,9 +81,14 @@ case "$target" in
     install -m 0644 appview/*.mjs "$context/atproto/sunaba-entrypoints/"
     cp "$context/atproto/services/bsky/api.ts" "$service/"
     patch --batch -d "$context/atproto" -p1 < appview/indexing.patch
-    patch --batch -d "$context/atproto" -p1 < appview/image-presets.patch
+    app_tag="$app_rev"
+    if [[ $target == appview-cdn ]]; then
+      app_tag="$app_rev-cdn"
+    else
+      patch --batch -d "$context/atproto" -p1 < appview/image-presets.patch
+    fi
     python3 scripts/prepare-appview.py "$context/atproto"
-    docker build --target bsky -f "$context/atproto/Dockerfile" -t "sunaba-appview:$app_rev" "$context/atproto"
+    docker build --target bsky -f "$context/atproto/Dockerfile" -t "sunaba-appview:$app_tag" "$context/atproto"
     ;;
   appview-ingest)
     mkdir "$context/entrypoints"
@@ -155,5 +160,5 @@ case "$target" in
       --build-arg "EXPO_PUBLIC_DEFAULT_FEEDS_DID=did:web:feeds.$SUNABA_DOMAIN" \
       "$context/social-app"
     ;;
-  *) echo "usage: $0 [core|tap|appview|appview-ingest|ozone|social-app|staging-ozone DID|staging-social-app DID|production-ozone|production-social-app]" >&2; exit 2 ;;
+  *) echo "usage: $0 [core|tap|appview|appview-cdn|appview-ingest|ozone|social-app|staging-ozone DID|staging-social-app DID|production-ozone|production-social-app]" >&2; exit 2 ;;
 esac

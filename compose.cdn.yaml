@@ -1,0 +1,75 @@
+# Shared service definitions. Each environment supplies ingress labels and AppView hostnames.
+services:
+  cdn:
+    image: nginx:1.30.0-alpine@sha256:0272e4604ed93c1792f03695a033a6e8546840f86e0de20a884bb17d2c924883
+    restart: unless-stopped
+    mem_limit: 128m
+    cpus: 0.50
+    environment:
+      CDN_CACHE_GENERATION: ${CDN_CACHE_GENERATION:-v1}
+      NGINX_ENVSUBST_FILTER: "^CDN_CACHE_GENERATION$"
+    volumes:
+      - ./config/cdn/nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./config/cdn/nginx.conf.template:/etc/nginx/templates/default.conf.template:ro
+      - cdn-cache:/var/cache/nginx
+    networks: [cdn-transform]
+    depends_on:
+      imgproxy: {condition: service_healthy}
+    healthcheck:
+      test: [CMD, wget, -qO-, "http://127.0.0.1:8080/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  imgproxy:
+    image: darthsim/imgproxy:v4.0.26@sha256:f7011ddaba504ef0db94c6c7259568c8b58ae1031405397838afd6be7f079164
+    restart: unless-stopped
+    mem_limit: 1g
+    cpus: 2
+    networks: [cdn-transform, cdn-source]
+    labels:
+      traefik.enable: "false"
+    environment:
+      IMGPROXY_BASE_URL: http://cdn-blob:8081/blob/
+      IMGPROXY_ALLOWED_SOURCES: http://cdn-blob:8081/blob/
+      IMGPROXY_ALLOW_PRIVATE_SOURCE_ADDRESSES: "true"
+      IMGPROXY_ALLOW_LOOPBACK_SOURCE_ADDRESSES: "false"
+      IMGPROXY_MAX_REDIRECTS: "0"
+      IMGPROXY_ONLY_PRESETS: "true"
+      IMGPROXY_PRESETS_PATH: /etc/imgproxy/presets
+      IMGPROXY_WORKERS: "2"
+      IMGPROXY_REQUESTS_QUEUE_SIZE: "16"
+      IMGPROXY_DOWNLOAD_TIMEOUT: "5"
+      IMGPROXY_TIMEOUT: "15"
+      IMGPROXY_MAX_SRC_FILE_SIZE: "8388608"
+      IMGPROXY_MAX_SRC_RESOLUTION: "25"
+      IMGPROXY_MAX_RESULT_DIMENSION: "8192"
+      IMGPROXY_MAX_ANIMATION_FRAMES: "1"
+      IMGPROXY_AUTO_WEBP: "false"
+      IMGPROXY_AUTO_AVIF: "false"
+      IMGPROXY_ENFORCE_WEBP: "false"
+      IMGPROXY_ENFORCE_AVIF: "false"
+      IMGPROXY_STRIP_METADATA: "true"
+    volumes:
+      - ./config/cdn/presets:/etc/imgproxy/presets:ro
+    depends_on:
+      cdn-blob: {condition: service_started}
+    healthcheck:
+      test: [CMD, imgproxy, health]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  cdn-blob:
+    image: node:24.14.0-alpine@sha256:7fddd9ddeae8196abf4a3ef2de34e11f7b1a722119f91f28ddf1e99dcafdf114
+    restart: unless-stopped
+    mem_limit: 128m
+    cpus: 0.50
+    user: node
+    read_only: true
+    networks: [default, cdn-source]
+    labels:
+      traefik.enable: "false"
+    volumes:
+      - ./config/cdn/blob.mjs:/app/blob.mjs:ro
+    command: [node, /app/blob.mjs]

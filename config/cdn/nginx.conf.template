@@ -1,0 +1,106 @@
+proxy_cache_path /var/cache/nginx/images levels=1:2 keys_zone=images:16m
+                 max_size=5g inactive=7d use_temp_path=off;
+
+# Inspect the raw target before using NGINX's decoded URI. Only DID colons
+# may be encoded. The optional query never reaches either upstream.
+map $request_uri $raw_image_path {
+    default 0;
+    "~^/img/[a-z_]+/plain/[A-Za-z0-9._:-]*(?:%3[aA][A-Za-z0-9._:-]*)*/[a-z0-9]+(?:@[a-z]+)?(?:\?.*)?$" 1;
+}
+
+map $uri $image_path {
+    default 0;
+    "~^/img/(?<preset>avatar|avatar_thumbnail|banner|feed_thumbnail|feed_fullsize|download)/plain/(?<did>did:(?:plc:[a-z2-7]{24}|web:[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*(?::[A-Za-z0-9._-]+)*))/(?<cid>bafkrei[a-h][a-z2-7]{50}[aeimquy4])(?:@(?<suffix>webp|jpg|jpeg|png|avif))?$" 1;
+}
+
+map "$preset:$suffix" $format {
+    "~:jpe?g$" jpg;
+    download: jpg;
+    "~:$" webp;
+    default $suffix;
+}
+
+map $preset $disposition {
+    download attachment;
+    default inline;
+}
+
+map $request_method $image_method {
+    default 0;
+    GET 1;
+    HEAD 1;
+}
+
+map $status $image_cache_control {
+    200 "public, max-age=300, s-maxage=1500";
+    default "no-store";
+}
+
+map $upstream_status $skip_cache {
+    200 0;
+    default 1;
+}
+
+map $status $empty_body {
+    default "";
+}
+
+server {
+    listen 8080;
+    server_tokens off;
+    resolver 127.0.0.11 valid=5s ipv6=off;
+    resolver_timeout 2s;
+
+    location = /health { return 204; }
+
+    location / {
+        error_page 400 401 403 405 408 413 414 415 422 429 500 502 503 504 = @bad_image;
+        error_page 404 = @missing_image;
+        if ($raw_image_path = 0) { return 400; }
+        if ($image_path = 0) { return 400; }
+        if ($image_method = 0) { return 400; }
+
+        set $transformer imgproxy:8080;
+        proxy_pass http://$transformer/unsafe/$preset/plain/$did/$cid@$format;
+        proxy_pass_request_headers off;
+        proxy_pass_request_body off;
+        proxy_set_header Content-Length "";
+        proxy_connect_timeout 2s;
+        proxy_read_timeout 18s;
+        proxy_intercept_errors on;
+
+        proxy_cache images;
+        proxy_cache_key "${CDN_CACHE_GENERATION}|$did|$cid|$preset|$format";
+        proxy_cache_valid 200 30m;
+        proxy_cache_lock on;
+        proxy_cache_lock_timeout 18s;
+        proxy_cache_lock_age 18s;
+        proxy_no_cache $skip_cache;
+        proxy_ignore_headers Cache-Control Expires;
+        proxy_hide_header Cache-Control;
+        proxy_hide_header Expires;
+        proxy_hide_header Content-Disposition;
+        proxy_hide_header ETag;
+        proxy_hide_header Last-Modified;
+        proxy_hide_header Vary;
+
+        add_header Cache-Control $image_cache_control always;
+        add_header Content-Disposition '$disposition; filename="$cid.$format"';
+        add_header X-Content-Type-Options nosniff always;
+        add_header X-Cache $upstream_cache_status always;
+    }
+
+    location @bad_image {
+        default_type "";
+        add_header Cache-Control no-store always;
+        add_header X-Content-Type-Options nosniff always;
+        return 400 $empty_body;
+    }
+
+    location @missing_image {
+        default_type "";
+        add_header Cache-Control no-store always;
+        add_header X-Content-Type-Options nosniff always;
+        return 404 $empty_body;
+    }
+}

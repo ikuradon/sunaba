@@ -1,0 +1,23 @@
+services:
+  cdn:
+    ports: ["127.0.0.1::8080"]
+    networks: [default, cdn-transform]
+  cdn-blob:
+    environment:
+      CDN_BLOB_HOST: fixture
+    depends_on: [fixture]
+  fixture:
+    image: node:24.14.0-alpine@sha256:7fddd9ddeae8196abf4a3ef2de34e11f7b1a722119f91f28ddf1e99dcafdf114
+    environment:
+      FIXTURES: /fixtures
+    volumes:
+      - ./tests/cdn-fixture.mjs:/fixture.mjs:ro
+      - ${CDN_TEST_FIXTURES:?}:/fixtures:ro
+    command: [node, /fixture.mjs]
+networks:
+  cdn-transform:
+    internal: true
+  cdn-source:
+    internal: true
+volumes:
+  cdn-cache:

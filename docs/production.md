@@ -365,3 +365,37 @@ scripts/verify-production --write-test
 通常の切替は `SUNABA_BLOB_BACKEND=minio` で行う。オーナーは後続作業で `/srv/compose/sunaba-prod/env/r2.env`（0600）に `SUNABA_R2_BUCKET`、`SUNABA_R2_ENDPOINT`、`SUNABA_R2_ACCESS_KEY_ID`、`SUNABA_R2_SECRET_ACCESS_KEY` を記入する。このファイルを置くだけでは接続先は変わらない。
 
 T17 では既存の `sunaba-blobstore` だけを MinIO からコピーし、全 CID を照合する。承認済みの切替時に `SUNABA_BLOB_BACKEND=r2` とし、`SUNABA_BLOB_HOST_OVERRIDE` を空にして PDS を再作成する。R2 側のリージョンは `auto`。実 CID の取得と新しい接続先での `backup-production` の完走を確認する。versioning または lifecycle が HTTP 501 の場合は非対応と記録し、CID 照合を続ける。他の 5xx は失敗として扱う。戻す場合は移行後の書き込みを保全した上で `SUNABA_BLOB_BACKEND=minio` と MinIO の DNS 上書きを戻す。バケットのコピー、実物の照合、バックアップ変更、実際の切替は T12 で行わない。
+
+## 画像 CDN の切替と切戻し
+
+独立レビューと本番反映の指示を受けてから実施します。構成は `compose.production.yaml` の `cdn` と `cdn-api` profile にあります。既存 API、画像ルーター、イメージ ID を記録し、旧 API を稼働させたまま準備します。新サービスはホストポートを開けません。NGINX だけを Traefik に接続し、imgproxy は内部ネットワーク、blob 検証サービスは AppView の内部ネットワークにも接続します。
+
+1. suwako の空きメモリ、ディスクと Docker のキャッシュ volume を確認します。NGINX のキャッシュ管理プロセスは `max_size=5g` を超えると削除を進めます。書き込み中の一時ファイルを含めたハード上限が必要なため、オーナーが `sunaba-prod_cdn-cache` の配置先に 6 GiB の専用ファイルシステムまたはクォータを用意します。Nginx 128 MiB、imgproxy 1 GiB、blob 検証 128 MiB、並行稼働する API 1 GiB の余力を確保します。
+2. `scripts/production-compose --profile cdn --profile cdn-api --profile cdn-routes config --quiet` と `scripts/production-compose up -d --wait cdn-blob imgproxy cdn` を実行します。 `scripts/production-compose exec -T cdn wget -S -O /dev/null http://127.0.0.1:8080/img/feed_thumbnail/plain/<did>/<cid>` で、既知の画像が 200 になることを確認します。Cloudflare の切替対象キャッシュはこの時点で bypass にしておきます。
+3. `scripts/production-compose up -d cdn-route` で CDN ルーターを有効にします。公開 HTTPS で画像の内容・ヘッダと MISS→HIT を確認します。次に `scripts/production-compose up -d cdn-compat-route` を実行し、旧 `api.sunaba.network/img/` が新 CDN に届くことを確認します。両ルーターは Traefik の既存 backend を参照するため、NGINX はそのまま稼働します。ここまで API 本体は旧レプリカが担当します。
+4. `scripts/production-compose up -d --wait --no-deps api-cdn` で新 API レプリカを立ち上げます。公開 URL、サービス DID、署名鍵、dataplane、bsync は旧 API と共通です。新 API には `BSKY_CDN_URL=https://cdn.sunaba.network/img` を設定済みです。内部から `/xrpc/_health` と既知の投稿応答を確認してから、`scripts/production-compose up -d api-cdn-route` で新 API の優先度の高いルーターを有効にします。公開 XRPC と social-app の表示・保存・OG・favicon を確認します。
+5. 安定するまで旧 API を保持します。旧 API を止める前に、別段階で `scripts/build-images appview-cdn` により画像パッチを省いた別タグを作成・配布します。先に `api-cdn-route` を停止して旧 API に戻し、`CDN_APPVIEW_IMAGE` にそのタグを指定して `api-cdn` を再作成します。内部確認後、`api-cdn-route` を再起動します。image-presets.patch と既定ビルドからの撤去はレビュー後に行い、パッチ済みイメージを切戻し用に保持します。旧 API を停止する段階では、先に新 API の `/blob/` が応答することを確認します。旧 API に接続できなくなった場合、blob 検証サービスは同じ Compose 内の `api-cdn` に接続します。
+
+戻す場合は Cloudflare bypass を維持し、`scripts/production-compose --profile cdn-routes stop api-cdn-route` で API 本体を旧レプリカに戻します。画像の不具合では `scripts/production-compose --profile cdn-routes stop cdn-compat-route cdn-route` で画像ルーターを旧に戻します。両方を戻す場合は API 本体を先に戻します。旧画像実装の形式と `download` の動作が異なるため、公開済みの URL を完全に維持する場合は直前の CDN 設定とイメージを復元します。表現を変更した後は、下記の purge を行います。
+
+既存 Traefik のパス正規化は、連続スラッシュやドットセグメントを NGINX の検査前に取り除きます。切替前にオーナーと、公開 2 経路で元のパスを検査できる ingress 設定を用意します。共有 Traefik 全体の正規化に依存する他サービスへの影響を避けるため、専用 entrypoint で元のパスを維持するか、ingress 前段で raw パスを検査します。実際の公開 URL で不正パスが拒否されることを、キャッシュ有効化前に確認します。
+
+### Cloudflare と takedown
+
+オーナーに `cdn.sunaba.network/img/` と `api.sunaba.network/img/` の GET/HEAD を対象とする Cache Rule を依頼します。パスは大文字小文字を区別し、`@jpeg` 等の接尾辞を含めてキーに保持します。クエリ、Origin のキー設定を変えられないプランでは既定キーを維持します。Origin Cache Control を有効にし、オリジンの `public, max-age=300, s-maxage=1500` とエラーの `no-store` に従います。Edge/Browser TTL の延長、stale 配信、Cache Reserve、Polish と画像形式の自動変換をこのルールで無効にします。NGINX の 30 分と edge の 25 分は独立に満了するので、ブラウザの 5 分を含め最大 1 時間です。運用開始前に両ホストについて 200 の edge MISS→HIT と 400/404 の非保存を確認します。 [Cloudflare Origin Cache Control](https://developers.cloudflare.com/cache/concepts/cache-control/)
+
+1. AppView の takedown を適用し、内部 `/blob/<did>/<cid>` が拒否されることを確認します。オーナーは上記 2 経路を Cloudflare で bypass にします。
+2. `env/production.env` の `CDN_CACHE_GENERATION` を新しい英数字の値に変更します。既存 NGINX の再読み込みには、同じ値を設定した次のコマンドを使います。設定テストと再読み込みが成功してから、NGINX 経由で対象 DID/CID の画像が 404 になることを確認します。旧世代のファイルは NGINX のキャッシュ管理で削除されます。
+
+   ```bash
+   scripts/production-compose exec -T -e CDN_CACHE_GENERATION=v2 cdn sh -ec '
+     envsubst "\$CDN_CACHE_GENERATION" </etc/nginx/templates/default.conf.template >/tmp/cdn-next.conf
+     cp /etc/nginx/conf.d/default.conf /tmp/cdn-prev.conf
+     cp /tmp/cdn-next.conf /etc/nginx/conf.d/default.conf
+     if ! nginx -t || ! nginx -s reload; then
+       cp /tmp/cdn-prev.conf /etc/nginx/conf.d/default.conf
+       exit 1
+     fi
+   '
+   ```
+3. 旧 NGINX worker の終了と Cloudflare bypass を確認したら、オーナーが CDN ホスト全体と API ホストの `/img/` プレフィックスを purge します。プランがプレフィックス purge に対応しない場合は、オーナーが影響範囲を確認した上で対象ホストの purge を行います。クエリ、符号化、接尾辞の全変種を消す必要があります。公開 URL の 404 を確認後にキャッシュを再有効化します。ブラウザに保存された応答は最大 300 秒で期限切れになります。 [Cloudflare キャッシュ無効化](https://developers.cloudflare.com/cache/guides/invalidate-cache/) · [Cloudflare Purge API](https://developers.cloudflare.com/api/resources/cache/methods/purge/)
