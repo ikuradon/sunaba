@@ -12,8 +12,15 @@ init_backup() {
   install -d -m 0700 "$backup_root"
   exec 9>"$backup_root/.lock"
   flock -n 9 || die 'Another backup or rehearsal is running'
-  started=$(date '+%F %T')
-  work=$(mktemp -d "$backup_root/.partial.XXXXXXXX")
+  started=$(date +%s.%N)
+  if [[ ${1:-} = rehearsal ]]; then
+    work=$backup_root/rehearsal-$(date -u +%Y%m%dT%H%M%S.%NZ)
+    mkdir "$work"
+  else
+    find "$backup_root" -mindepth 1 -maxdepth 1 -type d \
+      \( -name '.partial.????????' -o -name '.deleting-*-production' \) -mmin +1440 -exec rm -r -- {} +
+    work=$(mktemp -d "$backup_root/.partial.XXXXXXXX")
+  fi
 }
 
 resources() {
@@ -24,47 +31,46 @@ resources() {
     df -B1 --output=avail "$path" | awk 'NR==2 {exit !($1 >= 100000000000)}' ||
       die "Disk available < 100 GB at $path"
   done
-  oom=$(journalctl -k --since "$started" --grep 'oom-kill|Out of memory|Killed process' --quiet --no-pager || {
-    [[ $? = 1 ]] || return 1
-  })
-  [[ -z $oom ]] || die 'Kernel OOM detected'
+  local project
+  for project in "${backup_projects[@]}"; do
+    oom=$(docker events --since "$started" --until "$(date +%s.%N)" \
+      --filter type=container --filter event=oom --filter "label=com.docker.compose.project=$project" \
+      --format '{{.Actor.ID}}') || die 'Unable to read Docker OOM events'
+    [[ -z $oom ]] || die "Container OOM detected in $project"
+  done
+  oom=$(docker events --since "$started" --until "$(date +%s.%N)" \
+    --filter type=container --filter event=oom --format '{{.Actor.Attributes.name}}' |
+    awk '/^sunaba-rehearsal-/') || die 'Unable to read Docker OOM events'
+  [[ -z $oom ]] || die 'Backup or rehearsal container OOM detected'
 }
 
 snapshot() {
-  local names
-  names=$(docker ps -aq)
-  # Ignore continuously restarting containers and our own temporary resources.
-  # Compare stable state fields rather than relative uptime text.
-  if [[ -n $names ]]; then
-    # shellcheck disable=SC2086
-    docker inspect --format '{{.Name}} {{.Id}} {{.State.Status}} {{.RestartCount}} {{.State.StartedAt}} {{.State.FinishedAt}} {{with index .State "Health"}}{{.Status}}{{end}}' $names |
-      awk '$1 !~ /^\/sunaba-rehearsal-/ && $4<10' | sort
+  local project ids
+  local -a filters=() names=()
+  for project in "${backup_projects[@]}"; do
+    ids=$(docker ps -aq --filter "label=com.docker.compose.project=$project") || return 1
+    if [[ -n $ids ]]; then
+      mapfile -t names <<< "$ids"
+      filters+=("${names[@]}")
+    fi
+  done
+  if ((${#filters[@]})); then
+    docker inspect --format '{{.Name}} {{.Id}} {{.State.Status}} {{.RestartCount}} {{.State.StartedAt}} {{.State.FinishedAt}}' "${filters[@]}" |
+      sort
   fi
 }
 
 checkpoint() {
   resources
-  snapshot > "$work/containers.now"
+  snapshot > "$work/containers.now" || die "Cannot read container state (see $work)"
   cmp -s "$work/containers.before" "$work/containers.now" || die "Container state changed (see $work)"
 }
 
 pds_backup() {
-  local source=$1 db
-  mkdir "$work/pds"
-  for db in "${sql_dbs[@]}"; do
-    python3 - "$source/$db.sqlite" "$work/pds/$db.sqlite" <<'PY'
-import pathlib
-import sqlite3
-import sys
-
-source = pathlib.Path(sys.argv[1]).as_uri() + "?mode=ro"
-with sqlite3.connect(source, uri=True, timeout=10) as live, sqlite3.connect(sys.argv[2]) as copy:
-    live.backup(copy)
-    if copy.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
-        raise SystemExit("SQLite quick_check failed")
-PY
-  done
-  tar -C "$source" -cf "$work/pds/actors.tar" actors
+  local source=$1
+  python3 "$backup_scripts/backup-pds.py" copy "$source" "$work/pds" "$work/pds-blob-references.json"
+  tar -C "$work/pds" -cf "$work/pds/actors.tar" actors
+  rm -r -- "$work/pds/actors"
 }
 
 db_backup() {
@@ -73,7 +79,7 @@ db_backup() {
   mkdir "$work/postgres"
   docker inspect --format '{{.Image}}' "$container" > "$work/postgres/image"
   for db in "$@"; do
-    docker exec "$container" sh -ec 'export PGPASSWORD=${POSTGRES_PASSWORD:-}; exec pg_dump -U "${POSTGRES_USER:-postgres}" -Fc --dbname="$1"' sh "$db" > "$work/postgres/$db.dump"
+    python3 "$backup_scripts/backup-postgres.py" backup "$container" "$db" "$work/postgres/$db"
     docker exec -i "$container" pg_restore --list < "$work/postgres/$db.dump" > "$work/postgres/$db.list"
   done
 }
@@ -84,50 +90,32 @@ save_inspect() {
 
 s3_backup() {
   local pds_inspect=$1 previous=${2:-}
-  local image=${SUNABA_RCLONE_IMAGE:-rclone/rclone:latest} name="sunaba-rehearsal-s3-$$"
-  local -a opts=()
+  local image=${SUNABA_RCLONE_IMAGE:-sha256:7b0a418f54905e51c15f0fd2ba2bfeb887a7ec6a9d95ca611f2c416c76ae4576}
+  [[ $image =~ ^sha256:[a-f0-9]{64}$ ]] || die 'SUNABA_RCLONE_IMAGE must be a local image ID'
+  local name="sunaba-rehearsal-s3-$$" bucket status
+  local -a previous_arg=()
+  if [[ -n $previous ]]; then previous_arg+=("$previous"); fi
   mkdir "$work/s3"
   python3 "$backup_scripts/backup-s3.py" "$pds_inspect" "$work"
-  local bucket status
   for status in "$work/s3-versioning.status" "$work/s3-lifecycle.status"; do
     if [[ $(<"$status") =~ ^5[0-9]{2}$ ]]; then
       die "S3 metadata endpoint failed (see $work)"
     fi
   done
   bucket=$(<"$work/s3-bucket")
-  local -a rclone=(docker run --rm --name "$name" --pull=never --memory=384m --env-file "$work/.s3-rclone-env"
-    --mount "type=bind,src=$work/s3,dst=/backup")
-  if [[ -n $previous ]]; then
-    rclone+=(--mount "type=bind,src=$previous/s3,dst=/previous,readonly")
-    opts+=(--copy-dest /previous)
+  local -a docker_run=(docker run --rm --name "$name" --pull=never --memory=384m
+    --label traefik.enable=false --env-file "$work/.s3-rclone-env")
+  local -a rclone_opts=(--contimeout 10s --timeout 30s --retries 1 --low-level-retries 1)
+  "${docker_run[@]}" "$image" "${rclone_opts[@]}" lsjson --recursive --files-only --hash "pds:$bucket" > "$work/s3-objects.json" 2>> "$work/s3.log"
+  python3 "$backup_scripts/backup-s3-inventory.py" seed "$work" "${previous_arg[@]}"
+  if [[ -s $work/s3-files.txt ]]; then
+    "${docker_run[@]}" --mount "type=bind,src=$work/s3,dst=/backup" \
+      --mount "type=bind,src=$work/s3-files.txt,dst=/inventory,readonly" \
+      "$image" "${rclone_opts[@]}" copy --ignore-existing --transfers 2 --checkers 4 --files-from-raw /inventory \
+      "pds:$bucket" /backup >> "$work/s3.log" 2>&1
   fi
-  "${rclone[@]}" "$image" --contimeout 10s --timeout 30s --retries 1 --low-level-retries 1 size --json "pds:$bucket" > "$work/s3-size.json" 2>> "$work/s3.log"
-  "${rclone[@]}" "$image" lsjson --recursive --files-only "pds:$bucket" > "$work/s3-objects.json" 2>> "$work/s3.log"
-  python3 - "$work" <<'PY'
-import json
-import pathlib
-import shutil
-import sys
-
-work = pathlib.Path(sys.argv[1])
-size = json.loads((work / "s3-size.json").read_text())
-objects = json.loads((work / "s3-objects.json").read_text())
-if (len(objects), sum(item["Size"] for item in objects)) != (size["count"], size["bytes"]):
-    raise SystemExit("S3 inventory changed")
-# Each generation stores a complete copy even when only changes are downloaded.
-if shutil.disk_usage(work).free - size["bytes"] < 100_000_000_000:
-    raise SystemExit("S3 copy would breach the disk floor")
-for item in objects:
-    parts = item["Path"].split("/")
-    if any(part in ("", ".", "..") for part in parts) or any(c in item["Path"] for c in "\0\n\r\t"):
-        raise SystemExit("S3 key cannot be represented as a local file")
-PY
-  "${rclone[@]}" "$image" copy --checksum --transfers 2 --checkers 4 "${opts[@]}" "pds:$bucket" /backup >> "$work/s3.log" 2>&1
-  "${rclone[@]}" "$image" lsjson --recursive --files-only "pds:$bucket" > "$work/s3-objects.after.json" 2>> "$work/s3.log"
-  diff -q <(jq -S 'sort_by(.Path)' "$work/s3-objects.json") <(jq -S 'sort_by(.Path)' "$work/s3-objects.after.json") ||
-    die 'S3 inventory changed while copying'
-  rm "$work/s3-objects.after.json"
-  "${rclone[@]}" "$image" check "pds:$bucket" /backup >> "$work/s3.log" 2>&1
+  "${docker_run[@]}" "$image" "${rclone_opts[@]}" lsjson --recursive --files-only --hash "pds:$bucket" > "$work/s3-objects.after.json" 2>> "$work/s3.log"
+  python3 "$backup_scripts/backup-s3-inventory.py" verify "$work" "$work/pds-blob-references.json"
   rm "$work/.s3-rclone-env"
 }
 
@@ -146,6 +134,8 @@ finish_backup() {
   resources
   snapshot | cmp -s "$work/containers.before" - || die "Container state changed (see $work)"
   [[ ! -e $dest ]] || die "Generation already exists: $dest"
+  sync -f "$work"
   mv -T "$work" "$dest"
+  sync -f "$backup_root"
   printf '%s\n' "$dest"
 }

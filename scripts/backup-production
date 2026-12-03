@@ -3,6 +3,7 @@ backup_scripts=$(cd -- "$(dirname -- "$0")" && pwd)
 source "$backup_scripts/backup-common.sh"
 
 project=sunaba-prod
+backup_projects=("$project")
 deployment=/srv/compose/sunaba-prod
 stamp=$(date -u +%Y%m%dT%H%M%SZ)
 init_backup
@@ -20,6 +21,21 @@ cp -R "$deployment/compose.production.yaml" "$deployment/env" "$work/deployment/
 for entry in .env config; do
   if [[ -e $deployment/$entry ]]; then cp -R "$deployment/$entry" "$work/deployment/"; fi
 done
+compose=(docker compose --project-directory "$deployment" -p "$project" -f "$deployment/compose.production.yaml"
+  --env-file "$deployment/env/production.env" --env-file "$deployment/env/production-core.env"
+  --env-file "$deployment/env/production-ui.env")
+"${compose[@]}" config --format json > "$work/deployment/compose.resolved.json" 2> "$work/deployment/compose.log"
+# Inspect all resolved images and record their immutable local IDs and known registry digests.
+mapfile -t images < <(jq -r '[.services[].image] | unique[]' "$work/deployment/compose.resolved.json")
+(("${#images[@]}")) || die 'No resolved production images'
+for image in "${images[@]}"; do
+  docker image inspect --format '{{json .Id}} {{json .RepoDigests}}' "$image" |
+    jq -sc --arg image "$image" '{reference: $image, id: .[0], repoDigests: .[1]}'
+done > "$work/deployment/resolved-images.jsonl"
+while IFS= read -r container; do
+  docker inspect --format '{{json .Name}} {{json .Config.Image}} {{json .Image}}' "$container" |
+    jq -sc '{container: .[0], reference: .[1], id: .[2]}'
+done < <(docker ps -aq --filter "label=com.docker.compose.project=$project") > "$work/deployment/container-images.jsonl"
 pds_backup "$deployment/data/pds"
 db_backup "$pg" relay tap appview bsync ozone
 checkpoint
@@ -51,5 +67,7 @@ for path in sorted(Path(sys.argv[1]).glob("*-production"), reverse=True):
         dates.add(date)
         weeks.add(week)
     else:
-        shutil.rmtree(path)
+        retired = path.with_name(f".deleting-{path.name}")
+        path.rename(retired)
+        shutil.rmtree(retired)
 PY

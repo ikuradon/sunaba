@@ -8,7 +8,9 @@ case ${1:-} in
   --legacy-local) mode=pre-cutover-local; shift ;;
 esac
 (( $# <= 1 )) || die 'Usage: restore-test-production [--legacy|--legacy-local] [generation]'
-init_backup
+backup_projects=(sunaba-prod)
+if [[ $mode = pre-cutover* ]]; then backup_projects=(sunaba-io sunaba-network); fi
+init_backup rehearsal
 generation=${1:-$(find "$backup_root" -maxdepth 1 -type d -name "*-$mode" | sort | tail -1)}
 [[ $generation = "$backup_root/"* && ${generation#"$backup_root/"} =~ ^[0-9]{8}T[0-9]{6}Z-$mode$ &&
    -d $generation && ! -L $generation ]] || die 'No matching backup generation'
@@ -31,7 +33,9 @@ cleanup() {
   fi
   rm -rf -- "$work/pgdata" "$work/pds-data"
   rm -f -- "$work/"*.env
-  if [[ -s $work/containers.before ]]; then checkpoint; fi
+  if [[ -s $work/containers.before ]] && ! (set -e; checkpoint); then
+    if (( rc == 0 )); then rc=1; fi
+  fi
   printf 'Rehearsal evidence: %s\n' "$work"
   exit "$rc"
 }
@@ -57,11 +61,17 @@ done
 (( i < 60 )) || die 'Rehearsal PostgreSQL did not start'
 
 dbs=(relay tap appview bsync ozone)
-if [[ $mode = pre-cutover* ]]; then dbs=(moderation); fi
+if [[ $mode = pre-cutover* ]]; then dbs=(moderation sync appview bgs carstore search); fi
 for db in "${dbs[@]}"; do
   docker exec "$pg" createdb -U postgres "$db"
   docker exec -i "$pg" pg_restore -U postgres --exit-on-error --no-owner --no-privileges -d "$db" \
     < "$generation/postgres/$db.dump" > "$work/$db.restore.log" 2>&1
+  python3 "$backup_scripts/backup-postgres.py" counts "$pg" "$db" > "$work/$db.counts"
+  if [[ -f $generation/postgres/$db.counts ]]; then
+    cmp -s "$generation/postgres/$db.counts" "$work/$db.counts" || die "Restored row counts differ for $db"
+  elif [[ $mode != pre-cutover-local ]]; then
+    die "Source row counts missing for $db"
+  fi
   printf 'pg_restore %s: OK\n' "$db"
 done
 checkpoint
@@ -120,7 +130,10 @@ pds_rehearse() {
   mkdir "$work/pds-data"
   tar -xf "$generation/pds/actors.tar" -C "$work/pds-data"
   for db in "${sql_dbs[@]}"; do cp "$generation/pds/$db.sqlite" "$work/pds-data/"; done
-  python3 "$backup_scripts/restore-pds-accounts.py" "$work/pds-data" "$work/accounts.json"
+  python3 "$backup_scripts/backup-pds.py" inspect "$work/pds-data" "$work/accounts.json" "$work/$run-blobs.json"
+  if [[ -f $generation/pds-blob-references.json ]]; then
+    cmp -s "$generation/pds-blob-references.json" "$work/$run-blobs.json" || die "Restored actor blob references differ"
+  fi
   docker run -d --name "$pds" "${docker_args[@]}" --memory=1g --env-file "$work/pds.env" \
     -e PDS_DATA_DIRECTORY=/data -e PDS_BLOBSTORE_DISK_LOCATION=/data/blobs \
     -e PDS_CRAWLERS= -e PDS_SPACES_MIGRATION=disabled -e PDS_DID_PLC_URL=http://127.0.0.1:3100 \
@@ -141,6 +154,6 @@ if [[ $mode = pre-cutover* ]]; then
   cmp -s "$work/saved-api.json" "$work/next-api.json" || die 'Repo or blob API summary changed on the new PDS'
 fi
 if [[ $mode != pre-cutover-local ]]; then
-  python3 "$backup_scripts/restore-blob-check.py" "$generation/s3" "$work/saved-api.json"
+  python3 "$backup_scripts/backup-s3-inventory.py" verify "$generation" "$work/saved-blobs.json"
 fi
 checkpoint

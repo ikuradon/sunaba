@@ -6,11 +6,17 @@ io=/srv/compose/sunaba-io
 network=/srv/compose/sunaba-network
 pds=sunaba-io-pds-1
 pg=sunaba-network-database-1
+backup_projects=(sunaba-io sunaba-network)
+local_only=false
+if [[ ${1:-} = --local-only ]]; then local_only=true; shift; fi
+(( $# == 0 )) || die "Usage: backup-legacy [--local-only]"
 stamp=$(date -u +%Y%m%dT%H%M%SZ)
 
 source_state() {
   find "$io" "$network" -maxdepth 1 -name compose.yaml -print0
-  find "$io/env" "$network/env" "$network/config" "$io/data/pds" -type f ! -name '*.sqlite-shm' -print0
+  find "$io/env" "$network/env" "$network/config" -type f -print0
+  if [[ -d $io/config ]]; then find "$io/config" -type f -print0; fi
+  find "$io/data/pds/actors" -type f -name key -print0
 }
 
 init_backup
@@ -25,14 +31,29 @@ for project in "$io" "$network"; do
 done
 
 mkdir "$work/inspect" "$work/repos"
-docker ps -a --format '{{.Names}}' | awk '/^sunaba-(io|network)-/' > "$work/legacy-containers"
+for project in "${backup_projects[@]}"; do
+  docker ps -a --filter "label=com.docker.compose.project=$project" --format '{{.Names}}'
+done > "$work/legacy-containers"
+[[ -s $work/legacy-containers ]] || die 'No legacy containers found'
 while IFS= read -r container; do
   save_inspect "$container" "$work/inspect/$container.json"
 done < "$work/legacy-containers"
-jq -rs 'map(.[0] | {name: .Name, id: .Image, reference: .Config.Image, service: .Config.Labels["com.docker.compose.service"]})' \
+alpine=$(docker image inspect --format '{{.Id}}' alpine:latest)
+jq -rs --arg alpine "$alpine" 'map(.[0] | {name: .Name, id: .Image, reference: .Config.Image, service: .Config.Labels["com.docker.compose.service"]})
+  + [{name: null, id: $alpine, reference: "alpine:latest", service: null}]' \
   "$work"/inspect/*.json > "$work/images.json"
+jq -e 'group_by(.reference) | all(map(.id) | unique | length == 1)' "$work/images.json" >/dev/null ||
+  die 'One legacy image reference points to multiple saved IDs'
 mapfile -t images < <(jq -r 'map(.id) | unique[]' "$work/images.json")
 (("${#images[@]}")) || die 'No legacy images'
+for image in "${images[@]}"; do
+  docker image inspect --format '{{json .Id}} {{json .RepoDigests}}' "$image" |
+    jq -sc '{id: .[0], repoDigests: .[1]}'
+done > "$work/resolved-images.jsonl"
+for project in "${backup_projects[@]}"; do
+  bash "$backup_scripts/backup-legacy-compose" "$project" "$work/$project" "$work/images.json"
+done
+checkpoint
 docker image save "${images[@]}" > "$work/images.tar"
 tar -xOf "$work/images.tar" manifest.json > "$work/images-manifest.json"
 python3 - "$work" <<'PY'
@@ -66,7 +87,13 @@ for repo in "$network"/repos/*; do
 done
 checkpoint
 
-s3_backup "$work/inspect/$pds.json"
+suffix=pre-cutover
+if "$local_only"; then
+  suffix=pre-cutover-local
+else
+  previous=$(find "$backup_root" -maxdepth 1 -type d -name '*-pre-cutover' | sort | tail -1)
+  s3_backup "$work/inspect/$pds.json" "$previous"
+fi
 source_state | sort -z | xargs -0 sha256sum > "$work/legacy-sources.after"
 cmp -s "$work/legacy-sources.before" "$work/legacy-sources.after" || die "Legacy source files changed (see $work)"
-finish_backup "$backup_root/$stamp-pre-cutover"
+finish_backup "$backup_root/$stamp-$suffix"

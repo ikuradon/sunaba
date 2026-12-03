@@ -1,10 +1,10 @@
 # suwako のバックアップと復元
 
-切替前の完全な旧世代は `/srv/backup/sunaba/<UTC>-pre-cutover/`、定期世代は `<UTC>-production/` に置く。ディレクトリは 0700、ファイルは 0600。全 inspect、DB dump、env、鍵、オブジェクト一覧、ハッシュは suwako 上に置く。世代内の `FILES.tsv` でサイズ、`SHA256SUMS` で内容を確認する。`.partial.*` は失敗時の調査用で、`*-pre-cutover-local` は S3 を含まない調査用の世代。
+`/srv/backup/sunaba` に UTC 時刻付きの `*-pre-cutover` と `*-production` を置く。ディレクトリは 0700、ファイルは 0600。inspect、DB dump、env、鍵、解決済み Compose、イメージ一覧、S3 一覧は suwako 内に保管する。`FILES.tsv` はファイルサイズ、`SHA256SUMS` は内容の検査用。不完全な作業ディレクトリ `.partial.*` と整理途中の `.deleting-*` は成功世代として選ばない。次回のバックアップ時に 24 時間を超えたものを掃除する。復元試験はログを `rehearsal-<UTC>` に残す。
 
-## 手動実行
+## 手動実行と保全範囲
 
-suwako で root として実行する。Bash、Python 3（SQLite 対応）、jq、GNU coreutils、Docker が必要。S3 読み取りにはローカルにある `rclone/rclone:latest` を利用する。運用時に監査済みのイメージ ID を `SUNABA_RCLONE_IMAGE` に指定できる。スクリプトは自動 pull しない。
+suwako で root として実行する。Bash、Python 3（SQLite 対応）、jq、GNU coreutils、Docker が必要。S3 の取得には suwako にある固定 rclone イメージ ID を使う。運用時に変更する場合は取得・監査済みのローカル ID を `SUNABA_RCLONE_IMAGE=sha256:…` に指定する。
 
 ```bash
 scripts/backup-legacy
@@ -13,61 +13,111 @@ scripts/backup-production
 scripts/restore-test-production
 ```
 
-切替直前に旧バックアップと復元試験を繰り返す。旧イメージは起動中または作成済みのコンテナが参照する ID で保存し、tar の manifest と構成・レイヤーを照合する。Postgres は DB ごとの custom dump と `pg_dumpall`、PDS は WAL を含めてオンライン SQLite バックアップした 3 DB と actors の tar を保管する。稼働中の actors・複数 DB・S3 は単一時点のトランザクションを共有しない。最終世代の採取時刻と対象への書き込みを切替担当と調整する。
+切替直前は書き込み停止のタイミングを担当間で合わせ、旧バックアップと復元試験を繰り返す。`backup-legacy --local-only` は S3 障害時にローカル部分を保全する調査用モードで、完全世代の代わりにはならない。調査世代は `restore-test-production --legacy-local` で指定できる。
 
-新構成は Compose project `sunaba-prod`、配置先 `/srv/compose/sunaba-prod`、サービス `pds` と `postgres`、PDS のホスト bind は `data/pds`。DB は relay、tap、appview、bsync、ozone。PDS の稼働設定から S3 の接続先を取得し、上書きや削除を S3 に送らず、前世代にある一致済みオブジェクトはローカルからコピーする。比較可能なハッシュがない場合には rclone のサイズ照合が適用される。成功した世代には現行オブジェクトが揃い、過去のオブジェクト版は含まれない。失敗した世代は自動選択や削除の対象外になる。
+- 旧構成では参照されている全イメージと `alpine:latest` を ID で保存し、tar manifest・構成 ID・レイヤー参照を確認する。旧 bigsky・bsky の data tar は稼働時の補助データで、時点整合性は保証しない。旧 repos は status、diff、stash 一覧を保管する。
+- PDS は 3 DB と各 actor の `store.sqlite` をオンライン SQLite バックアップし、すべて quick_check する。actor の鍵、各 repo の CID・rev と root commit、永続 blob 参照を検査する。取得中の書き込みで account と actor の rev がずれた場合は失敗し、落ち着いてから再取得する。複数 DB と S3 の時点は独立している。
+- Postgres は DB ごとの custom dump と同じエクスポート済みスナップショットからテーブル行数を記録する。旧構成は `pg_dumpall` も保存する。
+- S3 は最初の一覧にあるキーだけを取得し、そのキーの消失・変更を検出する。後から追加されたキーは次回の世代に入る。各 actor が参照する blob のキーが揃い、各 raw CID を SHA256 で再計算できた場合にだけ世代を確定する。件数または容量が前回から 20% 超減った場合は警告する。旧オブジェクト版は保全対象外。
+- 一致するオブジェクトは検証後に前世代からハードリンクし、追加・変更分を取得する。世代は内容を更新せず、復元や整理も元ファイルへ書き込まない。複数世代が同じ inode を共有するので、共通ディスクの破損は複数世代に影響し得る。
+- 新構成の project は `sunaba-prod`、配置は `/srv/compose/sunaba-prod`、サービスは `pds` と `postgres`。PDS は `./data/pds` の bind と S3、DB は relay、tap、appview、bsync、ozone。Compose 解決には稼働時と同じ順で `production.env`、`production-core.env`、`production-ui.env` を使う。各 DB と設定を保管し、relay の `/events` は PDS から再構築する。再構築後に下流 cursor が新しいイベント列と整合するよう、購読再開時に確認する。コンテナイメージ本体の保管は旧構成が対象で、新構成は参照・ローカル ID・利用可能な registry digest を記録する。
 
-新世代は直近のバックアップ日 14 日分と ISO 週 8 週分を保持する。日次と週次に同じ世代が該当する場合は共用する。旧世代は手動管理。新世代は S3 の現在サイズを各世代で消費するため、世代数は実測サイズとディスクの余力に合わせる。空き 100 GB とメモリ 40 GiB を作業の前後で確認する。カーネル OOM、既存コンテナの状態変化、保全中の旧 PDS の永続ファイル突合不一致は失敗として扱う。
+新世代は直近のバックアップ日 14 日分と ISO 週 8 週分を保持する。両方に該当する世代は共用する。旧世代とリハーサル証拠は手動管理。作業前後でディスク空き 100 GB、利用可能メモリ 40 GiB、対象 sunaba project のコンテナ状態と Docker OOM イベントを確認する。旧構成では compose、env、config、actor の鍵の SHA も照合する。確定前にファイルシステムを同期し、同じ保管先内で改名して公開する。
 
-`config/sunaba-backup.service` と `.timer` は切替後用の雛形。配置先とイメージを確定し、初回の手動バックアップ・隔離復元を通してから、承認を得て対象ホストの systemd に登録する。
+## timer の設置
+
+切替後、手動バックアップと復元が成功してから suwako で設置する。レビュー済みの Git checkout から root がスクリプトを配置する。`/usr/local/libexec/sunaba-backup` とその親は root 所有で、他のユーザーに書き込みを許可しない。
+
+```bash
+install -d -o root -g root -m 0755 /usr/local/libexec/sunaba-backup
+install -o root -g root -m 0755 \
+  scripts/backup-production scripts/restore-test-production scripts/backup-legacy scripts/backup-legacy-compose \
+  /usr/local/libexec/sunaba-backup/
+install -o root -g root -m 0644 \
+  scripts/backup-common.sh scripts/backup-pds.py scripts/backup-postgres.py \
+  scripts/backup-s3.py scripts/backup-s3-inventory.py scripts/restore-pds-api.mjs \
+  /usr/local/libexec/sunaba-backup/
+install -o root -g root -m 0644 config/sunaba-backup.{service,timer} \
+  config/sunaba-backup-failed.service /etc/systemd/system/
+systemctl daemon-reload
+systemctl enable --now sunaba-backup.timer
+systemctl list-timers sunaba-backup.timer
+```
+
+実行は毎日 18:15 UTC（翌日 03:15 JST）から 20 分以内。失敗すると `OnFailure` が journal にエラーを記録する。運用監視でこのイベントを拾い、`journalctl -u sunaba-backup.service` と最新成功世代を確認する。隔離復元は切替後の初回と、その後週 1 回を目安に手動で実施する。
 
 ## 復元試験
 
-`scripts/restore-test-production` は世代のハッシュを検証し、専用の internal ネットワーク上で DB dump を空の Postgres へ戻す。PDS はコピーしたデータで起動し、レポジトリ情報、CAR、blob の参照を読む。旧世代では新 Ozone の起動時マイグレーションとヘルス、旧新両 PDS での読み出しも確認する。外部 crawler と spaces migration を無効にし、S3 のオブジェクトを取得せず世代中の blob の CID を再計算する。DB、PDS、ネットワークは終了時に撤去し、検査ログを保管先に残す。
+`restore-test-production` は世代の SHA256 を照合し、バインド先を専用 internal ネットワーク上の使い捨てコンテナに戻す。空の Postgres に全対象 DB を復元し、スナップショット時の行数と比較する。PDS は actor ストアも検査し、describeRepo、CAR、blob 参照を確かめる。外向きの crawler・spaces migration・PLC 通信は閉じる。S3 のバックアップはすべての永続参照と raw CID を再検証する。
 
-### 2026-12-03 のリハーサル
-
-`20261203T071630Z-pre-cutover-local` に 11 イメージと 13 コンテナの inspect、旧 Postgres の 6 DB、PDS と設定を保全した。SHA256 一覧の 68 ファイルを照合した。旧 moderation を戻した新 Ozone はマイグレーション後に healthy となり、既存 8 テーブルの行数はすべて一致した。旧版・新版 PDS ともに 2 アカウントの CAR は 274,783 B と 724 B で、blob 参照はそれぞれ 15 件と 0 件だった。
-
-S3 は suwako から HTTP 503 を返した。オブジェクト一覧とコピー、バージョニング・ライフサイクルの判定、実データの CID 照合は保留。再実行して完全な旧世代と CID 照合を得るまで切替前の保全は未完了。新本番のバックアップと復元試験は稼働後に行う。
+2026-12-03 の旧構成試験で、専用 project 名を使った両 Compose の `config` と、全 6 DB の隔離復元および行数照合、Ozone のマイグレーション、旧・新 PDS の 2 repo 取得を確認した。旧構成を公開起動する `compose up`、イメージの実 load・再タグ付け、S3 実データのコピーと CID 照合、本番サービスへの復旧は未試験。S3 は HTTP 503 のため、完全な切替前世代の確定は復旧後に行う。
 
 ## 実際の復旧
 
-復元先は、退避済みの稼働データとは別の場所を選ぶ。公開開始前に鍵と DB の組が一致し、停止中または切替中の新しい書き込みの扱いを確認する。
-
-1. **PDS**。検証済みの世代から `pds/{account,sequencer,did_cache}.sqlite` を空のデータディレクトリにコピーし、`tar -xf "$generation/pds/actors.tar" -C "$restored_pds"` で actors を展開する。旧 data はディレクトリごと退避し、SQLite の旧 WAL/SHM が新しいコピーに混ざらないようにする。UID、GID、キー・DB ファイルの権限を実行ユーザーと照合してから bind を切り替える。
-2. **Postgres**。対象イメージと同じメジャー版で空 DB を作る。新構成はサービス DB に対応するログインロールを env から復元する。`docker exec -i "$restored_pg" pg_restore -U postgres --exit-on-error --no-owner -d "$db" < "$generation/postgres/$db.dump"` のように DB ごとに復元する。旧構成では `all.sql` に role・権限・DB 定義も含まれる。新規クラスタに一括適用する場合は、初期 superuser 名と role の重複を先に確認する。Ozone の旧 DB を新イメージに開かせる前にマイグレーション前世代を確保する。
-3. **S3**。まず対象バケットの現在のオブジェクトと同じキーを比較し、保全世代の CID を検査する。欠損を補う場合は書き込み用の別資格情報を用意し、承認後に private な復元先に対して `rclone copy --immutable /path/to/generation/s3 recovery:bucket` を行い、`rclone check --one-way` で照合する。復旧先で期待するキーが取得できることを確認してから PDS の設定を切り替える。
-4. **鍵・env**。旧世代は `sunaba-io/env/` と `sunaba-network/env/`、新世代は `deployment/env/` と、存在する場合は `deployment/.env`。ファイル名と参照先を Compose と照合し、権限を 0600 にして同じ DID の鍵を戻す。PLC の公開履歴はファイル復元と独立して照合する。
-
-### 旧イメージと Compose の復旧順
-
-以下は復旧用で、リハーサルでは tar manifest の確認までを実施する。保存されたコンテナのサービス名とイメージ ID から各 project の override を作る。退避済みのデータを復旧先に置き、外部ネットワークとルートの切替手順は [deployment.md](deployment.md) に従う。
+復旧は影響範囲と停止中の書き込みを確認し、稼働データを退避してから空の復元先に行う。この例は root の Bash で実行する。日付とパスを選択した復元先に合わせる。
 
 ```bash
-cd "$generation"
-sha256sum --quiet -c SHA256SUMS
-docker image load -i images.tar
+set -euo pipefail
+umask 077
+generation=/srv/backup/sunaba/YYYYMMDDTHHMMSSZ-pre-cutover
+restore_root=/srv/backup/sunaba/rollback-work
+restored_pds=$restore_root/sunaba-io/data/pds
+restored_pg=sunaba-network-database-1
+(cd "$generation" && sha256sum --quiet -c SHA256SUMS)
+install -d -m 0700 "$restored_pds"
+cp -R "$generation"/{sunaba-io,sunaba-network} "$restore_root/"
+cp "$generation"/pds/{account,sequencer,did_cache}.sqlite "$restored_pds/"
+tar -xf "$generation/pds/actors.tar" -C "$restored_pds"
+python3 /usr/local/libexec/sunaba-backup/backup-s3-inventory.py verify \
+  "$generation" "$generation/pds-blob-references.json"
+```
+
+1. **PDS と鍵**。旧 data はディレクトリ単位で退避し、空のデータパスに復旧する。古い WAL/SHM が混ざらないようにし、UID・GID とキー・DB ファイルの権限を実行ユーザーに合わせる。旧 env は各 project の `env/`、新構成は `deployment/env/` と存在する場合は `deployment/.env` を戻す。Ozone の署名鍵、PDS の JWT・PLC rotation key と対象 DID を照合する。PLC の公開履歴はファイル復元とは独立して確認する。
+2. **S3**。既存オブジェクトとの一致と不足を確認する。復旧先を新規バケットにする場合は承認済みの書き込み用資格情報で `rclone copy --immutable "$generation/s3" recovery:bucket` を行い、`rclone check --one-way "$generation/s3" recovery:bucket` で照合する。復旧先が読めることを確認してから PDS の接続設定を切り替える。
+3. **Postgres**。対象と同じメジャー版を使う。新規クラスタに `all.sql` を適用する場合は、初期 superuser 名・role・DB の重複を先に調整する。custom dump を使う場合は各 DB を空で作って `pg_restore` を行う。Ozone の旧 DB に新イメージを繋ぐ前に移行前世代を確保する。新構成の DB 名は relay、tap、appview、bsync、ozone に読み替える。
+
+### 旧イメージと Compose を戻す
+
+以下は旧本番を停止し、競合する公開ルートを切り替えた後の復旧手順。上記の変数を用いる。保存時に両 project の構成を一時名で解決済みだが、実際の load、再タグ付け、公開起動は未試験。build context の旧 repos は不要で、保存したイメージを使う。
+
+```bash
+docker image load -i "$generation/images.tar"
+# タグ変更の前に生存コンテナへの影響を確認する。ID・digest 参照のサービスは override の ID を使う。
+while IFS=$'\t' read -r id reference; do
+  if [[ $reference != *@* && ! $reference =~ ^(sha256:)?[a-f0-9]{12,64}$ ]]; then
+    docker tag "$id" "$reference"
+  fi
+done < <(jq -r '.[] | [.id,.reference] | @tsv' "$generation/images.json" | sort -u)
+
 for project in sunaba-io sunaba-network; do
-  jq --arg project "$project" '
-    {services: (map(select(.name | startswith("/" + $project + "-")))
-      | map({key: .service, value: {image: .id, pull_policy: "never"}})
-      | from_entries)}
-  ' images.json > "$restore_root/$project/images.override.json"
-  cd "$restore_root/$project"
-  docker compose -p "$project" -f compose.yaml -f images.override.json config --quiet
-  cd "$generation"
+  (cd "$restore_root/$project" &&
+    docker compose -p "sunaba-rehearsal-$project" -f compose.yaml -f images.override.json config --quiet)
 done
-# 空 DB の復元と PDS の bind 切替の後、承認したサービス名を指定して順次起動
 cd "$restore_root/sunaba-network"
 docker compose -p sunaba-network -f compose.yaml -f images.override.json up -d --no-build --pull never database
-# DB 復元後に他のサービスを同じオプションで指定する
+# pg_isready の後、空の復旧先クラスタへ。構成に合わせてスーパーユーザーを確認する。
+pg_user=$(docker exec "$restored_pg" sh -c 'printf "%s" "${POSTGRES_USER:-postgres}"')
+for db in moderation sync appview bgs carstore search; do
+  exists=$(docker exec "$restored_pg" psql -XAt -v ON_ERROR_STOP=1 -U "$pg_user" -d postgres \
+    -c "SELECT count(*) FROM pg_database WHERE datname = '$db'")
+  if [[ $exists = 0 ]]; then
+    docker exec "$restored_pg" createdb -U "$pg_user" "$db"
+  fi
+  # 旧 init.sql で先に作成済みの DB も、空であることを検査する。
+  tables=$(docker exec "$restored_pg" psql -XAt -v ON_ERROR_STOP=1 -U "$pg_user" -d "$db" \
+    -c "SELECT count(*) FROM pg_tables WHERE schemaname NOT IN ('pg_catalog','information_schema')")
+  test "$tables" = 0
+  docker exec -i "$restored_pg" pg_restore -U "$pg_user" --exit-on-error --no-owner -d "$db" \
+    < "$generation/postgres/$db.dump"
+done
+# bigsky/bsky の格納先を復旧する場合は legacy-network-data.tar を空の data に展開する。
+# database 以外は承認済みのサービス名を指定し、同じ --no-build --pull never で起動する。
 cd "$restore_root/sunaba-io"
 docker compose -p sunaba-io -f compose.yaml -f images.override.json up -d --no-build --pull never pds
 ```
 
-旧 bigsky と bsky の data は `legacy-network-data.tar`。旧 repos の控えは Git status、差分、stash 一覧。作成済みイメージの復旧には保存済みの ID を使う。
+公開ルート切替は [deployment.md](deployment.md) に従う。
 
 ## 同じディスクのリスク
 
-バックアップと本番データが同じファイルシステムにあるため、物理障害・ホスト侵害・ディスク枯渇で双方を失い得る。候補は suwako 上の専用ディスクへの世代コピーと、その後に別障害ドメインで blob を保管する案。現時点の持ち出し制約の下では、鍵・env と本番データは suwako に保管する。別ホストへの保管は対象データと鍵の扱いについてオーナー判断を得てから設計する。
+バックアップと本番データが同じファイルシステムにあるため、物理障害・ホスト侵害・枯渇で双方を失い得る。候補は suwako 上の専用ディスクへの世代コピーと、別障害ドメインでの blob 保管。鍵・env と本番データを扱う範囲は現状 suwako 内とし、別ホストへ保管する案はオーナー判断を得てから進める。
