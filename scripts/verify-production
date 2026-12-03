@@ -1,0 +1,71 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+case ${1:-} in
+  --write-test|--create-test-account|--configure-test-account)
+    case "$1" in
+      --write-test) mode=verify ;;
+      --create-test-account) mode=create-account ;;
+      --configure-test-account) mode=configure-account ;;
+    esac
+    [[ $# == 1 ]]
+    secrets=/srv/compose/sunaba-prod/env/test-account.json
+    [[ $(stat -c '%a' "$secrets") == 600 ]]
+    exec scripts/production-compose run --rm -T --no-deps --user 0:0 \
+      -v "$secrets:/run/sunaba-test-account.json:ro" ops node production-test-account.mjs "$mode"
+    ;;
+  --*) printf '%s\n' 'Unknown mode' >&2; exit 2 ;;
+esac
+did=did:plc:hjhlwomi2kwyrss5w5i5l7xq
+actor=${1:-did:plc:fwetqlbl2shpywa6yuge3prw}
+get() { curl --fail --silent --show-error --max-time 15 "$@"; }
+for origin in https://sunaba.io https://api.sunaba.network https://mod.sunaba.network https://relay.sunaba.network; do
+  get "$origin/xrpc/_health" >/dev/null
+done
+for origin in https://sunaba.network https://embed.sunaba.network; do
+  get "$origin/_health" >/dev/null
+done
+get https://api.sunaba.network/.well-known/did.json | jq -e '
+  .id == "did:web:api.sunaba.network" and any(.service[];
+    (.id | endswith("#bsky_appview")) and .serviceEndpoint == "https://api.sunaba.network")' >/dev/null
+public_key=$(get "https://plc.directory/$did" | jq -er --arg did "$did" '
+  select(.id == $did and any(.service[];
+    .id == "#atproto_labeler" and .serviceEndpoint == "https://mod.sunaba.network")) |
+  .verificationMethod[] | select(.id == ($did + "#atproto_label")) | "did:key:" + .publicKeyMultibase')
+get https://mod.sunaba.network/.well-known/ozone-metadata.json |
+  jq -e --arg did "$did" --arg key "$public_key" '
+    .did == $did and .url == "https://mod.sunaba.network" and .publicKey == $key' >/dev/null
+cursor=''
+while true; do
+  args=()
+  if [[ -n $cursor ]]; then args=(--data-urlencode "cursor=$cursor"); fi
+  page=$(get -G https://relay.sunaba.network/xrpc/com.atproto.sync.listHosts "${args[@]}")
+  if jq -e 'any(.hosts[]; .hostname == "sunaba.io" and .status == "active")' >/dev/null <<<"$page"; then break; fi
+  next=$(jq -er '.cursor // empty' <<<"$page")
+  [[ $next != "$cursor" ]]
+  cursor=$next
+done
+profile=$(get -G https://api.sunaba.network/xrpc/app.bsky.actor.getProfile \
+  --data-urlencode "actor=$actor" -H "atproto-accept-labelers: $did")
+jq -e --arg did "$did" '.did and all(.labels[]?; .src == $did)' >/dev/null <<<"$profile"
+avatar=$(jq -r '.avatar // empty' <<<"$profile")
+case "$avatar" in
+  https://api.sunaba.network/img/*|https://cdn.sunaba.network/img/*)
+    image_path=/img/${avatar#*/img/}
+    get --head "https://cdn.sunaba.network$image_path" | tr -d '\r' | grep -i '^content-type: image/' >/dev/null
+    ;;
+esac
+label_subject=${2:-$(scripts/production-compose exec -T postgres psql -XAtq -U postgres -d appview \
+  -c "SELECT uri FROM label WHERE src = '$did' ORDER BY cts DESC LIMIT 1")}
+test -n "$label_subject"
+get -G https://api.sunaba.network/xrpc/com.atproto.label.queryLabels \
+  --data-urlencode "uriPatterns=$label_subject" --data-urlencode "sources=$did" |
+  jq -e --arg did "$did" '(.labels | length) > 0 and all(.labels[]; .src == $did)' >/dev/null
+scripts/production-compose exec -T jetstream node -e '
+  fetch("http://127.0.0.1:3000/health").then(async r => {
+    const status = await r.json()
+    console.log(JSON.stringify(status))
+    if (!r.ok || status.state !== "connected" || status.overflow) process.exitCode = 1
+  })
+'
+printf '%s\n' 'Production read checks passed'

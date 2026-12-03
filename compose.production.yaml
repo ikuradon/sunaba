@@ -1,0 +1,381 @@
+name: sunaba-prod
+
+x-appview: &appview
+  image: ${PRODUCTION_APPVIEW_IMAGE:?load env/production-core.env}
+  pull_policy: never
+x-bsky-env: &bsky-env
+  DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD:?run scripts/init-production}@postgres/appview
+  BSKY_PORT: "3000"
+  BSKY_SERVER_DID: did:web:api.sunaba.network
+  BSKY_PUBLIC_URL: https://api.sunaba.network
+  BSKY_DID_PLC_URL: https://plc.directory
+  BSKY_DATAPLANE_URLS: http://dataplane:3000
+  BSKY_DATAPLANE_HTTP_VERSION: "1.1"
+  BSKY_BSYNC_URL: http://bsync:3000
+  BSKY_BSYNC_HTTP_VERSION: "1.1"
+  BSKY_BSYNC_API_KEY: ${BSYNC_API_KEY:?}
+  BSKY_SERVICE_SIGNING_KEY: ${BSKY_SERVICE_SIGNING_KEY:?}
+  BSKY_ADMIN_PASSWORDS: ${BSKY_ADMIN_PASSWORDS:?}
+  BSKY_DISABLE_SSRF_PROTECTION: "false"
+  BSKY_LABELS_FROM_ISSUER_DIDS: did:plc:hjhlwomi2kwyrss5w5i5l7xq
+  MOD_SERVICE_DID: did:plc:hjhlwomi2kwyrss5w5i5l7xq
+x-node-health: &node-health
+  test: [CMD, node, -e, "fetch('http://127.0.0.1:3000/xrpc/_health').then(r=>{if(!r.ok)process.exitCode=1})"]
+  interval: 5s
+  timeout: 4s
+  retries: 20
+
+services:
+  postgres:
+    mem_limit: 2g
+    image: ${PRODUCTION_POSTGRES_IMAGE:?load env/production-core.env}
+    pull_policy: never
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?}
+    volumes:
+      - postgres:/var/lib/postgresql/data
+      - ./config/createdb-staging.sh:/docker-entrypoint-initdb.d/createdb.sh:ro
+    healthcheck:
+      test: [CMD, pg_isready, -h, 127.0.0.1, -U, postgres]
+      interval: 5s
+      timeout: 4s
+      retries: 20
+  pds:
+    networks:
+      default:
+        gw_priority: 1
+        aliases: [pds]
+      ingress: {}
+    labels:
+      traefik.enable: "${SUNABA_PUBLIC:-false}"
+      traefik.docker.network: traefik_network
+      traefik.http.services.sunaba-prod-pds.loadbalancer.server.port: "3000"
+      traefik.http.routers.sunaba-prod-pds.rule: "Host(`sunaba.io`)"
+      traefik.http.routers.sunaba-prod-pds.entrypoints: "websecure"
+      traefik.http.routers.sunaba-prod-pds.service: "sunaba-prod-pds"
+      traefik.http.routers.sunaba-prod-pds.tls.certresolver: "resolver"
+      traefik.http.routers.sunaba-prod-pds.tls.domains[0].main: "sunaba.io"
+      traefik.http.routers.sunaba-prod-pds.tls.domains[0].sans: "*.sunaba.io"
+      traefik.http.routers.sunaba-prod-pds-handles.rule: "HostRegexp(`^[a-z0-9-]+[.]sunaba[.]io$`)"
+      traefik.http.routers.sunaba-prod-pds-handles.entrypoints: "websecure"
+      traefik.http.routers.sunaba-prod-pds-handles.service: "sunaba-prod-pds"
+      traefik.http.routers.sunaba-prod-pds-handles.tls.certresolver: "resolver"
+      traefik.http.routers.sunaba-prod-pds-handles.tls.domains[0].main: "sunaba.io"
+      traefik.http.routers.sunaba-prod-pds-handles.tls.domains[0].sans: "*.sunaba.io"
+    mem_limit: 1g
+    image: ${PRODUCTION_PDS_IMAGE:?load env/production-core.env}
+    user: "1000:1000"
+    pull_policy: never
+    environment:
+      PDS_HOSTNAME: sunaba.io
+      PDS_DATA_DIRECTORY: /data
+      PDS_BLOBSTORE_S3_BUCKET: ${PDS_BLOBSTORE_S3_BUCKET:?}
+      PDS_BLOBSTORE_S3_REGION: ${PDS_BLOBSTORE_S3_REGION:?}
+      PDS_BLOBSTORE_S3_ENDPOINT: ${PDS_BLOBSTORE_S3_ENDPOINT:?}
+      PDS_BLOBSTORE_S3_ACCESS_KEY_ID: ${PDS_BLOBSTORE_S3_ACCESS_KEY_ID:?}
+      PDS_BLOBSTORE_S3_SECRET_ACCESS_KEY: ${PDS_BLOBSTORE_S3_SECRET_ACCESS_KEY:?}
+      PDS_EMAIL_SMTP_URL: ${PDS_EMAIL_SMTP_URL:?}
+      PDS_EMAIL_FROM_ADDRESS: ${PDS_EMAIL_FROM_ADDRESS:?}
+      PDS_INVITE_REQUIRED: ${PDS_INVITE_REQUIRED:?}
+      PDS_INVITE_INTERVAL: ${PDS_INVITE_INTERVAL:?}
+      PDS_SERVICE_HANDLE_DOMAINS: .sunaba.io
+      PDS_DID_PLC_URL: https://plc.directory
+      PDS_BSKY_APP_VIEW_URL: https://api.bsky.app
+      PDS_BSKY_APP_VIEW_DID: did:web:api.bsky.app
+      PDS_MOD_SERVICE_URL: https://mod.sunaba.network
+      PDS_MOD_SERVICE_DID: did:plc:hjhlwomi2kwyrss5w5i5l7xq
+      PDS_REPORT_SERVICE_URL: https://mod.sunaba.network
+      PDS_REPORT_SERVICE_DID: did:plc:hjhlwomi2kwyrss5w5i5l7xq
+      PDS_CRAWLERS: https://bsky.network,https://relay.sunaba.network
+      PDS_JWT_SECRET: ${PDS_JWT_SECRET:?}
+      PDS_ADMIN_PASSWORD: ${PDS_ADMIN_PASSWORD:?}
+      PDS_PLC_ROTATION_KEY_K256_PRIVATE_KEY_HEX: ${PDS_PLC_ROTATION_KEY:?}
+    volumes:
+      - type: bind
+        source: ./data/pds
+        target: /data
+        bind:
+          create_host_path: false
+    healthcheck: *node-health
+  relay:
+    networks:
+      default:
+        gw_priority: 1
+        aliases: [relay]
+      ingress: {}
+    labels:
+      traefik.enable: "${SUNABA_PUBLIC:-false}"
+      traefik.docker.network: traefik_network
+      traefik.http.services.sunaba-prod-relay.loadbalancer.server.port: "2470"
+      traefik.http.routers.sunaba-prod-relay.rule: "Host(`relay.sunaba.network`) && (Path(`/xrpc/_health`) || Path(`/xrpc/com.atproto.sync.subscribeRepos`) || Path(`/xrpc/com.atproto.sync.listRepos`) || Path(`/xrpc/com.atproto.sync.listHosts`))"
+      traefik.http.routers.sunaba-prod-relay.entrypoints: "websecure"
+      traefik.http.routers.sunaba-prod-relay.service: "sunaba-prod-relay"
+      traefik.http.routers.sunaba-prod-relay.tls.certresolver: "resolver"
+      traefik.http.routers.sunaba-prod-relay.tls.domains[0].main: "sunaba.network"
+      traefik.http.routers.sunaba-prod-relay.tls.domains[0].sans: "*.sunaba.network"
+    mem_limit: 2g
+    image: ${PRODUCTION_RELAY_IMAGE:?load env/production-core.env}
+    pull_policy: never
+    depends_on:
+      postgres: {condition: service_healthy}
+    environment:
+      RELAY_DISABLE_REQUEST_CRAWL: "true"
+      RELAY_TRUSTED_DOMAINS: sunaba.io
+      RELAY_PLC_HOST: https://plc.directory
+      RELAY_ADMIN_PASSWORD: ${RELAY_ADMIN_PASSWORD:?}
+      RELAY_PERSIST_DIR: /events
+      DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD:?}@postgres/relay?sslmode=disable
+    volumes:
+      - relay:/events
+      - type: bind
+        source: /etc/ssl/certs/ca-certificates.crt
+        target: /etc/ssl/certs/ca-certificates.crt
+        read_only: true
+        bind:
+          create_host_path: false
+    healthcheck:
+      test: [CMD, wget, -qO-, "http://127.0.0.1:2470/xrpc/_health"]
+      interval: 5s
+      timeout: 4s
+      retries: 20
+  tap:
+    mem_limit: 2g
+    image: ${PRODUCTION_TAP_IMAGE:?load env/production-core.env}
+    pull_policy: never
+    depends_on:
+      relay: {condition: service_healthy}
+    environment:
+      TAP_DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD:?}@postgres/tap?sslmode=disable
+      TAP_PLC_URL: https://plc.directory
+      TAP_RELAY_URL: http://relay:2470
+      TAP_FULL_NETWORK: "true"
+      TAP_ADMIN_PASSWORD: ${TAP_ADMIN_PASSWORD:?}
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - >-
+          wget -qO- --header="Authorization: Basic $$(printf %s "admin:$$TAP_ADMIN_PASSWORD" | base64 | tr -d "\n")"
+          http://127.0.0.1:2480/health
+      interval: 5s
+      timeout: 4s
+      retries: 20
+  bsync:
+    mem_limit: 512m
+    image: ${PRODUCTION_BSYNC_IMAGE:?load env/production-core.env}
+    pull_policy: never
+    depends_on:
+      postgres: {condition: service_healthy}
+    environment:
+      BSYNC_DB_POSTGRES_URL: postgres://postgres:${POSTGRES_PASSWORD:?}@postgres/bsync
+      BSYNC_DB_MIGRATE: "true"
+      BSYNC_API_KEYS: ${BSYNC_API_KEY}
+    healthcheck:
+      <<: *node-health
+      test: [CMD, node, -e, "fetch('http://127.0.0.1:3000/_health').then(r=>{if(!r.ok)process.exitCode=1})"]
+  dataplane:
+    mem_limit: 1g
+    <<: *appview
+    command: [node, dataplane.mjs]
+    depends_on:
+      bsync: {condition: service_healthy}
+    environment: *bsky-env
+    healthcheck:
+      <<: *node-health
+      test: [CMD, node, health-dataplane.mjs]
+  api:
+    networks:
+      default:
+        gw_priority: 1
+      ingress: {}
+    labels:
+      traefik.enable: "${SUNABA_PUBLIC:-false}"
+      traefik.docker.network: traefik_network
+      traefik.http.services.sunaba-prod-api.loadbalancer.server.port: "3000"
+      traefik.http.routers.sunaba-prod-api.rule: "Host(`api.sunaba.network`)"
+      traefik.http.routers.sunaba-prod-api.entrypoints: "websecure"
+      traefik.http.routers.sunaba-prod-api.service: "sunaba-prod-api"
+      traefik.http.routers.sunaba-prod-api.tls.certresolver: "resolver"
+      traefik.http.routers.sunaba-prod-api.tls.domains[0].main: "sunaba.network"
+      traefik.http.routers.sunaba-prod-api.tls.domains[0].sans: "*.sunaba.network"
+      traefik.http.routers.sunaba-prod-cdn.rule: "Host(`cdn.sunaba.network`) && PathPrefix(`/img/`)"
+      traefik.http.routers.sunaba-prod-cdn.entrypoints: "websecure"
+      traefik.http.routers.sunaba-prod-cdn.service: "sunaba-prod-api"
+      traefik.http.routers.sunaba-prod-cdn.tls.certresolver: "resolver"
+      traefik.http.routers.sunaba-prod-cdn.tls.domains[0].main: "sunaba.network"
+      traefik.http.routers.sunaba-prod-cdn.tls.domains[0].sans: "*.sunaba.network"
+    mem_limit: 1g
+    <<: *appview
+    command: [node, api.mjs]
+    depends_on:
+      dataplane: {condition: service_healthy}
+    environment: *bsky-env
+    healthcheck: *node-health
+  ingest:
+    mem_limit: 512m
+    <<: *appview
+    command: [node, ingest.mjs]
+    depends_on:
+      dataplane: {condition: service_healthy}
+      tap: {condition: service_healthy}
+    restart: on-failure
+    environment:
+      <<: *bsky-env
+      TAP_URL: http://tap:2480
+      SUNABA_INLINE_AGGREGATES: "true"
+      TAP_ADMIN_PASSWORD: ${TAP_ADMIN_PASSWORD}
+      SUNABA_RELAY_ADMIN_URL: http://relay:2470
+      SUNABA_TAP_DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD:?}@postgres/tap
+      RELAY_ADMIN_PASSWORD: ${RELAY_ADMIN_PASSWORD:?}
+      SUNABA_MEMBERSHIP_INTERVAL_SECONDS: ${SUNABA_MEMBERSHIP_INTERVAL_SECONDS:-600}
+      SUNABA_RELATION_GRACE_SECONDS: ${SUNABA_RELATION_GRACE_SECONDS:-604800}
+    healthcheck:
+      <<: *node-health
+      test: [CMD, node, -e, "fetch('http://127.0.0.1:3000/health').then(r=>{if(!r.ok)process.exitCode=1})"]
+  jetstream:
+    mem_limit: 256m
+    <<: *appview
+    command: [node, jetstream.mjs]
+    restart: on-failure
+    depends_on:
+      ingest: {condition: service_healthy}
+    environment:
+      <<: *bsky-env
+      SUNABA_JETSTREAM_URLS: "${SUNABA_JETSTREAM_URLS:-wss://jetstream2.us-east.bsky.network/subscribe,wss://jetstream1.us-west.bsky.network/subscribe}"
+    healthcheck:
+      <<: *node-health
+      test: [CMD, node, -e, "fetch('http://127.0.0.1:3000/health').then(r=>{if(!r.ok)process.exitCode=1})"]
+  ozone:
+    networks:
+      default:
+        gw_priority: 1
+      ingress: {}
+    labels:
+      traefik.enable: "${SUNABA_PUBLIC:-false}"
+      traefik.docker.network: traefik_network
+      traefik.http.services.sunaba-prod-ozone.loadbalancer.server.port: "3000"
+      traefik.http.routers.sunaba-prod-mod-api.rule: "Host(`mod.sunaba.network`) && (PathPrefix(`/xrpc/`) || Path(`/.well-known/ozone-metadata.json`))"
+      traefik.http.routers.sunaba-prod-mod-api.entrypoints: "websecure"
+      traefik.http.routers.sunaba-prod-mod-api.service: "sunaba-prod-ozone"
+      traefik.http.routers.sunaba-prod-mod-api.tls.certresolver: "resolver"
+      traefik.http.routers.sunaba-prod-mod-api.tls.domains[0].main: "sunaba.network"
+      traefik.http.routers.sunaba-prod-mod-api.tls.domains[0].sans: "*.sunaba.network"
+      traefik.http.routers.sunaba-prod-mod-api.priority: "100"
+    mem_limit: 1g
+    image: ${PRODUCTION_OZONE_IMAGE:?load env/production-core.env}
+    pull_policy: never
+    depends_on:
+      api: {condition: service_healthy}
+    environment:
+      OZONE_PORT: "3000"
+      OZONE_PUBLIC_URL: https://mod.sunaba.network
+      OZONE_SERVER_DID: did:plc:hjhlwomi2kwyrss5w5i5l7xq
+      OZONE_ADMIN_DIDS: ${OZONE_ADMIN_DIDS:?}
+      OZONE_ADMIN_PASSWORD: ${OZONE_ADMIN_PASSWORD:?}
+      OZONE_SIGNING_KEY_HEX: ${OZONE_SIGNING_KEY_HEX:?}
+      OZONE_DID_PLC_URL: https://plc.directory
+      OZONE_APPVIEW_URL: https://api.sunaba.network
+      OZONE_PDS_URL: https://sunaba.io
+      OZONE_PDS_DID: did:web:sunaba.io
+      OZONE_APPVIEW_DID: did:web:api.sunaba.network
+      OZONE_DB_POSTGRES_URL: postgres://postgres:${POSTGRES_PASSWORD:?}@postgres/ozone
+      OZONE_DB_MIGRATE: "1"
+    healthcheck: *node-health
+  labels:
+    mem_limit: 512m
+    <<: *appview
+    command: [node, labels.mjs]
+    depends_on:
+      ozone: {condition: service_healthy}
+    restart: on-failure
+    environment:
+      <<: *bsky-env
+      OZONE_URL: http://ozone:3000
+      OZONE_DID: did:plc:hjhlwomi2kwyrss5w5i5l7xq
+    healthcheck:
+      <<: *node-health
+      test: [CMD, node, -e, "fetch('http://127.0.0.1:3000/health').then(r=>{if(!r.ok)process.exitCode=1})"]
+  ozone-ui:
+    networks:
+      default:
+        gw_priority: 1
+      ingress: {}
+    labels:
+      traefik.enable: "${SUNABA_PUBLIC:-false}"
+      traefik.docker.network: traefik_network
+      traefik.http.services.sunaba-prod-ozone-ui.loadbalancer.server.port: "3000"
+      traefik.http.routers.sunaba-prod-mod-ui.rule: "Host(`mod.sunaba.network`)"
+      traefik.http.routers.sunaba-prod-mod-ui.entrypoints: "websecure"
+      traefik.http.routers.sunaba-prod-mod-ui.service: "sunaba-prod-ozone-ui"
+      traefik.http.routers.sunaba-prod-mod-ui.tls.certresolver: "resolver"
+      traefik.http.routers.sunaba-prod-mod-ui.tls.domains[0].main: "sunaba.network"
+      traefik.http.routers.sunaba-prod-mod-ui.tls.domains[0].sans: "*.sunaba.network"
+      traefik.http.routers.sunaba-prod-mod-ui.priority: "10"
+    mem_limit: 512m
+    image: ${PRODUCTION_OZONE_UI_IMAGE:?load env/production-ui.env}
+    pull_policy: never
+    environment:
+      OZONE_PUBLIC_URL: https://mod.sunaba.network
+      NEXT_PUBLIC_OZONE_PUBLIC_URL: https://mod.sunaba.network
+      NEXT_PUBLIC_OZONE_SERVICE_DID: did:plc:hjhlwomi2kwyrss5w5i5l7xq
+    healthcheck:
+      <<: *node-health
+      test: [CMD, node, -e, "fetch('http://127.0.0.1:3000/oauth-client.json').then(r=>{if(!r.ok)process.exitCode=1})"]
+  social-app:
+    networks:
+      default:
+        gw_priority: 1
+      ingress: {}
+    labels:
+      traefik.enable: "${SUNABA_PUBLIC:-false}"
+      traefik.docker.network: traefik_network
+      traefik.http.services.sunaba-prod-social-app.loadbalancer.server.port: "8100"
+      traefik.http.routers.sunaba-prod-app.rule: "Host(`sunaba.network`) || Host(`embed.sunaba.network`)"
+      traefik.http.routers.sunaba-prod-app.entrypoints: "websecure"
+      traefik.http.routers.sunaba-prod-app.service: "sunaba-prod-social-app"
+      traefik.http.routers.sunaba-prod-app.tls.certresolver: "resolver"
+      traefik.http.routers.sunaba-prod-app.tls.domains[0].main: "sunaba.network"
+      traefik.http.routers.sunaba-prod-app.tls.domains[0].sans: "*.sunaba.network"
+    mem_limit: 512m
+    image: ${PRODUCTION_SOCIAL_APP_IMAGE:?load env/production-ui.env}
+    pull_policy: never
+    environment:
+      ATP_APPVIEW_HOST: https://api.sunaba.network
+      APP_ORIGIN: https://sunaba.network
+      EMBED_ORIGIN: https://embed.sunaba.network
+      BSKY_CANONICAL_INSTANCE: "false"
+    healthcheck:
+      test:
+        - CMD
+        - bash
+        - -ec
+        - >-
+          exec 3<>/dev/tcp/127.0.0.1/8100;
+          printf 'GET /_health HTTP/1.0\r\n\r\n' >&3;
+          read -r -u 3 version status rest;
+          [[ "$$status" == 200 ]]
+      interval: 5s
+      timeout: 4s
+      retries: 20
+  ops:
+    mem_limit: 768m
+    <<: *appview
+    profiles: [ops]
+    command: [sleep, infinity]
+    environment:
+      <<: *bsky-env
+      PDS_ADMIN_PASSWORD: ${PDS_ADMIN_PASSWORD:?}
+      OZONE_ADMIN_PASSWORD: ${OZONE_ADMIN_PASSWORD:?}
+      RELAY_ADMIN_PASSWORD: ${RELAY_ADMIN_PASSWORD:?}
+      OZONE_SIGNING_KEY_HEX: ${OZONE_SIGNING_KEY_HEX:?}
+
+networks:
+  default:
+    driver: bridge
+  ingress:
+    external: true
+    name: traefik_network
+
+volumes:
+  postgres:
+  relay:

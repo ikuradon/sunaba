@@ -175,7 +175,7 @@ services:
     environment:
       TAP_DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD:?}@postgres/tap?sslmode=disable
       TAP_PLC_URL: https://plc.staging.sunaba.network
-      TAP_RELAY_URL: https://relay.staging.sunaba.network
+      TAP_RELAY_URL: http://relay:2470
       TAP_FULL_NETWORK: "true"
       TAP_ADMIN_PASSWORD: ${TAP_ADMIN_PASSWORD:?}
     healthcheck:
@@ -247,6 +247,24 @@ services:
       TAP_URL: http://tap:2480
       SUNABA_INLINE_AGGREGATES: "true"
       TAP_ADMIN_PASSWORD: ${TAP_ADMIN_PASSWORD}
+      SUNABA_RELAY_ADMIN_URL: http://relay:2470
+      SUNABA_TAP_DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD:?}@postgres/tap
+      RELAY_ADMIN_PASSWORD: ${RELAY_ADMIN_PASSWORD:?}
+      SUNABA_MEMBERSHIP_INTERVAL_SECONDS: ${SUNABA_MEMBERSHIP_INTERVAL_SECONDS:-600}
+      SUNABA_RELATION_GRACE_SECONDS: ${SUNABA_RELATION_GRACE_SECONDS:-604800}
+    healthcheck:
+      <<: *node-health
+      test: [CMD, node, -e, "fetch('http://127.0.0.1:3000/health').then(r=>{if(!r.ok)process.exitCode=1})"]
+  jetstream:
+    mem_limit: 256m
+    <<: *appview
+    command: [node, jetstream.mjs]
+    restart: on-failure
+    depends_on:
+      ingest: {condition: service_healthy}
+    environment:
+      <<: *bsky-env
+      SUNABA_JETSTREAM_URLS: "${SUNABA_JETSTREAM_URLS:-}"
     healthcheck:
       <<: *node-health
       test: [CMD, node, -e, "fetch('http://127.0.0.1:3000/health').then(r=>{if(!r.ok)process.exitCode=1})"]

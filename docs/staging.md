@@ -71,7 +71,7 @@ TXT 不一致で更新できない場合は、staging の 2 ルーターに関�
 
 ## デプロイ
 
-1. murasa でレビュー済みの revision を checkout します。コアは local と同じ digest の配布イメージおよび同じ固定ソースで作られた PLC・relay・AppView を使います。手元にない配布イメージは `scripts/staging-images` 記載の digest を `docker pull` し、手元にない自前イメージは `scripts/build-images core` で作ります。Compose は転送した staging 専用タグを使います。`prepare` は linux/amd64 の順序付き `RootFS.Layers` の SHA-256 をタグと一緒に記録し、`verify` がロード後の値と照合します。照合に失敗した場合は起動を保留します。
+1. murasa でレビュー済みの revision を checkout します。コアは local と同じ digest の配布イメージおよび同じ固定ソースで作られた PLC・relay・AppView を使います。手元にない配布イメージは `scripts/staging-images` 記載の digest を `docker pull` し、手元にないベースイメージは `scripts/build-images core` で作ります。続けて `scripts/build-images appview-ingest` で取り込みワーカーを追加します。Compose は転送した staging 専用タグを使います。`prepare` は linux/amd64 の順序付き `RootFS.Layers` の SHA-256 をタグと一緒に記録し、`verify` がロード後の値と照合します。照合に失敗した場合は起動を保留します。
 
    ```bash
    set -euo pipefail
@@ -149,3 +149,16 @@ rm -rf -- /srv/compose/sunaba-staging
 ```
 
 起動前と同じ一覧で既存コンテナ、ネットワーク、volume と `traefik_network` のメンバーを照合し、既存サービスの管理者が指定するヘルスチェックを確認します。共有 Traefik の ACME ストアは共有サービスの管理対象です。DNS を廃止する場合は、上表の 3 レコードのみをオーナーに削除依頼します。
+
+
+## 普段は停止する
+
+使用時だけ起動し、検証が終わったらデータとイメージを保持したまま停止します。
+
+```bash
+cd /srv/compose/sunaba-staging
+scripts/staging-compose --profile moderation --profile ozone-ui --profile social-app up -d --wait
+scripts/staging-compose --profile '*' down
+```
+
+staging も本番と同じ membership、Tap、Jetstream 取り込みを使います。既定は Jetstream URL が空なので外部ストリームへ接続しません。A5 はまず、staging PLC で解決できる 2 台目の PDS と staging DID のテスト用 Jetstream を使って確認できます。2 台目の PDS は、未登録時に相手側、登録後にメンバー側として使います。URL は staging env の `SUNABA_JETSTREAM_URLS` に指定します。実在する公式側 DID の検証が必要なら、まず staging PLC の 404 に限り公式 PLC を GET する読み取り専用の解決経路を別途評価します。staging PDS のアカウント作成・更新先は専用 PLC を維持し、Tap と AppView の双方が同じ DID を解決することを確認します。

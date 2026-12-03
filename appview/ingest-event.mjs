@@ -20,17 +20,32 @@ function subjectDid(uri) {
   return uri.slice(5).split('/', 1)[0]
 }
 
-export function relatedDids(event) {
-  const { record, collection, did } = event
+export function relationTargets({ record, collection, did }) {
   const targets = []
-  if (collection === 'app.bsky.graph.follow') targets.push(record.subject)
-  if (collection === 'app.bsky.feed.like') targets.push(subjectDid(record.subject?.uri))
-  if (collection === 'app.bsky.feed.post') {
-    targets.push(subjectDid(record.reply?.parent?.uri), subjectDid(record.reply?.root?.uri))
-    const quote = record.embed?.record
-    targets.push(subjectDid(quote?.uri ?? quote?.record?.uri))
+  const add = (target, reason) => {
+    if (typeof target === 'string' && isValidDid(target) && target !== did &&
+        !targets.some(edge => edge.target === target && edge.reason === reason)) {
+      targets.push({ target, reason })
+    }
   }
-  return [...new Set(targets.filter(target => typeof target === 'string' && isValidDid(target) && target !== did))]
+  if (collection === 'app.bsky.graph.follow') add(record.subject, 'follow')
+  if (collection === 'app.bsky.feed.like') add(subjectDid(record.subject?.uri), 'like')
+  if (collection === 'app.bsky.feed.post') {
+    add(subjectDid(record.reply?.parent?.uri), 'reply')
+    add(subjectDid(record.reply?.root?.uri), 'reply')
+    const quote = record.embed?.record
+    add(subjectDid(quote?.uri ?? quote?.record?.uri), 'quote')
+    for (const facet of Array.isArray(record.facets) ? record.facets : []) {
+      for (const feature of Array.isArray(facet?.features) ? facet.features : []) {
+        if (feature?.$type === 'app.bsky.richtext.facet#mention') add(feature.did, 'mention')
+      }
+    }
+  }
+  return targets
+}
+
+export function relatedDids(event) {
+  return [...new Set(relationTargets(event).map(edge => edge.target))]
 }
 
 class RejectedTapEvent extends Error {}
@@ -137,11 +152,14 @@ export function handleTapEvent({ db, subscription, addRepos, logger = console })
         if (event.status === 'deleted') {
           await index.deleteActor(event.did)
         } else {
-          if (!activeStatuses.has(event.status) || event.isActive !== (event.status === 'active')) {
+          if (event.status === undefined) {
+            await index.indexHandle(event.did, timestamp, true)
+          } else if (!activeStatuses.has(event.status) || event.isActive !== (event.status === 'active')) {
             throw new RejectedTapEvent('Unrecognized account status or active flag: ' + event.status)
+          } else {
+            await index.indexHandle(event.did, timestamp, true)
+            await index.updateActorStatus(event.did, event.isActive, event.status)
           }
-          await index.indexHandle(event.did, timestamp, true)
-          await index.updateActorStatus(event.did, event.isActive, event.status)
         }
       } else if (event.action === 'delete') {
         await index.deleteRecord(uri)
@@ -168,7 +186,7 @@ export function handleTapEvent({ db, subscription, addRepos, logger = console })
             throw cause
           }
         }
-        const dids = relatedDids(event)
+        const dids = addRepos ? relatedDids(event) : []
         if (dids.length) {
           void Promise.resolve().then(() => addRepos(dids))
             .catch(error => logger.warn('Tap repos/add failed', error.message))

@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+exec docker compose -p sunaba-prod -f compose.production.yaml \
+  --env-file env/production.env --env-file env/production-core.env --env-file env/production-ui.env "$@"
