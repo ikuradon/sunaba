@@ -512,7 +512,7 @@ scripts/verify-production --write-test
 
 1. `/usr/local/libexec/sunaba-backup/backup-production` で MinIO の blob を含む完全世代を採取し、日次保持の整理で消えない場所に保全する。後で戻せるように `env/production.env` も root 専用で退避する。
 2. `scripts/migrate-production-blobs probe` で R2 の空バケットに一時オブジェクトを書き込み、読み取り、削除する。`scripts/migrate-production-blobs copy-verify` で MinIO の `sunaba-blobstore` をコピーし、全キー・サイズと PDS が参照する raw CID を照合する。MinIO へは `blob.gsn.im:149.28.29.200` の名前解決上書きを使用し TLS を検証する。
-3. 本番ディレクトリで `scripts/cutover-production-blobs "$generation/pds-blob-references.json"` を実行する。`generation` は手順 1 で保全・照合した MinIO 完全世代の絶対パス。スクリプトは実行版の SHA-256 を表示し、定期バックアップと同じロックを取り、元の env とコンテナ状態を退避する。PDS を停止して差分コピー・CID 照合を行い、`SUNABA_BLOB_BACKEND=r2` に変更して `SUNABA_BLOB_HOST_OVERRIDE` を除き、PDS のみ再作成する。
+3. 本番ディレクトリで `scripts/cutover-production-blobs "$generation/pds-blob-references.json"` を実行する。`generation` は手順 1 で保全・照合した MinIO 完全世代の絶対パス。スクリプトは実行版の SHA-256 を表示し、定期バックアップと同じロックを取り、元の env とコンテナ状態を退避する。対象 PDS 以外のコンテナは ID・状態・health を比較する。PDS を停止して差分コピー・CID 照合を行い、`SUNABA_BLOB_BACKEND=r2` に変更して `SUNABA_BLOB_HOST_OVERRIDE` を除き、PDS のみ再作成する。
 4. 既存・新規の `getBlob` と AppView の `avatar`、`avatar_thumbnail`、`feed_thumbnail` を確認する。専用の `sunaba-test.sunaba.io` で画像付き投稿の作成・表示・削除を確認する。新しい接続先で完全バックアップと隔離復元を実行する。
 
 MinIO のバケットは切替後も保持する。削除時期はオーナーが判断する。
@@ -521,9 +521,12 @@ MinIO のバケットは切替後も保持する。削除時期はオーナー�
 
 #### 運用開始後の切り戻し
 
-1. R2 の完全バックアップを取得する。`/srv/compose/sunaba-prod` で `scripts/production-compose stop sunaba-prod-pds` を実行し、`scripts/migrate-production-blobs rollback-plan` で宛先・PDS 停止・新規キー数を確認する。
+切り戻しは定期バックアップの時間帯（03:15–03:35 JST が目安。実際の予定は `systemctl list-timers sunaba-backup.timer` で確認）を避ける。切替スクリプトの内部から呼ばれる `rollback-check` は切替側でバックアップと同じロックを保持している。
+
+1. PDS 停止中に定期バックアップが重なるとバックアップが失敗する。先に `systemctl stop sunaba-backup.timer` を実行して次回の起動を止める。既に `sunaba-backup.service` が実行中なら完了を待つ。稼働中の R2 で手動の完全バックアップを取得し、切り戻しが終わるまで別の手動バックアップや復元試験を開始しない。`/srv/compose/sunaba-prod` で `scripts/production-compose stop sunaba-prod-pds` を実行し、`scripts/migrate-production-blobs rollback-plan` で宛先・PDS 停止・新規キー数を確認する。
 2. オーナーが MinIO への書き戻しを承認したら、表示された件数を `COUNT` に入れ、`scripts/migrate-production-blobs rollback-copy-verify sunaba-blobstore "$COUNT"` を実行する。停止・バケット名・件数を再確認し、MinIO に存在しないキーだけを書き込む。全 R2 キーのサイズと MinIO 側の PDS 参照 CID を照合する。失敗した場合は R2 設定を維持し、PDS を R2 で再開して差分を調べる。
 3. 照合後、`env/production.env` の `SUNABA_BLOB_BACKEND=minio` と `SUNABA_BLOB_HOST_OVERRIDE=149.28.29.200` を戻す。T17 切替前の env は `/srv/backup/sunaba/t17/production.env.minio` にあり、以後の切替スクリプトも出力先に退避する。その後、上記の `up` で PDS を再作成し、切替前と R2 運用中の CID を `getBlob` で確認する。次の完全バックアップで読み取り元も確認する。
+4. 成否にかかわらず、PDS の稼働を確認してから `systemctl start sunaba-backup.timer` で定期バックアップを再開し、`systemctl list-timers sunaba-backup.timer` で次回実行を確認する。
 
 `/srv/backup/sunaba/.blob-migration.*` と `.blob-cutover.*` のログ・一覧・env 退避は root 専用で日次の保持整理対象外。切り戻し期間は保管し、不要になったものは手動で整理する。
 

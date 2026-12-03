@@ -4,6 +4,7 @@ from contextlib import closing
 import hashlib
 import json
 from pathlib import Path
+import re
 import runpy
 import sqlite3
 import ssl
@@ -27,6 +28,32 @@ class BackupIntegrityTest(unittest.TestCase):
         return subprocess.run(
             [sys.executable, SCRIPTS / script, *args], capture_output=True, text=True,
         )
+
+    def test_rollback_key_list_accepts_blob_keys_and_rejects_unsafe_paths(self):
+        script = (SCRIPTS / "migrate-production-blobs").read_text()
+        match = re.search(r"""jq -r '([^']+)' "\$work/new-keys\.json" """, script)
+        self.assertIsNotNone(match, "Rollback key validation must guard the rclone file list")
+
+        valid = [
+            "blocks/did:plc:fwetqlbl2shpywa6yuge3prw/bafkreifnxt2aepelhecjtrgnrncdngurx4ycmhktovo7rcfuuitrhdlmhm",
+            "blocks/did:web:actor0.example/bafkreifnxt2aepelhecjtrgnrncdngurx4ycmhktovo7rcfuuitrhdlmhm",
+        ]
+
+        def validate(keys):
+            return subprocess.run(
+                ["jq", "-r", match[1]], input=json.dumps(keys), capture_output=True, text=True,
+            )
+
+        result = validate(valid)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines(), valid)
+
+        for key in ("blocks/a\0b", "blocks/a\nb", "blocks/a\tb", "blocks/a\x1fb", "blocks/../b", "/blocks/b"):
+            with self.subTest(key=key):
+                result = validate([key])
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.stdout, "")
+                self.assertIn("Invalid S3 key", result.stderr)
 
     def actor_fixture(self):
         source = self.root / "source"

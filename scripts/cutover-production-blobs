@@ -16,8 +16,8 @@ svc=sunaba-prod-pds
 container=sunaba-prod-sunaba-prod-pds-1
 stamp() { date -u '+%Y-%m-%dT%H:%M:%S.%NZ'; }
 snapshot() {
-  docker inspect --format '{{.Name}} {{.Id}} {{.State.Status}} {{.RestartCount}} {{.State.StartedAt}} {{with index .State "Health"}}{{.Status}}{{end}}' $(docker ps -aq) |
-    awk '$1 != "/sunaba-prod-sunaba-prod-pds-1" && $1 != "/cloud-matsud-ai-whiteboard-1"' | sort
+  docker inspect --format '{{.Name}} {{.Id}} {{.State.Status}} {{with index .State "Health"}}{{.Status}}{{end}}' $(docker ps -aq) |
+    awk -v pds="/$container" '$1 != pds { print $2, $3, $4 }' | sort
 }
 resources() {
   awk '/^MemAvailable:/ {print; exit !($2 >= 40*1024*1024)}' /proc/meminfo

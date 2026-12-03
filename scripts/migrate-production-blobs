@@ -122,7 +122,7 @@ if [[ $mode == rollback-* ]]; then
     rollback-copy-verify)
       [[ ${2:-} == "${minio#*:}" && ${3:-} == "$count" ]] ||
         die 'Confirm MinIO bucket and new object count from rollback-plan'
-      jq -r '.[] | if test("[\\u0000\\r\\n\\t]") or
+      jq -r '.[] | if (explode | any(. < 32)) or
         (split("/") | any(. == "" or . == "." or . == ".."))
         then error("Invalid S3 key") else . end' "$work/new-keys.json" >"$work/new-keys.txt"
       ;;
