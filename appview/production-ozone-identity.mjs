@@ -3,7 +3,7 @@ import { Secp256k1Keypair } from '@atproto/crypto'
 import { identityFetch } from './identity-fetch.mjs'
 
 const did = 'did:plc:hjhlwomi2kwyrss5w5i5l7xq'
-const response = await identityFetch('https://plc.directory/' + did, { signal: AbortSignal.timeout(10_000) })
+const response = await identityFetch('https://plc.directory/' + did, { signal: AbortSignal.timeout(10_000), redirect: 'error' })
 assert(response.ok, 'PLC DID lookup failed')
 const doc = await response.json()
 assert.equal(doc.id, did)

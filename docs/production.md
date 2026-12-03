@@ -44,12 +44,14 @@ scripts/production-compose up -d --wait postgres sunaba-prod-relay tap bsync dat
 ingress_aliases > artifacts/ingress.after
 test "$(grep -cx api artifacts/ingress.before)" = "$(grep -cx api artifacts/ingress.after)"
 ! comm -13 artifacts/ingress.before artifacts/ingress.after | grep -Ev '^sunaba-prod-'
-scripts/production-compose run --rm -T --no-deps ops node production-ozone-identity.mjs
+scripts/production-compose run --rm -T --no-deps \
+  -v "$PWD/appview/production-ozone-identity.mjs:/app/services/sunaba-appview/production-ozone-identity.mjs:ro" \
+  ops node production-ozone-identity.mjs
 ```
 
 共有ネットワークの別名は `sunaba-prod-*` に限定する。汎用名の `api`、`pds`、`relay`、`ozone` は本番の内部ネットワークのみに設定する。上記の比較でコンテナ名とサービス名による新規の共有別名を確認する。
 
-事前配置では本番 PDS を立ち上げず、管理 API への PDS 登録もしない。Ozone のリハーサルには T11 のダンプのコピーを使う。切替時は最新の dump を、停止済み Ozone の空 DB に復元し直す。公開ルーターは `SUNABA_PUBLIC=false` が既定。公開切替では同じ `sunaba.io` と `sunaba.network` のワイルドカード証明書を参照し、共有 Traefik の設定は編集しない。
+事前配置では新しい本番 PDS を起動しない。T14 では内部の管理 API に既存の `sunaba.io` を登録し、旧 PDS の firehose と各 PDS の repo を読み取って事前 backfill した。Ozone は最新の旧 DB dump をコピーし、外向き通信を遮断した rehearsal network で API、daemon、labels を確認した。切替時は rehearsal コンテナを止め、新しい dump を空の ozone DB に復元し直す。公開ルーターは `SUNABA_PUBLIC=false` が既定。公開切替では同じ `sunaba.io` と `sunaba.network` のワイルドカード証明書を参照し、共有 Traefik の設定は編集しない。
 
 ### 引き継ぐ設定
 
@@ -73,6 +75,17 @@ Ozone の PLC DID 文書は読み取りで `#atproto_labeler` と `#atproto_labe
 
 アプリ側は 30〜60 分、PDS は数分を見込む。Ozone の DB 移行は T11 の隔離リハーサルで確認済み。次の本番手順と公開後の戻しは未実施。
 
+T14 では 11 コンテナのヘルス、2 メンバーと 980 相手 DID、事前 backfill、内部 API の投稿を確認した。旧 moderation DB のダンプ・復元は秒単位、Ozone の 3 サービスの起動は十数秒だった。切替時間の枠には確認と中断判断を含める。
+
+| T15 の段階 | 目安 |
+|---|---|
+| 旧系停止前の保全・経路・容量確認 | 5〜10 分、停止時間外 |
+| 旧 sunaba-network の凍結、最新 moderation dump、リハーサル撤去と復元 | 3〜5 分 |
+| 旧 PDS 停止、データコピー、非公開起動 | 1〜3 分。コピー所要時間の本番実測は未取得 |
+| PLC の初回比較、spaces migration の完了と最終比較 | 通常 2〜5 分を確保。公式 PLC の更新時間は未実測。未完了や不一致で公開しない |
+| 新ルーター公開、既存 relay 接続の復帰、Ozone daemon 起動 | 2〜5 分 |
+| HTTPS・CID・AppView の確認と、別途承認済みの書き込み確認 | 5〜15 分 |
+
 1. 保全チェック後、ユーザーへの告知と書き込み停止の時間を確保する。旧 moderation の書き込み側を止めて、最新のカスタム形式 dump を取得する。読み出したファイルは 0600 とし、リハーサルの新 DB と混ぜない。
 
    ```bash
@@ -94,11 +107,20 @@ Ozone の PLC DID 文書は読み取りで `#atproto_labeler` と `#atproto_labe
    docker compose stop
    ```
 
-2. 新 Ozone が停止していて `ozone` DB が空であることを確認する。リハーサルで DB を使用した場合は、履歴を保全したうえで別途空 DB を用意する。復元してから Ozone を起動する（Compose に `OZONE_DB_MIGRATE=1`）。
+2. 新 Ozone のリハーサルを止めて、最新の dump から `ozone` DB を作り直す。次のブロックは旧 DB の最新 dump の取得・TOC 照合が終わってから実施する。復元してから Ozone を起動する（Compose に `OZONE_DB_MIGRATE=1`）。
 
    ```bash
    set -euo pipefail
    cd /srv/compose/sunaba-prod
+   if docker network inspect sunaba-prod_ozone-rehearsal >/dev/null 2>&1; then
+     rehearsal=(scripts/production-compose -f artifacts/ozone-rehearsal.compose.yaml)
+     "${rehearsal[@]}" stop labels ozone-daemon sunaba-prod-ozone
+     "${rehearsal[@]}" rm -f labels ozone-daemon sunaba-prod-ozone
+     docker network disconnect sunaba-prod_ozone-rehearsal "$(scripts/production-compose ps -q postgres)"
+     docker network rm sunaba-prod_ozone-rehearsal
+     scripts/production-compose exec -T postgres dropdb -U postgres ozone
+     scripts/production-compose exec -T postgres createdb -U postgres ozone
+   fi
    test "$(scripts/production-compose exec -T postgres psql -XAt -U postgres -d ozone \
      -c "select count(*) from pg_tables where schemaname = 'public'")" = 0
    scripts/production-compose exec -T postgres pg_restore -U postgres -d ozone \
@@ -146,7 +168,9 @@ Ozone の PLC DID 文書は読み取りで `#atproto_labeler` と `#atproto_labe
    test -z "$(docker ps -q --filter label=com.docker.compose.project=sunaba-io)"
    sed -i 's/^SUNABA_PUBLIC=false$/SUNABA_PUBLIC=true/' env/production.env
    scripts/production-compose up -d --wait
-   scripts/production-compose run --rm -T --no-deps ops node production-relay.mjs register sunaba.io
+   scripts/production-compose run --rm -T --no-deps ops node production-relay.mjs list
+   # T14 で未登録の場合、または管理下で登録を解除していた場合だけ実行
+   # scripts/production-compose run --rm -T --no-deps ops node production-relay.mjs register sunaba.io
    ```
 
    ヘルス判定が未完了なら時間を置いて再確認する。失敗カウントや想定外の DID 変更を確認した場合は停止条件を適用する。`ozone-daemon` はこの公開段階で起動する。
