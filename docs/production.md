@@ -518,11 +518,17 @@ T17 では既存の `sunaba-blobstore` だけを MinIO からコピーし、全 
 2. `env/production.env` に `CDN_TRUSTED_PROXY=traefik` を設定します。NGINX の起動時に `traefik_network` 上の Traefik の DNS 別名を解決します。未設定、別名の誤記、DNS 解決失敗では起動を停止します。Traefik が未信頼の外部 `X-Forwarded-For` を破棄する設定を確認します。`scripts/production-compose --profile cdn --profile cdn-api --profile cdn-routes config --quiet` と `scripts/production-compose up -d --wait cdn-blob imgproxy cdn` を実行し、`scripts/production-compose exec -T cdn wget -S -O /dev/null http://127.0.0.1:8080/img/feed_thumbnail/plain/<did>/<cid>` で既知画像の 200 を確認します。Cloudflare の切替対象キャッシュはこの時点で bypass にしておきます。
 3. `scripts/production-compose up -d cdn-route` で CDN ルーターを有効にします。公開 HTTPS で画像の内容・ヘッダと MISS→HIT を確認します。次に `scripts/production-compose up -d cdn-compat-route` を実行し、旧 `api.sunaba.network/img/` が新 CDN に届くことを確認します。両ルーターは Traefik の既存 backend を参照するため、NGINX はそのまま稼働します。ここまで API 本体は旧レプリカが担当します。
 4. `scripts/production-compose up -d --wait --no-deps api-cdn` で新 API レプリカを立ち上げます。公開 URL、サービス DID、署名鍵、dataplane、bsync は旧 API と共通です。新 API には `BSKY_CDN_URL=https://cdn.sunaba.network/img` を設定済みです。内部から `/xrpc/_health` と既知の投稿応答を確認してから、`scripts/production-compose up -d api-cdn-route` で新 API の優先度の高いルーターを有効にします。公開 XRPC と social-app の表示・保存・OG・favicon を確認します。
-5. 安定するまで旧 API を保持します。旧 API を止める前に、別段階で `scripts/build-images appview-cdn` により画像パッチを省いた別タグを作成・配布します。先に `api-cdn-route` を停止して旧 API に戻し、murasa と suwako で `docker image inspect --platform linux/amd64 --format '{{json .RootFS.Layers}}' <tag>` が返す順序付きレイヤー一覧を照合します。`CDN_APPVIEW_IMAGE` にその専用タグを指定して `api-cdn` だけを再作成します。内部確認後、`api-cdn-route` を再起動します。失敗時は同ルーターを止め、`CDN_APPVIEW_IMAGE` を直前の値に戻すか初回の既定構成なら外し、`api-cdn` だけを戻してから公開側を確認します。image-presets.patch と既定ビルドからの撤去はレビュー後に行い、パッチ済みイメージを切戻し用に保持します。旧 API を停止する段階では、新 API の `/blob/` を確認し、Ozone など内部の `http://api:3000` 利用元を新 API に移します。旧 API に接続できなくなった場合、blob 検証サービスは同じ Compose 内の `api-cdn` に接続します。
+5. `scripts/build-images appview` の標準ビルドをパッチなしで作成します。`appview-cdn` は同じ内容に別タグを付ける配布用ターゲットです。murasa と suwako で `docker image inspect --platform linux/amd64 --format '{{json .RootFS.Layers}}' <tag>` の順序付きレイヤーを照合します。`api-cdn-route` を止めて旧 API が応答することを確認してから、`CDN_APPVIEW_IMAGE` に配布タグを指定し `api-cdn` だけを再作成します。内部確認後にルーターを戻します。画像のサムネイル・保存の契約は `tests/test_cdn.py` で検証します。
 
-画像パッチを実際に外す作業では、`scripts/build-images` の既定ビルドからパッチ適用を外す前に、`appview/image-presets.test.mjs` が担っていたサムネイルと保存の契約を `tests/test_cdn.py` で確認します。ローカルの `compose.yaml` は AppView の内蔵変換を使うため、その利用経路を CDN 化するかパッチ済みローカルビルドを保持するかを決めます。旧パッチ済みイメージの ID を記録し、切戻し期間が完了するまで保管します。
+旧 API の稼働中は、`scripts/production-compose --profile cdn-routes stop api-cdn-route` で API 本体を旧レプリカへ戻せます。画像にも問題がある場合は、続けて `cdn-compat-route cdn-route` を停止します。旧画像実装の形式と `download` の動作は異なるため、公開済みの URL を完全に維持する切戻しでは、直前の CDN 設定とイメージを復元します。表現を変更した後は下記の purge を行います。
 
-戻す場合は Cloudflare bypass を維持し、`scripts/production-compose --profile cdn-routes stop api-cdn-route` で API 本体を旧レプリカに戻します。画像の不具合では `scripts/production-compose --profile cdn-routes stop cdn-compat-route cdn-route` で画像ルーターを旧に戻します。両方を戻す場合は API 本体を先に戻します。旧画像実装の形式と `download` の動作が異なるため、公開済みの URL を完全に維持する場合は直前の CDN 設定とイメージを復元します。表現を変更した後は、下記の purge を行います。
+### 旧 API の停止
+
+- 最後の API/CDN 切替から連続 24 時間以上観測します。画像 2 経路と公開 XRPC の合成プローブは 5xx が 0 件、アクセス集計の 5xx は各経路で 0.1% 未満、CDN と `api-cdn` の再起動・OOM は 0 件を基準とします。時間窓全体のデータが欠けている場合は観測を継続します。切替と同じ期間に Cloudflare の設定を変更した場合は変更後から再計測します。
+- 既知画像の `api.sunaba.network/img/` が `cdn-compat-route` から新 CDN の 200・`X-Cache` を返すことを公開 HTTPS で確認します。利用状況の集計には Traefik のホスト別アクセス記録を使います。通常の XRPC は引き続き CDN URL を返します。停止前に旧 API のイメージ ID・退避 Compose・env を確認し、パッチ済みの `sunaba-prod/appview-cdn-patched:t24` を保管します。
+- 依存先の変更は旧 API を稼働させたまま準備します。Ozone の `depends_on.sunaba-prod-api` を `api-cdn` へ変更し、Ozone を起動する Compose コマンドでは `cdn-api` profile を有効にします。 `ozone-daemon` の `OZONE_APPVIEW_URL` を `http://api-cdn:3000` に移します。 `api` を使う内部利用元が残る場合は、`api-cdn` の default ネットワークに `api` の別名も追加します。入替中は手順 5 と同様に旧 API にルーターを戻してから `api-cdn` を再作成し、DNS 別名・API・blob を確認して新ルーターを再開します。
+- `CDN_BLOB_HOST=api-cdn` を指定し、`cdn-blob` の再作成が必要なため画像の監視を行います。新 API を使った画像 MISS→HIT、互換 URL、Ozone daemon の同期を確認します。`sunaba.network` と `*.sunaba.network` の TLS 宣言が relay/Ozone の稼働中ルーターに残ることと、CDN・API の証明書を確認します。
+- 上記がそろったら `scripts/production-compose stop sunaba-prod-api` で旧 API だけを停止し、公開 XRPC・両画像 URL・Ozone のヘルスと同期を再確認します。旧コンテナとイメージは保全期間中保持します。失敗時は `scripts/production-compose start --wait sunaba-prod-api` で旧 API を起動して健康を確認し、新 API ルーターを停止します。内部利用元・別名・`CDN_BLOB_HOST` は必要に応じて停止前の設定へ戻します。
 
 公開 HTTPS では Traefik が連続スラッシュやドットセグメントを正規化し、有効なパスに収束する画像は 200 を許容します。ルーター選択と転送に同じ正規形を使い、NGINX は到達したパスを再検査して正規化済み DID・CID・形式でキャッシュを参照します。正規化で `/img/` の外へ出るリクエストは画像ルーターの対象外です。Cloudflare のパス変種は別のキャッシュエントリーになり得ます。NGINX 直達の試験は `//` と `/./` の拒否を維持します。
 
@@ -530,7 +536,7 @@ T17 では既存の `sunaba-blobstore` だけを MinIO からコピーし、全 
 
 ### オーナー作業・専用キャッシュ領域
 
-6 GiB の ext4 専用領域を用意します。既存の専用 LV を用意できる場合も、同じ mountpoint と配下の `data` を使用します。以下は新規のループバックファイルを使う例です。suwako で root として、選んだ配置先に 6 GiB を常時割り当てられることを確認します。既存のファイル、デバイス、マウントが見つかったら中止します。
+既設の 6 GiB の sparse ext4 キャッシュは保持します。ディスク上限は有効で、ホスト空き容量が十分な間は事前確保のための再作成は不要です。ループ内の使用率とホストの空き容量を両方監視し、ホスト空きが 12 GiB を下回った場合は運用者に通知します。新規作成時に 6 GiB を事前確保する場合は、以下の手順を使います。既存の専用 LV を用意できる場合も、同じ mountpoint と配下の `data` を使用します。以下は新規のループバックファイルを使う例です。suwako で root として、選んだ配置先に 6 GiB を常時割り当てられることを確認します。既存のファイル、デバイス、マウントが見つかったら中止します。
 
 ```bash
 set -eu
@@ -544,7 +550,7 @@ test ! -e "$cache_mount/data"
 if findmnt --mountpoint "$cache_mount" >/dev/null; then exit 1; fi
 (umask 077; set -C; : >"$cache_image")
 fallocate -l 6G "$cache_image"
-mkfs.ext4 -F -m 0 -L sunaba-cdn-cache "$cache_image"
+mkfs.ext4 -F -E nodiscard -m 0 -L sunaba-cdn-cache "$cache_image"
 ```
 
 既存エントリとの重複がないことを確認し、`/etc/fstab` に次の 1 行を登録します。
@@ -567,7 +573,7 @@ CDN 起動前に毎回 `findmnt --mountpoint /srv/sunaba-cdn-cache` と `test -d
 
 ### キャッシュ領域の撤去
 
-まず画像ルーターと外部 CDN を有効にした API のルーターを旧系に戻し、公開画像の 200 を確認します。`scripts/production-compose stop cdn imgproxy cdn-blob` で専用領域を使うサービスを止め、`findmnt --mountpoint /srv/sunaba-cdn-cache` で対象の ext4 とループデバイスを確認してから `umount /srv/sunaba-cdn-cache` を実行します。アンマウントに失敗した場合は、利用中のコンテナを特定して停止を確認してから再実行します。
+まず画像ルーターと外部 CDN を有効にした API のルーターを旧系に戻し、公開画像の 200 を確認します。`scripts/production-compose stop cdn imgproxy cdn-blob` で専用領域を使うサービスを止めます。`scripts/production-compose rm -f cdn` と `docker volume rm sunaba-prod_cdn-cache` で停止済み CDN とキャッシュ volume の bind 定義を除去し、`findmnt --mountpoint /srv/sunaba-cdn-cache` で対象の ext4 とループデバイスを確認してから `umount /srv/sunaba-cdn-cache` を実行します。アンマウントに失敗した場合は、利用中のコンテナを特定して停止を確認してから再実行します。
 
 開始時に `/srv/backup/sunaba/t24-fstab-before.*` に 0600 で保存した控えと照合し、`/etc/fstab` から今回追加した `/var/lib/sunaba-cdn/cache.ext4 /srv/sunaba-cdn-cache` の 1 行だけを取り除きます。他の変更は保持します。`findmnt --mountpoint /srv/sunaba-cdn-cache` が何も返さず、`losetup -j /var/lib/sunaba-cdn/cache.ext4` で参照が残っていないことを確認してから `unlink /var/lib/sunaba-cdn/cache.ext4` を実行します。通常のルーター切戻しだけなら、専用領域を保持したまま再切替できます。
 
@@ -578,12 +584,14 @@ CDN 起動前に毎回 `findmnt --mountpoint /srv/sunaba-cdn-cache` と `test -d
 - Cloudflare 経由の origin 側 IP は Cloudflare のエッジ IP です。閲覧者単位の制限は Cloudflare で適用します。Traefik を再作成したときは `scripts/production-compose exec -T cdn nginx -t` と `scripts/production-compose exec -T cdn nginx -s reload` で DNS 別名を再解決します。
 - 25 MP の入力上限と 1.5 GiB のメモリ上限を維持します（25 MP の混合変換で VmHWM 989 MiB を実測したため 1 GiB から引き上げ）。同時処理の枠は 1 つの接続元が占有すると他の利用者が最大約 35 秒待つことがあり、Cloudflare の IP 単位レート制限で緩和します。切替直後は cold の変換時間、HIT 率、429/503 と imgproxy のメモリを合わせて確認します。
 
+キャッシュ MISS 中にクライアントが接続を閉じると、変換が途中で終了してキャッシュに入らない場合があります。同じ画像への次の要求は再変換されます。スクロール時などに `200 0 MISS` と imgproxy のクライアント中断が継続して増える場合は、変換負荷と合わせて確認します。
+
 ### Cloudflare と takedown
 
-オーナーは Cloudflare ゾーンの **Caching → Cache Rules** に、次の式で規則を追加します。
+オーナーは Cloudflare ゾーンの **Caching → Cache Rules** に、次の式で CDN ホストの規則を追加します。Cloudflare を経由しない `api.sunaba.network` の互換経路は、共有キャッシュとして NGINX のみを使います。
 
 ```text
-(http.host in {"cdn.sunaba.network" "api.sunaba.network"}
+(http.host eq "cdn.sunaba.network"
  and starts_with(http.request.uri.path, "/img/")
  and http.request.method in {"GET" "HEAD"})
 ```
@@ -597,11 +605,11 @@ CDN 起動前に毎回 `findmnt --mountpoint /srv/sunaba-cdn-cache` と `test -d
 | Cache Key | 既定。ホスト、パス、大文字小文字と形式接尾辞を保持 |
 | Serve stale content while revalidating | Off |
 
-このルールに対して Origin Cache Control を有効にし、Cache Reserve、Polish と画像形式の自動変換を無効にします。200 の origin ヘッダは `public, max-age=300, s-maxage=1500` です。稼働前に両ホストで同一 URL の 200 が `CF-Cache-Status: MISS` → `HIT` になること、Tiered Cache でも `Age` が 1500 秒を超えないこと、400・404・429・503 が保存されないことを必ず確認します。NGINX の 30 分、edge の 25 分、ブラウザの 5 分を合計して最大 1 時間です。 [Cloudflare Cache Rules の設定](https://developers.cloudflare.com/cache/how-to/cache-rules/settings/)
+このルールに対して Origin Cache Control を有効にし、Cache Reserve、Polish と画像形式の自動変換を無効にします。200 の origin ヘッダは `public, max-age=300, s-maxage=1500` です。有効化後に CDN ホストで同一 URL の 200 が `CF-Cache-Status: MISS` → `HIT` になること、Tiered Cache でも `Age` が 1500 秒を超えないこと、400・404・429・503 が保存されないことを必ず確認します。NGINX の 30 分、edge の 25 分、ブラウザの 5 分を合計して最大 1 時間です。 [Cloudflare Cache Rules の設定](https://developers.cloudflare.com/cache/how-to/cache-rules/settings/)
 
-**Security → WAF → Rate limiting rules** にも 2 ホストと `/img/` に一致する規則を追加します。Method がプランで利用できれば上記と同じ式を使用し、利用できなければ host と path の条件を使用します。計数は IP 単位、初期値は 200 件 / 10 秒、動作は Block、適用時間は 10 秒を選びます。プランが対応していればキャッシュ HIT を計数から除きます。閾値または期間の選択肢が異なる場合は、40 件の初回 burst が通る値を選びます。 [Cloudflare Rate Limiting Rules](https://developers.cloudflare.com/waf/rate-limiting-rules/)
+**Security → WAF → Rate limiting rules** にも CDN ホストと `/img/` に一致する規則を追加します。Method がプランで利用できれば上記と同じ式を使用し、利用できなければ host と path の条件を使用します。計数は IP 単位、初期値は 200 件 / 10 秒、動作は Block、適用時間は 10 秒を選びます。プランが対応していればキャッシュ HIT を計数から除きます。閾値または期間の選択肢が異なる場合は、40 件の初回 burst が通る値を選びます。 [Cloudflare Rate Limiting Rules](https://developers.cloudflare.com/waf/rate-limiting-rules/)
 
-1. blob 単位の takedown は内部 AppView の `/blob/<did>/<cid>` が 404 になることを確認します。アカウント停止では AppView の認証なし `app.bsky.actor.getProfile` が DID を返さないことを確認します。新規変換では blob 検証サービスが active actor を確認してから取得します。オーナーは上記 2 経路を Cloudflare で bypass にします。
+1. blob 単位の takedown は内部 AppView の `/blob/<did>/<cid>` が 404 になることを確認します。アカウント停止では AppView の認証なし `app.bsky.actor.getProfile` が DID を返さないことを確認します。新規変換では blob 検証サービスが active actor を確認してから取得します。オーナーは CDN ホストを Cloudflare で bypass にします。
 2. `env/production.env` の `CDN_CACHE_GENERATION` を新しい英数字の値に変更します。既存 NGINX の再読み込みには、同じ値を設定した次のコマンドを使います。設定テストと再読み込みが成功してから、NGINX 経由で対象 DID/CID の画像が 404 になることを確認します。世代値は再利用しません。旧世代のファイルは inactive 期限または容量による削除まで残ります。全件が cold になるので 429/503 と HIT 率を確認します。
 
    ```bash
@@ -615,4 +623,4 @@ CDN 起動前に毎回 `findmnt --mountpoint /srv/sunaba-cdn-cache` と `test -d
      fi
    '
    ```
-3. 旧 NGINX worker の終了と Cloudflare bypass を確認したら、オーナーが CDN ホスト全体と API ホストの `/img/` プレフィックスを purge します。プランがプレフィックス purge に対応しない場合は、オーナーが影響範囲を確認した上で対象ホストの purge を行います。クエリ、符号化、接尾辞の全変種を消す必要があります。公開 URL の 404 を確認後にキャッシュを再有効化します。ブラウザに保存された応答は最大 300 秒で期限切れになります。 [Cloudflare キャッシュ無効化](https://developers.cloudflare.com/cache/guides/invalidate-cache/) · [Cloudflare Purge API](https://developers.cloudflare.com/api/resources/cache/methods/purge/)
+3. 旧 NGINX worker の終了と Cloudflare bypass を確認したら、オーナーが CDN ホストを purge します。API ホストの互換経路は NGINX の世代変更で無効化されます。プランがプレフィックス purge に対応しない場合は、オーナーが影響範囲を確認した上で対象ホストの purge を行います。クエリ、符号化、接尾辞の全変種を消す必要があります。公開 URL の 404 を確認後にキャッシュを再有効化します。ブラウザに保存された応答は最大 300 秒で期限切れになります。 [Cloudflare キャッシュ無効化](https://developers.cloudflare.com/cache/guides/invalidate-cache/) · [Cloudflare Purge API](https://developers.cloudflare.com/api/resources/cache/methods/purge/)

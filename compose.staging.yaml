@@ -262,9 +262,11 @@ services:
       traefik.http.services.sunaba-staging-images.loadbalancer.server.port: "8080"
   imgproxy:
     extends: {file: compose.cdn.yaml, service: imgproxy}
+    networks: [cdn-transform, cdn-source]
     profiles: [cdn]
   cdn-blob:
     extends: {file: compose.cdn.yaml, service: cdn-blob}
+    networks: [default, cdn-source]
     profiles: [cdn]
     environment:
       CDN_BLOB_HOST: ${CDN_BLOB_HOST:-staging-api}
