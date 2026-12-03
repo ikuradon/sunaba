@@ -57,11 +57,11 @@ case "$avatar" in
     ;;
 esac
 label_subject=${2:-$(scripts/production-compose exec -T postgres psql -XAtq -U postgres -d appview \
-  -c "SELECT uri FROM label WHERE src = '$did' ORDER BY cts DESC LIMIT 1")}
+  -c "SELECT uri FROM label WHERE src = '$did' AND NOT neg ORDER BY cts DESC LIMIT 1")}
 test -n "$label_subject"
 get -G https://api.sunaba.network/xrpc/com.atproto.label.queryLabels \
   --data-urlencode "uriPatterns=$label_subject" --data-urlencode "sources=$did" |
-  jq -e --arg did "$did" '(.labels | length) > 0 and all(.labels[]; .src == $did)' >/dev/null
+  jq -e --arg did "$did" 'any(.labels[]; .src == $did and .neg != true) and all(.labels[]; .src == $did)' >/dev/null
 scripts/production-compose exec -T ozone-daemon node -e '
   fetch("http://127.0.0.1:3900/readyz").then(r => { if (!r.ok) process.exitCode = 1 })
 '
