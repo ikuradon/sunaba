@@ -1,0 +1,6 @@
+services:
+  sunaba-prod-pds:
+    environment:
+      PDS_BLOBSTORE_S3_FORCE_PATH_STYLE: "true"
+    extra_hosts:
+      blob.gsn.im: "149.28.29.200"

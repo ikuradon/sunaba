@@ -1,0 +1,72 @@
+#!/usr/bin/env python3
+"""Copy selected Compose env assignments without sourcing or printing them."""
+import os
+from pathlib import Path
+import re
+import secrets
+import sys
+import tempfile
+
+ROOT = Path('/srv/compose')
+PDS_KEYS = (
+    'PDS_JWT_SECRET', 'PDS_ADMIN_PASSWORD', 'PDS_PLC_ROTATION_KEY_K256_PRIVATE_KEY_HEX',
+    'PDS_BLOBSTORE_S3_BUCKET', 'PDS_BLOBSTORE_S3_REGION', 'PDS_BLOBSTORE_S3_ENDPOINT',
+    'PDS_BLOBSTORE_S3_ACCESS_KEY_ID', 'PDS_BLOBSTORE_S3_SECRET_ACCESS_KEY',
+    'PDS_EMAIL_SMTP_URL', 'PDS_EMAIL_FROM_ADDRESS', 'PDS_INVITE_REQUIRED', 'PDS_INVITE_INTERVAL',
+)
+SOURCES = {
+    'sunaba-io/env/pds': PDS_KEYS,
+    'sunaba-network/env/bsky': ('BSKY_SERVICE_SIGNING_KEY', 'BSKY_ADMIN_PASSWORDS'),
+    'sunaba-network/env/ozone': ('OZONE_ADMIN_PASSWORD', 'OZONE_SIGNING_KEY_HEX', 'OZONE_ADMIN_DIDS'),
+}
+RENAMES = {'PDS_PLC_ROTATION_KEY_K256_PRIVATE_KEY_HEX': 'PDS_PLC_ROTATION_KEY'}
+GENERATED = ('POSTGRES_PASSWORD', 'RELAY_ADMIN_PASSWORD', 'TAP_ADMIN_PASSWORD', 'BSYNC_API_KEY')
+# Keep Compose's original quoting, comments and dollar escaping. Multiline values
+# are unsupported for these fields, and ambiguous assignments fail closed.
+ASSIGNMENT = re.compile(r"^(?:export\s+)?([A-Z_][A-Z0-9_]*)\s*=\s*(.*)$")
+VALUE = re.compile(r"""^(?:'(?:[^'\\]|\\.)*'|"(?:(?:[^"\\])|\\.)*"|[^'"#][^\r\n]*?)(?:\s+#.*)?$""")
+
+
+def select(path, keys):
+    found = {}
+    for line in path.read_text().splitlines():
+        match = ASSIGNMENT.match(line)
+        if not match or match[1] not in keys:
+            continue
+        key, value = match.groups()
+        value = value.strip()
+        if (key in found or not VALUE.fullmatch(value)
+                or value in ("''", '""') or ('${' in value and not value.startswith("'"))):
+            raise ValueError('Invalid, duplicate or interpolated assignment for ' + key)
+        found[key] = value
+    for key in keys:
+        if key not in found:
+            raise ValueError('Required assignment missing in ' + str(path) + ' for ' + key)
+    return found
+
+
+def initialize(root, target):
+    if target.exists():
+        raise ValueError('Production env already exists')
+    entries = {'SUNABA_PUBLIC': 'false', 'SUNABA_BLOB_BACKEND': 'minio', 'SUNABA_BLOB_HOST_OVERRIDE': ''}
+    for source, keys in SOURCES.items():
+        entries.update({RENAMES.get(k, k): v for k, v in select(root / source, keys).items()})
+    entries.update({key: secrets.token_hex(32) for key in GENERATED})
+    target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(mode='w', dir=target.parent) as temp:
+        os.fchmod(temp.fileno(), 0o600)
+        for key, value in entries.items():
+            temp.write(key + '=' + value + '\n')
+        temp.flush()
+        os.fsync(temp.fileno())
+        os.link(temp.name, target)
+
+
+if __name__ == '__main__':
+    try:
+        initialize(ROOT, ROOT / 'sunaba-prod/env/production.env')
+    except (OSError, ValueError, UnicodeError) as error:
+        # Unicode errors can embed source bytes. Report only the error class.
+        print(str(error) if type(error) is ValueError else type(error).__name__, file=sys.stderr)
+        sys.exit(1)
+    print('Created /srv/compose/sunaba-prod/env/production.env (0600)')

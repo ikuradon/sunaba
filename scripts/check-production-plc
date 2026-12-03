@@ -1,0 +1,111 @@
+#!/usr/bin/env python3
+"""Capture and compare public DID documents and append-only PLC audits."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+from urllib.request import urlopen
+
+DIDS = (
+    "did:plc:fwetqlbl2shpywa6yuge3prw",
+    "did:plc:hjhlwomi2kwyrss5w5i5l7xq",
+)
+KEM = "atproto_kem"
+ECDSA_CONTEXT = "https://w3id.org/security/suites/ecdsa-2019/v1"
+
+
+def snapshot(path):
+    os.umask(0o077)
+    path.mkdir(mode=0o700)
+    for did in DIDS:
+        for suffix, filename in (("", "did"), ("/log/audit", "audit")):
+            with urlopen(f"https://plc.directory/{did}{suffix}", timeout=15) as response:
+                data = json.load(response)
+            (path / f"{did}.{filename}.json").write_text(
+                json.dumps(data, indent=2, sort_keys=True) + "\n"
+            )
+
+
+def document_without_kem(doc, did):
+    return {**doc, "verificationMethod": [
+        key for key in doc["verificationMethod"] if key["id"] != f"{did}#{KEM}"
+    ]}
+
+
+def compare_did(did, old_doc, new_doc, old_audit, new_audit, complete=False):
+    if old_doc["id"] != did or new_doc["id"] != did:
+        raise ValueError("unexpected DID document identity")
+    if not old_audit or new_audit[:len(old_audit)] != old_audit:
+        raise ValueError("previous audit history changed")
+    appended = new_audit[len(old_audit):]
+    old_tip = next(row for row in reversed(old_audit) if not row["nullified"])
+    old_methods = old_tip["operation"]["verificationMethods"]
+    kem = old_methods.get(KEM)
+    if appended:
+        if len(appended) != 1 or appended[0]["nullified"] or appended[0]["did"] != did:
+            raise ValueError("unexpected additional audit operations")
+        operation = appended[0]["operation"]
+        unchanged = set(operation) - {"sig", "prev", "verificationMethods"}
+        if (operation["type"] != "plc_operation" or operation["prev"] != old_tip["cid"]
+                or unchanged != set(old_tip["operation"]) - {"sig", "prev", "verificationMethods"}
+                or any(operation[key] != old_tip["operation"][key] for key in unchanged)):
+            raise ValueError("unexpected PLC operation fields")
+        methods = operation["verificationMethods"]
+        if kem or {key: value for key, value in methods.items() if key != KEM} != old_methods:
+            raise ValueError("existing PLC keys changed")
+        kem = methods.get(KEM)
+        if not isinstance(kem, str) or not kem.startswith("did:key:zDna"):
+            raise ValueError("added PLC operation did not publish a P-256 KEM key")
+    old_rendered = document_without_kem(old_doc, did)
+    new_rendered = document_without_kem(new_doc, did)
+    if appended and ECDSA_CONTEXT not in old_doc["@context"]:
+        if new_doc["@context"] == [*old_doc["@context"], ECDSA_CONTEXT]:
+            new_rendered["@context"] = old_doc["@context"]
+    if old_rendered != new_rendered:
+        raise ValueError("DID document changed outside the KEM key and its ECDSA context")
+    kem_id = f"{did}#{KEM}"
+    for doc, key in ((old_doc, old_methods.get(KEM)), (new_doc, kem)):
+        keys = [] if key is None else [{
+            "id": kem_id, "controller": did, "type": "Multikey",
+            "publicKeyMultibase": key.removeprefix("did:key:"),
+        }]
+        observed = [method for method in doc["verificationMethod"] if method["id"] == kem_id]
+        if observed != keys:
+            raise ValueError("KEM key differs between DID document and PLC audit; capture again")
+    if complete and not kem:
+        raise ValueError("spaces migration has no published KEM key")
+    return len(appended)
+
+
+def compare(before, after, complete):
+    for did in DIDS:
+        def read(path, name):
+            return json.loads((path / f"{did}.{name}.json").read_text())
+
+        try:
+            count = compare_did(did, read(before, "did"), read(after, "did"),
+                                read(before, "audit"), read(after, "audit"), complete)
+        except (ValueError, KeyError, StopIteration, TypeError, OSError) as error:
+            raise SystemExit(f"{did}: PLC check failed: {error}") from None
+        print(f"{did}: verified, {count} KEM operation(s) appended")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="command", required=True)
+    take = sub.add_parser("snapshot")
+    take.add_argument("path", type=Path)
+    review = sub.add_parser("compare")
+    review.add_argument("before", type=Path)
+    review.add_argument("after", type=Path)
+    review.add_argument("--complete", action="store_true")
+    args = parser.parse_args()
+    if args.command == "snapshot":
+        snapshot(args.path)
+    else:
+        compare(args.before, args.after, args.complete)
+
+
+if __name__ == "__main__":
+    main()

@@ -11,7 +11,17 @@ plc_rev=9137bfec3c34d5003e35d26cabb7bb172610f2d8
 social_rev=f3ad1969bca1930453e64c9e7604b31c628d5674
 ozone_rev=65d152e10eee2341fb76d7731590e57b38d8bed1
 target=${1:-core}
-if [[ $target == staging-ozone || $target == staging-social-app ]]; then
+if [[ $target == production-* ]]; then
+  SUNABA_DOMAIN=sunaba.network
+  OZONE_DID=did:plc:hjhlwomi2kwyrss5w5i5l7xq
+  ozone_public_url=https://mod.sunaba.network
+  app_public_url=https://sunaba.network
+  pds_url=https://sunaba.io
+  plc_url=https://plc.directory
+  chat_host=api.bsky.chat
+  ozone_image=sunaba-prod/ozone-ui:$ozone_rev
+  social_image=sunaba-prod/social-app:$social_rev
+elif [[ $target == staging-ozone || $target == staging-social-app ]]; then
   SUNABA_DOMAIN=staging.sunaba.network
   OZONE_DID=${2:-}
   [[ $OZONE_DID =~ ^did:plc:[a-z2-7]{24}$ ]] || { echo 'Pass the staging Ozone DID as the second argument' >&2; exit 1; }
@@ -43,6 +53,11 @@ checkout() {
   git -C "$cache/$name" archive "$sha" | tar -x -C "$context/$name"
 }
 
+build_tap() {
+  docker build -f images/tap.Dockerfile --label "org.opencontainers.image.revision=$relay_rev" \
+    -t "sunaba-tap:$relay_rev" "$context/indigo"
+}
+
 case "$target" in
   core)
     docker build -f images/coredns.Dockerfile -t sunaba-coredns:986f04c2e15e147d00bdd51e8c51bcef3644b13ff806be7d2ff1b261d6dfbae1 images
@@ -50,7 +65,12 @@ case "$target" in
     docker build -f images/plc.Dockerfile -t "sunaba-plc:$plc_rev" "$context/plc"
     checkout indigo https://github.com/bluesky-social/indigo.git "$relay_rev"
     docker build -f images/relay.Dockerfile -t "sunaba-relay:$relay_rev" "$context/indigo"
+    build_tap
     "$root/scripts/build-images" appview
+    ;;
+  tap)
+    checkout indigo https://github.com/bluesky-social/indigo.git "$relay_rev"
+    build_tap
     ;;
   appview)
     checkout atproto https://github.com/bluesky-social/atproto.git "$app_rev"
@@ -61,10 +81,19 @@ case "$target" in
     install -m 0644 appview/*.mjs "$context/atproto/sunaba-entrypoints/"
     cp "$context/atproto/services/bsky/api.ts" "$service/"
     patch --batch -d "$context/atproto" -p1 < appview/indexing.patch
+    patch --batch -d "$context/atproto" -p1 < appview/image-presets.patch
     python3 scripts/prepare-appview.py "$context/atproto"
     docker build --target bsky -f "$context/atproto/Dockerfile" -t "sunaba-appview:$app_rev" "$context/atproto"
     ;;
-  ozone|staging-ozone)
+  appview-ingest)
+    mkdir "$context/entrypoints"
+    install -m 0644 appview/*.mjs "$context/entrypoints/"
+    dictionary_rev=8a65de4eda28bed1cafcbcf25b0cd46ac6f2148b
+    curl --fail --silent --show-error --location --max-time 60       "https://raw.githubusercontent.com/bluesky-social/jetstream-legacy/$dictionary_rev/pkg/models/zstd_dictionary"       -o "$context/entrypoints/jetstream-zstd.dict"
+    printf '%s  %s\n' b8d77b46933aceecbdd5275a01241efc985c970c78162b8150cf67a26522f70c       "$context/entrypoints/jetstream-zstd.dict" | sha256sum --check --status
+    docker build -f images/appview-ingest.Dockerfile       --build-arg "BASE_IMAGE=sunaba-appview:$app_rev"       -t "sunaba-appview-ingest:$app_rev" "$context"
+    ;;
+  ozone|staging-ozone|production-ozone)
     if [[ $target == ozone ]]; then
       source env/local.env
       app_public_url=https://app.$SUNABA_DOMAIN
@@ -73,21 +102,24 @@ case "$target" in
     checkout ozone https://github.com/bluesky-social/ozone.git "$ozone_rev"
     patch --batch -d "$context/ozone" -p1 < images/ozone-local.patch
     ozone_args=()
-    if [[ $target == staging-ozone ]]; then
+    if [[ $target == staging-ozone || $target == production-ozone ]]; then
       patch --batch -d "$context/ozone" -p1 < images/ozone-staging.patch
       install -m 0644 scripts/audit-staging-ui.mjs "$context/ozone/"
+      if [[ $target == production-ozone ]]; then
+        sed -i -e s/member.pds.staging.sunaba.network/member.sunaba.io/g -e s/"staging labeler configuration"/"labeler configuration"/g "$context/ozone/components/team/MemberEditor.tsx" "$context/ozone/components/config/Labeler.tsx" "$context/ozone/components/shell/ConfigurationFlow.tsx"
+      fi
       ozone_args+=(--build-arg SUNABA_STAGING_AUDIT=1)
     fi
     docker build -f images/ozone.Dockerfile -t "$ozone_image" \
       "${ozone_args[@]}" \
       --build-arg "NEXT_PUBLIC_SOCIAL_APP_URL=$app_public_url" \
-      --build-arg "NEXT_PUBLIC_HANDLE_RESOLVER_URL=https://pds.$SUNABA_DOMAIN" \
-      --build-arg "NEXT_PUBLIC_PLC_DIRECTORY_URL=https://plc.$SUNABA_DOMAIN" \
+      --build-arg "NEXT_PUBLIC_HANDLE_RESOLVER_URL=${pds_url:-https://pds.$SUNABA_DOMAIN}" \
+      --build-arg "NEXT_PUBLIC_PLC_DIRECTORY_URL=${plc_url:-https://plc.$SUNABA_DOMAIN}" \
       --build-arg "NEXT_PUBLIC_OZONE_SERVICE_DID=$OZONE_DID" \
       --build-arg "NEXT_PUBLIC_OZONE_PUBLIC_URL=$ozone_public_url" \
       "$context/ozone"
     ;;
-  social-app|staging-social-app)
+  social-app|staging-social-app|production-social-app)
     if [[ $target == social-app ]]; then
       source env/local.env
       app_public_url=https://app.$SUNABA_DOMAIN
@@ -96,26 +128,32 @@ case "$target" in
     checkout social-app https://github.com/ikuradon/sunaba-social-app.git "$social_rev"
     if [[ $target == staging-social-app ]]; then
       patch --batch -d "$context/social-app" -p1 < images/social-app-staging.patch
-      install -m 0644 scripts/audit-staging-ui.mjs "$context/social-app/"
+    fi
+    social_audit_args=()
+    if [[ $target == staging-social-app || $target == production-social-app ]]; then
+      mkdir "$context/ui-audit"
+      install -m 0644 scripts/audit-staging-ui.mjs "$context/ui-audit/"
+      social_audit_args+=(--build-context "sunaba-audit=$context/ui-audit")
       # Check the static files and templates in the same stage that embeds
       # them in the release binary. A failed audit prevents the final image.
       grep -Fxq 'RUN pnpm build-web' "$context/social-app/Dockerfile"
-      sed -i '/^RUN pnpm build-web$/a RUN pnpm exec node audit-staging-ui.mjs social-app "$EXPO_PUBLIC_MOD_PROXY_DID" bskyweb/static bskyweb/templates' "$context/social-app/Dockerfile"
+      sed -i '/^RUN pnpm build-web$/a RUN --mount=type=bind,from=sunaba-audit,source=audit-staging-ui.mjs,target=/tmp/audit-sunaba-ui.mjs pnpm exec node /tmp/audit-sunaba-ui.mjs social-app "$EXPO_PUBLIC_MOD_PROXY_DID" bskyweb/static bskyweb/templates' "$context/social-app/Dockerfile"
     fi
     docker build --label "org.opencontainers.image.revision=$social_rev" -t "$social_image" \
+      "${social_audit_args[@]}" \
       --build-arg EXPO_PUBLIC_ENV=production \
-      --build-arg "EXPO_PUBLIC_SERVICE_URL=https://pds.$SUNABA_DOMAIN" \
+      --build-arg "EXPO_PUBLIC_SERVICE_URL=${pds_url:-https://pds.$SUNABA_DOMAIN}" \
       --build-arg "EXPO_PUBLIC_APPVIEW_URL=https://api.$SUNABA_DOMAIN" \
       --build-arg "EXPO_PUBLIC_BLUESKY_PROXY_DID=did:web:api.$SUNABA_DOMAIN" \
-      --build-arg "EXPO_PUBLIC_PLC_URL=https://plc.$SUNABA_DOMAIN" \
+      --build-arg "EXPO_PUBLIC_PLC_URL=${plc_url:-https://plc.$SUNABA_DOMAIN}" \
       --build-arg "EXPO_PUBLIC_APP_URL=$app_public_url" \
       --build-arg "EXPO_PUBLIC_EMBED_URL=https://embed.$SUNABA_DOMAIN" \
       --build-arg "EXPO_PUBLIC_CDN_URL=https://cdn.$SUNABA_DOMAIN" \
       --build-arg "EXPO_PUBLIC_MOD_PROXY_DID=$OZONE_DID" \
-      --build-arg "EXPO_PUBLIC_CHAT_PROXY_DID=did:web:chat.disabled.$SUNABA_DOMAIN" \
-      --build-arg "EXPO_PUBLIC_CHAT_URL=https://chat.disabled.$SUNABA_DOMAIN" \
+      --build-arg "EXPO_PUBLIC_CHAT_PROXY_DID=did:web:${chat_host:-chat.disabled.$SUNABA_DOMAIN}" \
+      --build-arg "EXPO_PUBLIC_CHAT_URL=https://${chat_host:-chat.disabled.$SUNABA_DOMAIN}" \
       --build-arg "EXPO_PUBLIC_DEFAULT_FEEDS_DID=did:web:feeds.$SUNABA_DOMAIN" \
       "$context/social-app"
     ;;
-  *) echo "usage: $0 [core|appview|ozone|social-app|staging-ozone DID|staging-social-app DID]" >&2; exit 2 ;;
+  *) echo "usage: $0 [core|tap|appview|appview-ingest|ozone|social-app|staging-ozone DID|staging-social-app DID|production-ozone|production-social-app]" >&2; exit 2 ;;
 esac

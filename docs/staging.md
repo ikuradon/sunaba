@@ -71,7 +71,7 @@ TXT 不一致で更新できない場合は、staging の 2 ルーターに関�
 
 ## デプロイ
 
-1. murasa でレビュー済みの revision を checkout します。コアは local と同じ digest の配布イメージおよび同じ固定ソースで作られた PLC・relay・AppView を使います。手元にない配布イメージは `scripts/staging-images` 記載の digest を `docker pull` し、手元にない自前イメージは `scripts/build-images core` で作ります。Compose は転送した staging 専用タグを使います。`prepare` は linux/amd64 の順序付き `RootFS.Layers` の SHA-256 をタグと一緒に記録し、`verify` がロード後の値と照合します。照合に失敗した場合は起動を保留します。
+1. murasa でレビュー済みの revision を checkout します。コアは local と同じ digest の配布イメージおよび同じ固定ソースで作られた PLC・relay・AppView を使います。手元にない配布イメージは `scripts/staging-images` 記載の digest を `docker pull` し、手元にないベースイメージは `scripts/build-images core` で作ります。Tap は relay と同じ固定 Indigo リビジョンのビルドを使います。旧 staging Tap から更新する場合も既存 DB を保持します。続けて `scripts/build-images appview-ingest` で取り込みワーカーを追加します。Compose は転送した staging 専用タグを使います。`prepare` は linux/amd64 の順序付き `RootFS.Layers` の SHA-256 をタグと一緒に記録し、`verify` がロード後の値と照合します。照合に失敗した場合は起動を保留します。
 
    ```bash
    set -euo pipefail
@@ -149,3 +149,35 @@ rm -rf -- /srv/compose/sunaba-staging
 ```
 
 起動前と同じ一覧で既存コンテナ、ネットワーク、volume と `traefik_network` のメンバーを照合し、既存サービスの管理者が指定するヘルスチェックを確認します。共有 Traefik の ACME ストアは共有サービスの管理対象です。DNS を廃止する場合は、上表の 3 レコードのみをオーナーに削除依頼します。
+
+
+## 普段は停止する
+
+使用時だけ起動し、検証が終わったらデータとイメージを保持したまま停止します。
+
+```bash
+cd /srv/compose/sunaba-staging
+scripts/staging-compose --profile moderation --profile ozone-ui --profile social-app up -d --wait
+scripts/staging-compose --profile '*' down
+```
+
+staging も本番と同じ membership、Tap、Jetstream 取り込みを使います。既定は Jetstream URL が空なので外部ストリームへ接続しません。A5 はまず、staging PLC で解決できる 2 台目の PDS と staging DID のテスト用 Jetstream を使って確認できます。2 台目の PDS は、未登録時に相手側、登録後にメンバー側として使います。URL は staging env の `SUNABA_JETSTREAM_URLS` に指定します。実在する公式側 DID の検証が必要なら、まず staging PLC の 404 に限り公式 PLC を GET する読み取り専用の解決経路を別途評価します。staging PDS のアカウント作成・更新先は専用 PLC を維持し、Tap と AppView の双方が同じ DID を解決することを確認します。
+
+### A5 用の 2 台目の PDS
+
+`compose.staging.a5.yaml` の `a5` profile は、2 台目 PDS、公式役 relay、Jetstream の試験用アダプターを追加します。ゾーンや証明書を追加せず、`*.pds.staging.sunaba.network` の既存 TLS を使います。アダプターは公式役 relay の firehose と 2 台目 PDS のレコードから、絞り込み・zstd・カーソル付きの Jetstream フレームを生成します。フォロー解除などのケースを専用 PLC のまま再現でき、公式サービスとの通信は不要です。
+
+`env/a5.env` を 0600 で用意します。`A5_PDS_JWT_SECRET`、`A5_PDS_ADMIN_PASSWORD`、`A5_PDS_ROTATION_KEY`、`A5_RELAY_ADMIN_PASSWORD` はそれぞれ独立した 32-byte の乱数を 16 進表記にします。`SUNABA_JETSTREAM_URLS=wss://a5-jet.pds.staging.sunaba.network/subscribe`、`SUNABA_MEMBERSHIP_INTERVAL_SECONDS=15`、`SUNABA_RELATION_GRACE_SECONDS=25` を設定します。
+
+```bash
+cd /srv/compose/sunaba-staging
+a5=(scripts/staging-compose -f compose.staging.a5.yaml --env-file env/a5.env --profile a5)
+"${a5[@]}" up -d --wait postgres
+# 初回のみ
+"${a5[@]}" exec -T postgres createdb -U postgres a5relay
+"${a5[@]}" --profile moderation --profile ozone-ui --profile social-app up -d --wait
+"${a5[@]}" run --rm -T --no-deps ops node staging-a5.mjs
+"${a5[@]}" --profile '*' down
+```
+
+テストは公開の PDS 2 台目の DID を照合してから公式役 relay に登録し、主 relay への登録と ban を試します。実行結果は stdout に JSON 行で出ます。profile と staging 専用 DB・PDS volume は次回の試験用に保持します。通常運用ではベース構成だけを使い、試験 profile は停止します。

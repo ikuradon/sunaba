@@ -150,7 +150,7 @@ services:
       retries: 20
   tap:
     <<: *network
-    image: ghcr.io/bluesky-social/indigo/tap@sha256:5e20bfe416d29fcd215ed8bf99f10b2ab825a6de4e5599846dd33967ade2abeb
+    image: sunaba-tap:c6fa5eee6ba5edfd8f07f6e99ae9b27f39071a65
     depends_on:
       relay: {condition: service_healthy}
       traefik: {condition: service_healthy}

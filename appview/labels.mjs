@@ -9,7 +9,7 @@ const db = new Database({ url: process.env.DATABASE_URL })
 const issuer = process.env.OZONE_DID
 assert(issuer, 'OZONE_DID is required')
 const url = new URL('/xrpc/com.atproto.label.subscribeLabels', process.env.OZONE_URL)
-url.protocol = 'wss:'
+url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:'
 const shutdown = new AbortController()
 let connected = false
 const health = healthServer(() => connected)

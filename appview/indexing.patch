@@ -31,3 +31,13 @@
 @@ -140 +140 @@
 -        await indexer.updateRecord(uri, cid, obj, timestamp)
 +        await indexer.updateRecord(uri, cid, obj, timestamp, opts)
+--- a/packages/bsky/src/data-plane/server/indexing/plugins/post.ts
++++ b/packages/bsky/src/data-plane/server/indexing/plugins/post.ts
+@@ -173,6 +173,7 @@
+   for (const postEmbed of postEmbeds) {
+     if (app.bsky.embed.images.$matches(postEmbed)) {
+       const { images } = postEmbed
++      if (!images.length) continue
+       const imagesEmbed = images.map((img, i) => ({
+         postUri: uri.toString(),
+         position: i,
