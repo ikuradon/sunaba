@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+umask 077
+
+if [[ -e env/staging.env ]]; then
+  test -f env/staging.env && test ! -L env/staging.env
+  chmod 600 env/staging.env
+  exit 0
+fi
+
+temporary=$(mktemp env/.staging.XXXXXXXX.env)
+trap 'rm -f -- "$temporary"' EXIT
+while IFS= read -r line; do
+  case "$line" in
+    *PASSWORD=|*SECRET=|*KEY=|*KEY_HEX=) printf '%s%s\n' "$line" "$(openssl rand -hex 32)" ;;
+    *) printf '%s\n' "$line" ;;
+  esac
+done < env/staging.env.example > "$temporary"
+# Link atomically without replacing another invocation's credentials.
+ln -T -- "$temporary" env/staging.env

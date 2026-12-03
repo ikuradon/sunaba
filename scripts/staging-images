@@ -1,0 +1,73 @@
+#!/usr/bin/env bash
+set -euo pipefail
+groups() {
+  case "$1" in
+    core)
+      printf '%s\n' \
+        'POSTGRES postgres@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d' \
+        'PLC sunaba-plc:9137bfec3c34d5003e35d26cabb7bb172610f2d8' \
+        'PDS ghcr.io/bluesky-social/pds@sha256:56a265473c54e76aa69902f73a6ec6eb44d90b49a40526a725bcf69ec3e22f93' \
+        'RELAY sunaba-relay:c6fa5eee6ba5edfd8f07f6e99ae9b27f39071a65' \
+        'TAP ghcr.io/bluesky-social/indigo/tap@sha256:5e20bfe416d29fcd215ed8bf99f10b2ab825a6de4e5599846dd33967ade2abeb' \
+        'BSYNC ghcr.io/bluesky-social/atproto@sha256:c933736218860344154e7bded82e48efdd4782ec8188f27cf8ec3070f7ff4b18' \
+        'APPVIEW sunaba-appview:675396f349891c9a153a0046d35c86ec7032bc82' \
+        'OZONE ghcr.io/bluesky-social/atproto@sha256:c03ed61597ac171a98832a9fc24a96728d48fcb310eab6fc74ac6b333863556d'
+      ;;
+    ui)
+      printf '%s\n' \
+        'OZONE_UI sunaba-staging/ozone-ui:65d152e10eee2341fb76d7731590e57b38d8bed1' \
+        'SOCIAL_APP sunaba-staging/social-app:f3ad1969bca1930453e64c9e7604b31c628d5674'
+      ;;
+    *) return 2 ;;
+  esac
+}
+
+action=${1:-}
+group=${2:-}
+if [[ $action != prepare && $action != save && $action != verify ]] || ! entries=$(groups "$group"); then
+  echo "usage: $0 {prepare|save} {core|ui}; verify also takes the prepared env path" >&2
+  exit 2
+fi
+if [[ $action == verify ]]; then
+  expected=${3:?pass the prepared env path}
+  snapshot=$(mktemp)
+  trap 'rm -f -- "$snapshot"' EXIT
+fi
+
+tags=()
+while read -r role source; do
+  name=${role,,}
+  name=${name//_/-}
+  if [[ $group == core ]]; then
+    tag=sunaba-staging/$name:${source##*:}
+  else
+    tag=$source
+  fi
+  if [[ $action == prepare ]]; then
+    if [[ $tag != "$source" ]]; then
+      docker image tag "$source" "$tag"
+    fi
+  fi
+  if [[ $action != save ]]; then
+    # Image IDs differ between the containerd and classic stores. Ordered,
+    # uncompressed layer digests survive save/load across both stores.
+    layers=$(docker image inspect --platform linux/amd64 --format '{{json .RootFS.Layers}}' "$tag")
+    [[ $layers == '["sha256:'* ]]
+    checksum=$(printf '%s' "$layers" | sha256sum)
+    checksum=${checksum%% *}
+    if [[ $action == prepare ]]; then
+      printf 'STAGING_%s_IMAGE=%s\n# %s_ROOTFS_SHA256=%s\n' "$role" "$tag" "$role" "$checksum"
+    else
+      printf 'STAGING_%s_IMAGE=%s\n# %s_ROOTFS_SHA256=%s\n' "$role" "$tag" "$role" "$checksum" >> "$snapshot"
+    fi
+  fi
+  tags+=("$tag")
+done <<< "$entries"
+
+if [[ $action == save ]]; then
+  exec docker image save --platform linux/amd64 "${tags[@]}"
+fi
+if [[ $action == verify ]]; then
+  diff -u -- "$expected" "$snapshot"
+  printf 'Verified %s staging tags and layer digests (%s)\n' "${#tags[@]}" "$group"
+fi

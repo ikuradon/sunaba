@@ -6,6 +6,30 @@ export function localOrigin(variable, service) {
   return expected
 }
 
+export const stagingRun = process.env.SUNABA_STAGING_OPS === '1'
+
+export function testOrigin(variable, service) {
+  if (!stagingRun) return localOrigin(variable, service)
+  const expected = 'https://' + service + '.staging.sunaba.network'
+  assert.equal(process.env[variable], expected, variable + ' must use the staging hostname')
+  return expected
+}
+
+export function relayAdminOrigin() {
+  const origin = testOrigin('RELAY_URL', 'relay')
+  return stagingRun ? 'http://relay:2470' : origin
+}
+
+export async function stagingInvite(pds) {
+  if (!stagingRun) return {}
+  assert.equal(pds, testOrigin('PDS_URL', 'pds'))
+  const { code } = await xrpc('http://pds:3000', 'com.atproto.server.createInviteCode', null, {
+    auth: basic(process.env.PDS_ADMIN_PASSWORD),
+    body: { useCount: 1 },
+  })
+  return { inviteCode: code }
+}
+
 export const basic = password => 'Basic ' + Buffer.from('admin:' + password).toString('base64')
 export const bearer = token => 'Bearer ' + token
 

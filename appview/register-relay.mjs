@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict'
-import { basic, localOrigin, request } from './local-xrpc.mjs'
+import { basic, relayAdminOrigin, testOrigin, request } from './local-xrpc.mjs'
 
-const relay = localOrigin('RELAY_URL', 'relay')
-const pds = localOrigin('PDS_URL', 'pds')
+const relay = relayAdminOrigin()
+const pds = testOrigin('PDS_URL', 'pds')
 const auth = basic(process.env.RELAY_ADMIN_PASSWORD)
 const hostname = new URL(pds).hostname
 await request(relay, '/admin/pds/requestCrawl', { auth, body: { hostname } })
