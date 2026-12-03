@@ -15,7 +15,7 @@ const required = new Set(['https://' + domain, ...(app === 'social-app' ? [
   did,
 ] : [...['pds', 'plc', 'mod'].map(host => 'https://' + host + '.' + domain), did])])
 
-const forbidden = /(?:[a-z0-9-]+\.)*(?:sunaba\.io|sunaba\.network|plc\.directory|bsky\.(?:app|social|network|chat|dev|team|link))\b|did:plc:hjhlwomi2kwyrss5w5i5l7xq/gi
+const forbidden = /(?:[a-z0-9-]+\.)*(?:sunaba\.io|sunaba\.network|plc\.directory|bsky\.(?:app|social|network|chat|dev|team|link))\b|did:plc:(?:ar7c4by46qjdydhdevvrndac|hjhlwomi2kwyrss5w5i5l7xq)/gi
 const problems = new Set()
 let scripts = 0
 

@@ -13,8 +13,11 @@ ARG NEXT_PUBLIC_OZONE_PUBLIC_URL
 ARG SUNABA_STAGING_AUDIT
 RUN if [ "$SUNABA_STAGING_AUDIT" = 1 ]; then \
       resolver=node_modules/@atproto-labs/did-resolver/dist/methods/plc.js; \
+      agent_constants=node_modules/@atproto/api/dist/const.js; \
       grep -Fq 'https://plc.directory/' "$resolver" && \
-      sed -i "s|https://plc\.directory/|$NEXT_PUBLIC_PLC_DIRECTORY_URL/|" "$resolver"; \
+      sed -i "s|https://plc\.directory/|$NEXT_PUBLIC_PLC_DIRECTORY_URL/|" "$resolver" && \
+      grep -Fq 'did:plc:ar7c4by46qjdydhdevvrndac' "$agent_constants" && \
+      sed -i "s/did:plc:ar7c4by46qjdydhdevvrndac/$NEXT_PUBLIC_OZONE_SERVICE_DID/" "$agent_constants"; \
     fi && yarn build && rm -rf .next/cache && \
     if [ "$SUNABA_STAGING_AUDIT" = 1 ]; then \
       node audit-staging-ui.mjs ozone-ui "$NEXT_PUBLIC_OZONE_SERVICE_DID" .next; \
