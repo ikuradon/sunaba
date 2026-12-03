@@ -156,3 +156,9 @@ scripts/verify-production --write-test
 `blob.gsn.im` の公開 DNS が MinIO に届かない間だけ、`env/production.env` の `SUNABA_BLOB_HOST_OVERRIDE=149.28.29.200` を設定できます。`scripts/production-compose` が PDS に限り補助 Compose の `extra_hosts` を適用します。上書き中は S3 をパス形式に固定し、接続には既存の `https://blob.gsn.im` と同じ TLS ホスト名を使い、suwako の Traefik を経由します。保全用のコピーと CID 照合を含む切替条件はそのまま適用します。
 
 公開 DNS 修正後、または別の S3 へ移行して接続先を切り替えた後は、同じ変数を空にして `scripts/production-compose up -d --wait --no-deps pds` で PDS を再作成してください。コンテナの `ExtraHosts` から `blob.gsn.im` が消えたことと、同じ実在 CID の読み取りを確認します。S3 接続先・バケット・認証情報は `PDS_BLOBSTORE_S3_*` で設定します。
+
+### Cloudflare R2 への移行（T17、別作業・未実施）
+
+通常の切替は `SUNABA_BLOB_BACKEND=minio` で行う。オーナーは後続作業で `/srv/compose/sunaba-prod/env/r2.env`（0600）に `SUNABA_R2_BUCKET`、`SUNABA_R2_ENDPOINT`、`SUNABA_R2_ACCESS_KEY_ID`、`SUNABA_R2_SECRET_ACCESS_KEY` を記入する。このファイルを置くだけでは接続先は変わらない。
+
+T17 では既存の `sunaba-blobstore` だけを MinIO からコピーし、全 CID を照合する。承認済みの切替時に `SUNABA_BLOB_BACKEND=r2` とし、`SUNABA_BLOB_HOST_OVERRIDE` を空にして PDS を再作成する。R2 側のリージョンは `auto`。実 CID の取得とバックアップの読み取り元を確認する。戻す場合は移行後の書き込みを保全した上で `SUNABA_BLOB_BACKEND=minio` と MinIO の DNS 上書きを戻す。バケットのコピー、実物の照合、バックアップ変更、実際の切替は T12 で行わない。

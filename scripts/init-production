@@ -48,7 +48,7 @@ def select(path, keys):
 def initialize(root, target):
     if target.exists():
         raise ValueError('Production env already exists')
-    entries = {'SUNABA_PUBLIC': 'false', 'SUNABA_BLOB_HOST_OVERRIDE': ''}
+    entries = {'SUNABA_PUBLIC': 'false', 'SUNABA_BLOB_BACKEND': 'minio', 'SUNABA_BLOB_HOST_OVERRIDE': ''}
     for source, keys in SOURCES.items():
         entries.update({RENAMES.get(k, k): v for k, v in select(root / source, keys).items()})
     entries.update({key: secrets.token_hex(32) for key in GENERATED})
