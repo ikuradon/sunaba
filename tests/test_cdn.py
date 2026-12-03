@@ -192,6 +192,9 @@ def contract(compose, port, cids, fixtures):
         image(url('feed_thumbnail', sample), size, 'webp')
     image(url('feed_fullsize', 'long'), (8192, 364), 'webp')
     image(url('download', 'long'), (8192, 364), 'jpg')
+    image(url('download', 'small'), (350, 263), 'jpg')
+    image(url('avatar_thumbnail', 'jpeg-input', '@jpeg'), (128, 128), 'jpg')
+    error(url('download', 'small', '@gif'), 400)
 
     good = url('feed_thumbnail')
     before = source_requests()

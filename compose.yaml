@@ -197,8 +197,25 @@ services:
     command: [node, api.mjs]
     depends_on:
       dataplane: {condition: service_healthy}
-    environment: *bsky-env
+    environment:
+      <<: *bsky-env
+      BSKY_CDN_URL: https://cdn.${SUNABA_DOMAIN}/img
     healthcheck: *node-health
+  cdn:
+    extends: {file: compose.cdn.yaml, service: cdn}
+    networks: [isolated]
+    environment:
+      CDN_TRUSTED_PROXY: traefik
+  imgproxy:
+    extends: {file: compose.cdn.yaml, service: imgproxy}
+    networks: [isolated]
+  cdn-blob:
+    extends: {file: compose.cdn.yaml, service: cdn-blob}
+    networks: [isolated]
+    environment:
+      CDN_BLOB_HOST: api
+    depends_on:
+      api: {condition: service_healthy}
   ingest:
     <<: *appview
     command: [node, ingest.mjs]
@@ -326,3 +343,4 @@ volumes:
   postgres:
   pds:
   relay:
+  cdn-cache:

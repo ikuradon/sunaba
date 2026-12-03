@@ -262,9 +262,11 @@ services:
       traefik.http.services.sunaba-staging-images.loadbalancer.server.port: "8080"
   imgproxy:
     extends: {file: compose.cdn.yaml, service: imgproxy}
+    networks: [cdn-transform, cdn-source]
     profiles: [cdn]
   cdn-blob:
     extends: {file: compose.cdn.yaml, service: cdn-blob}
+    networks: [default, cdn-source]
     profiles: [cdn]
     environment:
       CDN_BLOB_HOST: ${CDN_BLOB_HOST:-staging-api}
@@ -272,7 +274,7 @@ services:
   api-cdn:
     profiles: [cdn-api]
     restart: unless-stopped
-    mem_limit: 1536m
+    mem_limit: 1g
     <<: *appview
     image: ${CDN_APPVIEW_IMAGE:-${STAGING_APPVIEW_IMAGE}}
     command: [node, api.mjs]

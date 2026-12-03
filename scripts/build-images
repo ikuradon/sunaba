@@ -84,8 +84,6 @@ case "$target" in
     app_tag="$app_rev"
     if [[ $target == appview-cdn ]]; then
       app_tag="$app_rev-cdn"
-    else
-      patch --batch -d "$context/atproto" -p1 < appview/image-presets.patch
     fi
     python3 scripts/prepare-appview.py "$context/atproto"
     docker build --target bsky -f "$context/atproto/Dockerfile" -t "sunaba-appview:$app_tag" "$context/atproto"

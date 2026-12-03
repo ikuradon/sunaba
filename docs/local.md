@@ -23,7 +23,7 @@ test -z "$(docker volume ls -q --filter "label=com.docker.compose.project=$COMPO
 
 ## 起動順序
 
-1. 証明書と秘密を生成し、イメージを用意します。PDS は公式配布の OCI 版 `0.4.600`、内部の `@atproto/pds` は `0.6.0` です。参照するイメージの digest とソースのコミットは `compose.yaml` と `scripts/build-images` に固定されています。Docker の一時領域に余裕が必要です。ビルドスクリプト内では umask を `022` に固定します。キャッシュと一時ディレクトリは `~/.cache/sunaba-build/` に作ります。
+1. 証明書と秘密を生成し、イメージを用意します。PDS は公式配布の OCI 版 `0.4.600`、内部の `@atproto/pds` は `0.6.0` です。参照するイメージの digest とソースのコミットは `compose.yaml` と `scripts/build-images` に固定されています。Docker の一時領域に余裕が必要です。ローカルの `cdn`、imgproxy、blob 検証も内部ネットワークのみを使い、`cdn.sunaba.test/img/` と旧 `api.sunaba.test/img/` を配信します。アバターの縮小と保存形式は `python3 tests/test_cdn.py` で検証できます。ビルドスクリプト内では umask を `022` に固定します。キャッシュと一時ディレクトリは `~/.cache/sunaba-build/` に作ります。
 
    ```bash
    scripts/init-local

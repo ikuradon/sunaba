@@ -20,6 +20,11 @@ http:
       rule: 'Host(`api.{{ env "SUNABA_DOMAIN" }}`)'
       service: api
       tls: {}
+    api-images:
+      rule: 'Host(`api.{{ env "SUNABA_DOMAIN" }}`) && PathPrefix(`/img/`)'
+      priority: 100
+      service: cdn
+      tls: {}
     cdn:
       rule: 'Host(`cdn.{{ env "SUNABA_DOMAIN" }}`)'
       service: cdn
@@ -60,7 +65,7 @@ http:
     cdn:
       loadBalancer:
         servers:
-          - url: http://api:3000
+          - url: http://cdn:8080
     social-app:
       loadBalancer:
         servers:

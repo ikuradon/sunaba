@@ -3,7 +3,10 @@ services:
     environment:
       CDN_TRUSTED_PROXY: traefik
     networks: [default, cdn-transform]
+  imgproxy:
+    networks: [cdn-transform, cdn-source]
   cdn-blob:
+    networks: [default, cdn-source]
     environment:
       CDN_BLOB_HOST: fixture
       CDN_BLOB_FALLBACK_HOST: ""
