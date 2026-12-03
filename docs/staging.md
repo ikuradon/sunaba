@@ -11,6 +11,7 @@ free -m
 df -h / /srv/compose "$(docker info --format '{{.DockerRootDir}}')"
 docker version --format '{{.Server.Version}} {{.Server.Os}}/{{.Server.Arch}}'
 docker compose version
+test -s /etc/ssl/certs/ca-certificates.crt
 docker network inspect traefik_network --format '{{.Id}}'
 test ! -e /srv/compose/sunaba-staging
 test -z "$(docker ps -aq --filter label=com.docker.compose.project=sunaba-staging)"
@@ -45,6 +46,8 @@ Cloudflare の DNS レコードはオーナーが設定します。いずれも 
 共有 Traefik の Docker provider、`websecure`、`resolver`（Cloudflare DNS-01）、`traefik_network` を使用します。PDS 本体の `pds.staging.sunaba.network` とハンドル用の `*.pds.staging.sunaba.network` は、別のルーターで証明書を 1 枚ずつ要求します。両方の DNS-01 が同じ `_acme-challenge.pds.staging.sunaba.network` を使うため、初回は PDS 本体の証明書を確認してからワイルドカードのルーターを有効にします。ハンドルは HTTPS の `/.well-known/atproto-did` で検証します。DNS-01 は `_acme-challenge` の CNAME をたどり、既存の `coder.gsn.im` と `at.socl.is` と同様に、一時 TXT を `gsn.im` ゾーンの `suwako.srvr.gsn.im` に作成します。ポートのホスト公開はありません。DB、Tap、ingest、dataplane、bsync、labels、ops は staging の bridge だけに接続します。公開 relay ルーターはヘルス、firehose、Tap が使う `listRepos` を公開し、PDS 登録は bridge 内から管理 API を使います。
 
 PDS の crawler、Tap の upstream、PLC 参照は staging に固定します。登録する PDS は staging の 1 台で、relay の公開 requestCrawl は無効です。PDS が staging relay に送る自動 requestCrawl は HTTP 404 となる構成です。通常の DNS と公開 HTTPS を使う bridge には外向き通信経路があります。AppView と PDS の SSRF 保護を有効にし、公開 PDS は招待制にします。検証では staging 専用のアカウントと招待を使います。
+
+relay は suwako のシステム CA バンドルを読み取り専用で使い、PDS と PLC の公開証明書を検証します。
 
 ## デプロイ
 

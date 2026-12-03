@@ -155,6 +155,12 @@ services:
       DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD:?}@postgres/relay?sslmode=disable
     volumes:
       - relay:/events
+      - type: bind
+        source: /etc/ssl/certs/ca-certificates.crt
+        target: /etc/ssl/certs/ca-certificates.crt
+        read_only: true
+        bind:
+          create_host_path: false
     healthcheck:
       test: [CMD, wget, -qO-, "http://127.0.0.1:2470/xrpc/_health"]
       interval: 5s
