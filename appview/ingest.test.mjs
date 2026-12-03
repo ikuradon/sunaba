@@ -7,17 +7,18 @@ import { cidForLex } from '@atproto/lex-cbor'
 import { handleTapEvent, handleTapFrame, IngestDidResolver, relatedDids } from './ingest-event.mjs'
 import { pruneCounterpartRecords } from './production-counterpart-maintenance.mjs'
 
-test('counterpart DIDs come from follow, reply, quote and like', () => {
+test('counterpart DIDs come from follows and likes, without quote or reply targets', () => {
   const did = 'did:plc:aaaaaaaaaaaaaaaaaaaaaaaa'
   const target = 'did:plc:bbbbbbbbbbbbbbbbbbbbbbbb'
   const ref = { uri: 'at://' + target + '/app.bsky.feed.post/test' }
   const examples = [
     ['app.bsky.graph.follow', { subject: target }],
     ['app.bsky.feed.like', { subject: ref }],
-    ['app.bsky.feed.post', { reply: { root: ref, parent: ref } }],
-    ['app.bsky.feed.post', { embed: { record: { record: ref } } }],
   ]
   for (const [collection, record] of examples) assert.deepEqual(relatedDids({ did, collection, record }), [target])
+  for (const record of [{ reply: { root: ref, parent: ref } }, { embed: { record: { record: ref } } }]) {
+    assert.deepEqual(relatedDids({ did, collection: 'app.bsky.feed.post', record }), [])
+  }
 })
 
 test('backfill and redelivery after lost ack', async t => {

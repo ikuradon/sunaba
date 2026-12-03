@@ -4,6 +4,7 @@ import { decodeAll } from '@atproto/lex-cbor'
 import { websocket } from '@atproto/ws-client'
 import { basic, request } from './local-xrpc.mjs'
 import { identityFetch } from './identity-fetch.mjs'
+import { createReferenceTables } from './reference-queue.mjs'
 import { relationTargets } from './ingest-event.mjs'
 
 const collections = ['app.bsky.graph.follow', 'app.bsky.feed.like', 'app.bsky.feed.post']
@@ -154,6 +155,7 @@ export async function createIngestTables(db) {
   await db.schema.createTable('sunaba_event_version').ifNotExists()
     .addColumn('key', 'text', c => c.primaryKey()).addColumn('rev', 'text')
     .addColumn('time_us', 'bigint').execute()
+  await createReferenceTables(db)
 }
 
 async function chunks(rows, execute) {
@@ -167,6 +169,8 @@ export async function reconcileTracking({ db, members, tapDids, tapRequest, grac
     await chunks(rows, batch => trx.insertInto('sunaba_member').values(batch).execute())
     const records = await trx.selectFrom('record').innerJoin('sunaba_member', 'sunaba_member.did', 'record.did')
       .select(['record.did', 'record.uri', 'record.json'])
+      .where(eb => eb.not(eb.exists(eb.selectFrom('sunaba_reference_only').select('uri')
+        .whereRef('sunaba_reference_only.uri', '=', 'record.uri'))))
       .where(eb => eb.or(collections.map(name => eb('record.uri', 'like', '%/' + name + '/%'))))
       .execute()
     const edges = memberEdges(members, records)

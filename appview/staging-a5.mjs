@@ -70,6 +70,8 @@ function remove(actor, record) {
   })
 }
 const post = (actor, text) => add(actor, 'app.bsky.feed.post', { text: text + ' ' + tag })
+const ref = ({ uri, cid }) => ({ $type: 'com.atproto.repo.strongRef', uri, cid })
+const quote = record => ({ $type: 'app.bsky.embed.record', record: ref(record) })
 const follow = (actor, subject) => add(actor, 'app.bsky.graph.follow', { subject })
 const member = ({ did }) => db.selectFrom('sunaba_member').selectAll().where('did', '=', did).executeTakeFirst()
 const tracked = ({ did }) => db.selectFrom('sunaba_tracking').selectAll().where('did', '=', did).executeTakeFirst()
@@ -97,8 +99,17 @@ try {
   const y = await createAccount(primary, 'a5-local-y', process.env.PDS_ADMIN_PASSWORD)
   const b = await createAccount(outside, 'a5-ext-b', process.env.A5_PDS_ADMIN_PASSWORD)
   const c = await createAccount(outside, 'a5-ext-c', process.env.A5_PDS_ADMIN_PASSWORD)
+  const external = await createAccount(outside, 'a5-ext-refs', process.env.A5_PDS_ADMIN_PASSWORD)
+  const nested = await post(c, 'A5 nested reference stays outside')
+  const quoted = await add(external, 'app.bsky.feed.post', { text: 'A5 direct quote', embed: quote(nested) })
+  const root = await post(external, 'A5 reply root')
+  const parent = await add(external, 'app.bsky.feed.post', { text: 'A5 reply parent',
+    reply: { root: ref(root), parent: ref(root) } })
+  const snapshotTarget = await post(external, 'A5 referenced by counterpart snapshot')
   const earlier = []
-  for (let i = 0; i < 21; i++) earlier.push(await post(b, 'A5 post before follow ' + i))
+  for (let i = 0; i < 20; i++) earlier.push(await post(b, 'A5 post before follow ' + i))
+  earlier.push(await add(b, 'app.bsky.feed.post', { text: 'A5 quote in counterpart snapshot',
+    embed: quote(snapshotTarget) }))
   const first = earlier.at(-1)
   await until('A4 new primary account automatically indexed', async () => {
     const row = await member(x)
@@ -132,6 +143,31 @@ try {
     assert.deepEqual(earlier.filter(record => !uris.has(record.uri)), [earlier[0]])
     return { row, reasons, filter, oldPost, snapshot, visiblePosts: uris.size }
 
+  })
+  await until('T23 counterpart snapshot resolves its direct quote', async () => {
+    const { posts } = await xrpc(api, 'app.bsky.feed.getPosts', { uris: first.uri })
+    return posts[0]?.embed?.record?.uri === snapshotTarget.uri &&
+      posts[0]?.embed?.record?.$type === 'app.bsky.embed.record#viewRecord'
+  })
+  const memberQuote = await add(x, 'app.bsky.feed.post', { text: 'A5 member quote', embed: quote(quoted) })
+  const memberReply = await add(x, 'app.bsky.feed.post', { text: 'A5 member reply',
+    reply: { root: ref(root), parent: ref(parent) } })
+  await until('T23 member quote, parent, root and profile resolve', async () => {
+    const { posts } = await xrpc(api, 'app.bsky.feed.getPosts', { uris: memberQuote.uri })
+    const { thread } = await xrpc(api, 'app.bsky.feed.getPostThread', { uri: memberReply.uri })
+    const rootPost = await xrpc(api, 'app.bsky.feed.getPosts', { uris: root.uri })
+    const profile = await xrpc(api, 'app.bsky.actor.getProfile', { actor: external.did })
+    if (posts[0]?.embed?.record?.$type !== 'app.bsky.embed.record#viewRecord' ||
+        posts[0].embed.record.uri !== quoted.uri || thread.parent?.post?.uri !== parent.uri ||
+        !rootPost.posts.some(item => item.uri === root.uri) ||
+        profile.displayName !== 'staging A5 a5-ext-refs') return
+    const filter = await wanted()
+    assert(!await tracked(external) && !await tap(external) && !filter.wantedDids.includes(external.did))
+    assert(!await tracked(c) && !await tap(c) && !filter.wantedDids.includes(c.did))
+    const nestedRecord = await db.selectFrom('record').select('uri').where('uri', '=', nested.uri).executeTakeFirst()
+    const nestedJob = await db.selectFrom('sunaba_reference_job').select('uri').where('uri', '=', nested.uri).executeTakeFirst()
+    assert(!nestedRecord && !nestedJob, 'A referenced post must not seed another job')
+    return { quote: quoted.uri, root: root.uri, parent: parent.uri, nested: 'absent', filter }
   })
   const live = await post(b, 'A5 live external post')
   await until('A2 live Jetstream author feed and follower timeline', async () => {

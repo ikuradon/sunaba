@@ -8,6 +8,9 @@ import { IdResolver } from '@atproto/identity'
 import { handleTapEvent, IngestDidResolver } from './ingest-event.mjs'
 import { orderedIngest } from './ingest-order.mjs'
 import { identityFetch } from './identity-fetch.mjs'
+import { observePostReferences } from './reference-queue.mjs'
+import { pacedFetch, referencesPaused } from './reference-fetch-budget.mjs'
+import { referenceBatch } from './referenced-records.mjs'
 import { snapshotBatch } from './counterpart-snapshot.mjs'
 import { healthServer } from './worker-health.mjs'
 import { counterpartCollections, jetstreamEvent, jetstreamOptions, wantedDids } from './jetstream-event.mjs'
@@ -30,8 +33,9 @@ process.once('SIGTERM', () => shutdown.abort())
 const database = new Database({ url: process.env.DATABASE_URL })
 const db = database.db
 const plcUrl = process.env.BSKY_DID_PLC_URL
+const limitedFetch = pacedFetch(identityFetch)
 const timedFetch = async (url, init) => {
-  const response = await identityFetch(url, {
+  const response = await limitedFetch(url, {
     ...init, signal: AbortSignal.any([AbortSignal.timeout(8000), ...(init?.signal ? [init.signal] : [])]),
   })
   // The upstream did:web resolver otherwise treats every HTTP error as a missing DID.
@@ -48,7 +52,7 @@ const subscription = new RepoSubscription({ service: '', db: database, idResolve
 const inlineAggregates = process.env.SUNABA_INLINE_AGGREGATES === 'true'
 const receive = orderedIngest(db, handleTapEvent({
   db: database, subscription, inlineAggregates, hydrateActor: true,
-}), 'jetstream', 'counterpart', database)
+}), 'jetstream', 'counterpart', database, observePostReferences)
 const collections = process.env.SUNABA_LIMIT_COUNTERPART_COLLECTIONS === 'true' ? counterpartCollections : undefined
 const dictionary = endpoints.length ? await readFile(new URL('./jetstream-zstd.dict', import.meta.url)) : null
 let overflow = 0
@@ -146,10 +150,16 @@ async function connect(endpoint, initialDids) {
   }
 }
 let snapshotTask
-const snapshotTimer = endpoints.length && setInterval(() => {
+const backfillOptions = { db, index: subscription.indexingSvc, resolver: snapshotResolver, stats, fetchRecord: limitedFetch }
+const snapshotTimer = setInterval(() => {
   if (snapshotTask || shutdown.signal.aborted) return
-  snapshotTask = snapshotBatch({ db, index: subscription.indexingSvc, resolver: snapshotResolver, stats })
-    .catch(error => console.warn('Counterpart snapshot batch failed', { kind: error.name, code: error.code }))
+  snapshotTask = (async () => {
+    if (endpoints.length) {
+      await snapshotBatch(backfillOptions).catch(error =>
+        console.warn('Counterpart snapshot batch failed', { kind: error.name, code: error.code }))
+    }
+    if (!shutdown.signal.aborted && !await referencesPaused()) await referenceBatch(backfillOptions)
+  })().catch(error => console.warn('Referenced record batch failed', { kind: error.name, code: error.code }))
     .finally(() => { snapshotTask = undefined })
 }, 2000)
 try {
