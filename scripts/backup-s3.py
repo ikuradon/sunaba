@@ -6,10 +6,12 @@ import hmac
 import http.client
 import ipaddress
 import json
+import os
 import pathlib
 import re
 import socket
 import ssl
+import stat
 import sys
 import urllib.parse
 
@@ -67,11 +69,38 @@ def container_override(container, env, manual):
 
 
 def metadata_result(status):
+    if status == 403:
+        return "denied"
+    if status == 404:
+        return "unavailable"
     if status == 501:
         return "unsupported"
     if 500 <= status <= 599:
         return "failed"
     return "received"
+
+
+def use_r2_read_credentials(config, url, path):
+    if not url.hostname.endswith(".r2.cloudflarestorage.com"):
+        return
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return
+    try:
+        with os.fdopen(fd) as credentials:
+            info = os.fstat(credentials.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != 0 or stat.S_IMODE(info.st_mode) != 0o600:
+                raise ValueError("R2 backup credentials must be a root-owned regular file with mode 0600")
+            settings = json.load(credentials)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        raise ValueError("Invalid R2 backup credentials JSON") from None
+    keys = ("ACCESS_KEY_ID", "SECRET_ACCESS_KEY")
+    if not isinstance(settings, dict) or settings.keys() != set(keys) or not all(
+        isinstance(settings[key], str) and re.fullmatch(r"[!-~]+", settings[key]) for key in keys
+    ):
+        raise ValueError("Invalid R2 backup credentials fields")
+    config.update(settings)
 
 
 class DirectHTTPSConnection(http.client.HTTPSConnection):
@@ -123,6 +152,8 @@ def main():
     container = json.loads(inspect_path.read_text())[0]
     env = dict(line.split("=", 1) for line in container["Config"]["Env"])
     bucket, url, address, config = connection_settings(env, container_override(container, env, override))
+    if len(sys.argv) > 4:
+        use_r2_read_credentials(config, url, pathlib.Path(sys.argv[4]))
     (output / ".s3-rclone-env").write_text(
         "".join(f"RCLONE_CONFIG_PDS_{key}={value}\n" for key, value in config.items())
     )

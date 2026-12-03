@@ -4,6 +4,7 @@ from contextlib import closing
 import hashlib
 import json
 from pathlib import Path
+import re
 import runpy
 import sqlite3
 import ssl
@@ -27,6 +28,32 @@ class BackupIntegrityTest(unittest.TestCase):
         return subprocess.run(
             [sys.executable, SCRIPTS / script, *args], capture_output=True, text=True,
         )
+
+    def test_rollback_key_list_accepts_blob_keys_and_rejects_unsafe_paths(self):
+        script = (SCRIPTS / "migrate-production-blobs").read_text()
+        match = re.search(r"""jq -r '([^']+)' "\$work/new-keys\.json" """, script)
+        self.assertIsNotNone(match, "Rollback key validation must guard the rclone file list")
+
+        valid = [
+            "blocks/did:plc:fwetqlbl2shpywa6yuge3prw/bafkreifnxt2aepelhecjtrgnrncdngurx4ycmhktovo7rcfuuitrhdlmhm",
+            "blocks/did:web:actor0.example/bafkreifnxt2aepelhecjtrgnrncdngurx4ycmhktovo7rcfuuitrhdlmhm",
+        ]
+
+        def validate(keys):
+            return subprocess.run(
+                ["jq", "-r", match[1]], input=json.dumps(keys), capture_output=True, text=True,
+            )
+
+        result = validate(valid)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines(), valid)
+
+        for key in ("blocks/a\0b", "blocks/a\nb", "blocks/a\tb", "blocks/a\x1fb", "blocks/../b", "/blocks/b"):
+            with self.subTest(key=key):
+                result = validate([key])
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.stdout, "")
+                self.assertIn("Invalid S3 key", result.stderr)
 
     def actor_fixture(self):
         source = self.root / "source"
@@ -195,8 +222,41 @@ class BackupIntegrityTest(unittest.TestCase):
             module["container_override"](container, env, "s3.example.test:192.0.2.9")
         env["PDS_BLOBSTORE_S3_ENDPOINT"] = "https://example.r2.test"
         self.assertEqual(module["container_override"](container, env, ""), "")
+        self.assertEqual(module["metadata_result"](403), "denied")
+        self.assertEqual(module["metadata_result"](404), "unavailable")
         self.assertEqual(module["metadata_result"](501), "unsupported")
         self.assertEqual(module["metadata_result"](503), "failed")
+
+    def test_optional_r2_backup_credentials(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from urllib.parse import urlsplit
+
+        module = runpy.run_path(str(SCRIPTS / "backup-s3.py"))
+        use_credentials = module["use_r2_read_credentials"]
+        path = self.root / "r2-credentials.json"
+        url = urlsplit("https://account.r2.cloudflarestorage.com")
+        config = {"ACCESS_KEY_ID": "pds-id", "SECRET_ACCESS_KEY": "pds-secret"}
+        use_credentials(config, url, path)
+        self.assertEqual(config["ACCESS_KEY_ID"], "pds-id")
+        path.write_text('{"ACCESS_KEY_ID":"read-id","SECRET_ACCESS_KEY":"read-secret"}')
+        path.chmod(0o644)
+        use_credentials(config, urlsplit("https://minio.example.test"), path)
+        self.assertEqual(config["ACCESS_KEY_ID"], "pds-id")
+        with self.assertRaisesRegex(ValueError, "mode 0600"):
+            use_credentials(config, url, path)
+        path.chmod(0o600)
+        info = path.stat()
+        with patch.object(module["os"], "fstat", return_value=SimpleNamespace(st_uid=0, st_mode=info.st_mode)):
+            use_credentials(config, url, path)
+            self.assertEqual(config, {"ACCESS_KEY_ID": "read-id", "SECRET_ACCESS_KEY": "read-secret"})
+            path.write_text('{"ACCESS_KEY_ID":"partial"}')
+            with self.assertRaisesRegex(ValueError, "Invalid R2 backup credentials fields"):
+                use_credentials(config, url, path)
+        link = self.root / "r2-link.json"
+        link.symlink_to(path)
+        with self.assertRaises(OSError):
+            use_credentials(config, url, link)
 
     def test_s3_gate_checks_full_inventory_and_actor_paths(self):
         contents = [b"first", b"second"]

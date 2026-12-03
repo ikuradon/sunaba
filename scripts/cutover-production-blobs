@@ -1,0 +1,87 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+umask 077
+[[ $EUID == 0 && $(hostname -s) == suwako ]] || { echo 'Run as root on suwako' >&2; exit 1; }
+cd /srv/compose/sunaba-prod
+references=${1:?Pass the pds-blob-references.json from the verified MinIO backup}
+exec 9>/srv/backup/sunaba/.lock
+flock -n 9 || { echo 'Another backup or cutover is running' >&2; exit 1; }
+grep -qx 'SUNABA_BLOB_BACKEND=minio' env/production.env
+grep -qx 'SUNABA_BLOB_HOST_OVERRIDE=149.28.29.200' env/production.env
+unset SUNABA_BLOB_BACKEND SUNABA_BLOB_HOST_OVERRIDE
+base=$(mktemp -d /srv/backup/sunaba/.blob-cutover.XXXXXXXX)
+printf 'Private cutover logs and original env: %s\n' "$base"
+sha256sum -- "$0" scripts/migrate-production-blobs
+svc=sunaba-prod-pds
+container=sunaba-prod-sunaba-prod-pds-1
+stamp() { date -u '+%Y-%m-%dT%H:%M:%S.%NZ'; }
+snapshot() {
+  docker inspect --format '{{.Name}} {{.Id}} {{.State.Status}} {{with index .State "Health"}}{{.Status}}{{end}}' $(docker ps -aq) |
+    awk -v pds="/$container" '$1 != pds { print $2, $3, $4 }' | sort
+}
+resources() {
+  awk '/^MemAvailable:/ {print; exit !($2 >= 40*1024*1024)}' /proc/meminfo
+}
+existing() {
+  local did cid
+  read -r did cid < <(jq -er '[.[] | select(.key | startswith("blocks/"))][0].key | split("/") | .[1:] | @tsv' "$references")
+  curl -fsS --max-time 10 --retry 2 -G https://sunaba.io/xrpc/com.atproto.sync.getBlob \
+    --data-urlencode "did=$did" --data-urlencode "cid=$cid" |
+    python3 -c 'import base64,hashlib,sys; data=sys.stdin.buffer.read(); cid="b"+base64.b32encode(bytes.fromhex("01551220")+hashlib.sha256(data).digest()).decode().lower().rstrip("="); assert cid == sys.argv[1]; print(f"Existing getBlob CID matched ({len(data)} bytes)")' "$cid"
+}
+resources
+snapshot >"$base/containers.before"
+existing
+cp -p env/production.env "$base/production.env.minio"
+next_env=$(mktemp env/.production.env.blobs.XXXXXXXX)
+r2_started=false
+start_pds() {
+  scripts/production-compose up -d --wait --wait-timeout 45 --no-deps "$svc" >>"$base/compose.log" 2>&1
+}
+rollback() {
+  local rc=$?
+  trap - EXIT
+  trap '' INT TERM
+  if ((rc)); then
+    if "$r2_started"; then
+      # The R2 PDS may already have accepted new writes.
+      if ! scripts/production-compose stop "$svc" >>"$base/compose.log" 2>&1 ||
+        ! scripts/migrate-production-blobs rollback-check; then
+        echo "Cannot verify a return to MinIO without losing writes; retaining R2. See $base" >&2
+        start_pds || echo "R2 PDS restart failed; see $base/compose.log" >&2
+        rm -f -- "$next_env"
+        exit 2
+      fi
+    fi
+    echo "Cutover failed; restoring MinIO configuration at $(stamp)"
+    if ! cp -p "$base/production.env.minio" "$next_env" || ! mv -f "$next_env" env/production.env ||
+      ! start_pds || ! existing; then
+      echo "MinIO restore failed; original env and logs are at $base" >&2
+      rm -f -- "$next_env"
+      exit 2
+    fi
+  fi
+  rm -f -- "$next_env"
+  exit "$rc"
+}
+trap 'rm -f -- "$next_env"' EXIT
+sed -E '/^SUNABA_BLOB_HOST_OVERRIDE=/d; s/^SUNABA_BLOB_BACKEND=minio$/SUNABA_BLOB_BACKEND=r2/' env/production.env >"$next_env"
+grep -qx 'SUNABA_BLOB_BACKEND=r2' "$next_env"
+SUNABA_BLOB_BACKEND=r2 SUNABA_BLOB_HOST_OVERRIDE= scripts/production-compose config --quiet >>"$base/compose.log" 2>&1
+trap rollback EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+echo "PDS stop requested $(stamp)"
+scripts/production-compose stop "$svc" >>"$base/compose.log" 2>&1
+scripts/migrate-production-blobs copy-verify
+resources
+snapshot | cmp -s "$base/containers.before" -
+mv -f "$next_env" env/production.env
+r2_started=true
+start_pds
+existing
+echo "PDS public getBlob verified $(stamp)"
+docker inspect --format '{{json .HostConfig.ExtraHosts}}' "$container" | jq -e '(. // []) | all(startswith("blob.gsn.im:") | not)' >/dev/null
+resources
+snapshot >"$base/containers.after"
+cmp -s "$base/containers.before" "$base/containers.after"
