@@ -54,6 +54,8 @@ systemctl list-timers sunaba-backup.timer
 
 2026-12-03 の旧構成試験で、専用 project 名を使った両 Compose の `config` と、全 6 DB の隔離復元および行数照合、Ozone のマイグレーション、旧・新 PDS の 2 repo 取得を確認した。suwako の MinIO に接続して S3 実データ 20 件、5,247,715 B を保全し、15 件の raw CID を照合した。バージョニングとライフサイクル設定はなかった。旧構成を公開起動する `compose up`、イメージの実 load・再タグ付け、本番サービスへの復旧は未試験。
 
+新構成では 2026-12-03 に suwako の `/usr/local/libexec/sunaba-backup` から完全世代を取得した。隔離復元で対象 5 DB の行数、3 repo の PDS API、15 件の raw CID を照合し、3 アカウントの KEM 鍵をアーカイブで確認した。この試験の成功後、上記の timer を有効にした。
+
 ## 実際の復旧
 
 復旧は影響範囲と停止中の書き込みを確認し、稼働データを退避してから空の復元先に行う。この例は root の Bash で実行する。日付とパスを選択した復元先に合わせる。
