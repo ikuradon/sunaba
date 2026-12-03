@@ -177,4 +177,4 @@ a5=(scripts/staging-compose -f compose.staging.a5.yaml --env-file env/a5.env --p
 "${a5[@]}" --profile '*' down
 ```
 
-テストは公開の PDS 2 台目の DID を照合してから外部アカウントの追跡を試します。初回のプロフィールと投稿 20 件、Jetstream での更新・削除、追跡が連鎖しないこと、主 relay への登録と解除によるロール移動を検証します。実行結果は stdout に JSON 行で出ます。profile と staging 専用 DB・PDS volume は次回の試験用に保持します。通常運用ではベース構成だけを使い、試験 profile は停止します。
+テストは公開の PDS 2 台目の DID を照合してから外部アカウントの追跡を試します。初回のプロフィールと投稿 20 件、Jetstream での更新・削除、追跡が連鎖しないこと、主 relay への登録と解除によるロール移動を検証します。メンバーの引用・返信と相手の初回 20 件の引用が解決し、引用先から先の参照や追跡が増えないことも確認します。実行結果は stdout に JSON 行で出ます。profile と staging 専用 DB・PDS volume は次回の試験用に保持します。通常運用ではベース構成だけを使い、試験 profile は停止します。

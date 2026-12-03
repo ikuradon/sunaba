@@ -31,10 +31,6 @@ export function relationTargets({ record, collection, did }) {
   if (collection === 'app.bsky.graph.follow') add(record.subject, 'follow')
   if (collection === 'app.bsky.feed.like') add(subjectDid(record.subject?.uri), 'like')
   if (collection === 'app.bsky.feed.post') {
-    add(subjectDid(record.reply?.parent?.uri), 'reply')
-    add(subjectDid(record.reply?.root?.uri), 'reply')
-    const quote = record.embed?.record
-    add(subjectDid(quote?.uri ?? quote?.record?.uri), 'quote')
     for (const facet of Array.isArray(record.facets) ? record.facets : []) {
       for (const feature of Array.isArray(facet?.features) ? facet.features : []) {
         if (feature?.$type === 'app.bsky.richtext.facet#mention') add(feature.did, 'mention')

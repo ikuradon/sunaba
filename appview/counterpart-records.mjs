@@ -1,3 +1,4 @@
+import { DidNotFoundError } from '@atproto/identity'
 import { cidForLex } from '@atproto/lex-cbor'
 import { parseCid } from '@atproto/lex-data'
 import { jsonToLex } from '@atproto/lex-json'
@@ -79,8 +80,9 @@ async function verifiedRecord(did, collection, row) {
   return { uri, cid, value }
 }
 
-async function verifyOrSkip(did, collection, row, position, logger) {
+async function verifyOrSkip(did, collection, row, position, logger, expectedUri) {
   try {
+    if (expectedUri && row?.uri !== expectedUri) throw new Error('Unexpected PDS record URI')
     return await verifiedRecord(did, collection, row)
   } catch (error) {
     // The response fields and validation messages can contain arbitrary PDS data.
@@ -88,11 +90,20 @@ async function verifyOrSkip(did, collection, row, position, logger) {
   }
 }
 
+export async function fetchReferencedPost(origin, uri, fetchRecord = identityFetch, logger = console) {
+  return fetchSingleRecord(origin, uri, fetchRecord, logger)
+}
+
 export async function fetchProfile(origin, did, fetchRecord = identityFetch, logger = console) {
+  return fetchSingleRecord(origin, new AtUri(profileUri(did)), fetchRecord, logger)
+}
+
+async function fetchSingleRecord(origin, uri, fetchRecord, logger) {
   const row = await recordRequest(origin, 'getRecord', {
-    repo: did, collection: profileCollection, rkey: 'self',
+    repo: uri.host, collection: uri.collection, rkey: uri.rkey,
   }, fetchRecord)
-  return row === undefined ? null : verifyOrSkip(did, profileCollection, row, 1, logger)
+  if (row === undefined) return null
+  return verifyOrSkip(uri.host, uri.collection, row, 1, logger, uri.toString())
 }
 
 export async function fetchPosts(origin, did, fetchRecord = identityFetch, logger = console) {
@@ -137,4 +148,31 @@ export function withCounterpart(db, did, apply) {
       .where('did', '=', did).forShare().executeTakeFirst()
     if (tracked?.role === 'counterpart') return apply(trx, tracked)
   })
+}
+
+export const missingTtl = 24 * 60 * 60 * 1000
+const maxBackoff = 6 * 60 * 60 * 1000
+const maxExponent = Math.ceil(Math.log2(maxBackoff / 5000))
+
+export function nextFetchRetry(error, previousAttempts, now = Date.now()) {
+  const absent = error instanceof DidNotFoundError || error instanceof CounterpartRepoNotFound
+  const attempts = absent ? 0 : Math.min(previousAttempts + 1, maxExponent)
+  const delay = absent ? missingTtl : Math.min(maxBackoff, 5000 * 2 ** attempts)
+  return { attempts, retry_at: now + delay }
+}
+
+export function actorIsUnavailable(actor) {
+  return actor?.upstreamStatus != null || actor?.takedownRef != null
+}
+
+export async function readActorState(db, did) {
+  return db.selectFrom('actor').select(['did', 'upstreamStatus', 'takedownRef'])
+    .where('did', '=', did).executeTakeFirst()
+}
+
+export async function ensureSnapshotActor(trx, did, verifiedHandle) {
+  const values = { did, indexedAt: new Date().toISOString() }
+  await trx.insertInto('actor').values({ ...values, handle: verifiedHandle })
+    .onConflict(c => c.doNothing()).execute()
+  if (verifiedHandle) await trx.insertInto('actor').values(values).onConflict(c => c.doNothing()).execute()
 }

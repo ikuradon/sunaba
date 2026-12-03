@@ -104,7 +104,7 @@ test('snapshot batch retries temporary failures and skips bad individual records
     await db.schema.createTable('actor').addColumn('did', 'text', c => c.primaryKey())
       .addColumn('upstreamStatus', 'text').addColumn('takedownRef', 'text').execute()
     await db.schema.createTable('record').addColumn('uri', 'text', c => c.primaryKey())
-      .addColumn('priority', 'integer').execute()
+      .addColumn('priority', 'integer').addColumn('cid', 'text').execute()
     await db.insertInto('actor').values({ did }).execute()
     await db.insertInto('sunaba_tracking').values({ did, role: 'counterpart' }).execute()
     const jobs = db.selectFrom('sunaba_counterpart_snapshot').selectAll().where('did', '=', did)
@@ -132,11 +132,11 @@ test('snapshot batch retries temporary failures and skips bad individual records
         if (pdsStatus) return Response.json({}, { status: pdsStatus })
         return Response.json(url.includes('getRecord') ? row : { records: posts })
       },
-      index: { indexRecord: async (uri, _cid, _value, _action, _time, options) => {
+      index: { indexRecord: async (uri, cid, _value, _action, _time, options) => {
         assert.equal(options.disableNotifs, true)
         if (uri.collection === collection) throw new LexValidationError([])
         await db.insertInto('record').values({
-          uri: String(uri), priority: uri.rkey === 'bad-db' ? 'invalid' : 1,
+          uri: String(uri), cid: String(cid), priority: uri.rkey === 'bad-db' ? 'invalid' : 1,
         }).execute()
       } },
     })

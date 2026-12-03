@@ -1,10 +1,7 @@
 import { randomUUID } from 'node:crypto'
-import { DidNotFoundError } from '@atproto/identity'
-import { CounterpartRepoNotFound, fetchPosts, fetchProfile, insertMissingRecord, pdsOrigin, profileUri, withCounterpart } from './counterpart-records.mjs'
+import { actorIsUnavailable, ensureSnapshotActor, fetchPosts, fetchProfile, insertMissingRecord, missingTtl, nextFetchRetry, pdsOrigin, profileUri, readActorState, withCounterpart } from './counterpart-records.mjs'
 
-const missingTtl = 24 * 60 * 60 * 1000
-const maxBackoff = 6 * 60 * 60 * 1000
-const maxExponent = Math.ceil(Math.log2(maxBackoff / 5000))
+import { enqueueReferences } from './reference-queue.mjs'
 
 export async function applySnapshot(db, job, apply) {
   return withCounterpart(db, job.did, async trx => {
@@ -12,10 +9,9 @@ export async function applySnapshot(db, job, apply) {
       .where('did', '=', job.did).executeTakeFirst()
     const blocked = await trx.selectFrom('sunaba_counterpart_blocked').select('did')
       .where('did', '=', job.did).executeTakeFirst()
-    const actor = await trx.selectFrom('actor').select(['upstreamStatus', 'takedownRef'])
-      .where('did', '=', job.did).executeTakeFirst()
+    const actor = await readActorState(trx, job.did)
     if (!current || current.generation !== job.generation || blocked ||
-        actor?.upstreamStatus != null || actor?.takedownRef != null) return
+        actorIsUnavailable(actor)) return
     return apply(trx)
   })
 }
@@ -58,13 +54,7 @@ export async function snapshotBatch({ db, index, resolver, stats, fetchRecord, l
           const verifiedHandle = !actor && await resolver.handle.resolve(handle).catch(() => null) === did
             ? handle.toLowerCase() : null
           const accepted = await applySnapshot(db, job, async trx => {
-            if (!actor) {
-              // The DID document and handle were verified outside the transaction.
-              const values = { did, indexedAt: new Date().toISOString() }
-              await trx.insertInto('actor').values({ ...values, handle: verifiedHandle })
-                .onConflict(c => c.doNothing()).execute()
-              await trx.insertInto('actor').values(values).onConflict(c => c.doNothing()).execute()
-            }
+            if (!actor) await ensureSnapshotActor(trx, did, verifiedHandle)
             if (record) await insertMissingRecord(trx, index, did, record, logger)
             profileDone = record !== null
             await update(trx, { profile_done: profileDone })
@@ -74,7 +64,10 @@ export async function snapshotBatch({ db, index, resolver, stats, fetchRecord, l
         }
         const records = job.posts_done ? [] : await fetchPosts(origin, did, fetchRecord, logger)
         const accepted = await applySnapshot(db, job, async trx => {
-          for (const record of records) await insertMissingRecord(trx, index, did, record, logger)
+          for (const record of records) {
+            await insertMissingRecord(trx, index, did, record, logger)
+            await enqueueReferences(trx, record, true)
+          }
           await update(trx, { posts_done: true, attempts: 0, retry_at: profileDone ? null : Date.now() + missingTtl })
           return true
         })
@@ -83,13 +76,11 @@ export async function snapshotBatch({ db, index, resolver, stats, fetchRecord, l
       hosts.set(origin, hostJob.catch(() => {}))
       await hostJob
     } catch (error) {
-      const absent = error instanceof DidNotFoundError || error instanceof CounterpartRepoNotFound
-      if (!absent) stats.snapshotFailures = (stats.snapshotFailures ?? 0) + 1
-      logger.warn(absent ? 'Counterpart unavailable' : 'Counterpart snapshot failed',
+      const retry = nextFetchRetry(error, job.attempts)
+      if (retry.attempts) stats.snapshotFailures = (stats.snapshotFailures ?? 0) + 1
+      logger.warn(retry.attempts ? 'Counterpart snapshot failed' : 'Counterpart unavailable',
         { did, kind: error.name, code: error.code, httpStatus: error.httpStatus })
-      const attempts = absent ? 0 : Math.min(job.attempts + 1, maxExponent)
-      const delay = absent ? missingTtl : Math.min(maxBackoff, 5000 * 2 ** attempts)
-      await applySnapshot(db, job, trx => update(trx, { attempts, retry_at: Date.now() + delay }))
+      await applySnapshot(db, job, trx => update(trx, retry))
     }
   }))
   const waiting = await db.selectFrom('sunaba_counterpart_snapshot').select(eb => [

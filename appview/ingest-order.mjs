@@ -6,7 +6,7 @@ export async function lockDid(trx, did) {
 
 // Tap and Jetstream can see different revisions of the same record during
 // backfill. A DID lock also serializes deletes with account events.
-export function orderedIngest(db, receive, source, scope = source === 'jetstream' ? 'counterpart' : undefined, database) {
+export function orderedIngest(db, receive, source, scope = source === 'jetstream' ? 'counterpart' : undefined, database, observe) {
   return async (event, { ack }) => {
     const persist = async (trx, txn) => {
       await lockDid(trx, event.did)
@@ -21,7 +21,7 @@ export function orderedIngest(db, receive, source, scope = source === 'jetstream
         .where('key', '=', key).executeTakeFirst()
       if (rev && previous?.rev && rev < previous.rev) return
       if (time_us && previous?.time_us && time_us <= Number(previous.time_us)) return
-      const account = database && event.type === 'identity' && event.status !== undefined
+      const account = (database || observe) && event.type === 'identity' && event.status !== undefined
       if (account && !event.isActive) {
         // Establish the guard before a potentially non-atomic upstream unindex.
         // Keep it even if the event must be replayed.
@@ -29,6 +29,7 @@ export function orderedIngest(db, receive, source, scope = source === 'jetstream
           .onConflict(c => c.column('did').doNothing()).execute()
       }
       await receive(event, { ack: async () => {}, txn })
+      if (observe) await observe(trx, event)
       if (account && event.isActive) {
         const blocked = await trx.deleteFrom('sunaba_counterpart_blocked')
           .where('did', '=', event.did).returning('did').executeTakeFirst()

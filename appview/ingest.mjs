@@ -5,6 +5,7 @@ import { websocket } from '@atproto/ws-client'
 import { handleTapEvent, handleTapFrame, IngestDidResolver } from './ingest-event.mjs'
 import { identityFetch } from './identity-fetch.mjs'
 import { createIngestTables, membership } from './membership.mjs'
+import { observePostReferences } from './reference-queue.mjs'
 import { orderedIngest } from './ingest-order.mjs'
 import { tapEventQueue } from './ingest-queue.mjs'
 import { healthServer } from './worker-health.mjs'
@@ -40,7 +41,7 @@ const members = relay && membership({ db: db.db, resolver: idResolver.did,
 const index = handleTapEvent({ db, subscription,
   inlineAggregates: process.env.SUNABA_INLINE_AGGREGATES === 'true',
   addRepos: members ? undefined : dids => tapRequest('add', dids) })
-const ingest = members ? orderedIngest(db.db, index, 'tap', 'member') : index
+const ingest = members ? orderedIngest(db.db, index, 'tap', 'member', undefined, observePostReferences) : index
 const schedule = tapEventQueue()
 const receive = handleTapFrame({
   onEvent: (event, options) => schedule(event, async () => {
