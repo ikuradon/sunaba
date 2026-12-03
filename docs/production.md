@@ -561,7 +561,7 @@ systemctl list-timers sunaba-accesslog.timer
 journalctl -u sunaba-accesslog.service -n 50
 ```
 
-10 分ごとに回転済みの `access.log.N.gz` を読み、対象の 2 ドメインとそのサブドメインのリクエスト行を `/var/log/sunaba-access`（root 専用）に gzip で保管します。回転ファイルごとに保管し、最終応答から 49 時間を過ぎたファイルと、合計 256 MiB を超える分の古いファイルを削除します。初回は Traefik 側に残る分から観測を開始します。運用者は `journalctl -u sunaba-accesslog.service -p warning` と最新の採取件数を確認します。
+10 分ごとに回転済みの `access.log.N.gz` を読み、対象の 2 ドメインとそのサブドメインのリクエスト行を `/var/log/sunaba-access`（root 専用）に gzip で保管します。回転ファイルごとに保管し、最終応答から 49 時間を過ぎたファイルと、合計 256 MiB を超える分の古いファイルを削除します。初回は Traefik 側に残る分から観測を開始します。運用者は `journalctl -u sunaba-accesslog.service -p warning` と最新の採取件数を確認します。 採取サービスの失敗状態は `systemctl --failed` で確認し、失敗時は `journalctl -u sunaba-accesslog.service` で原因を確認します。
 
 解除時は timer と採取サービスを停止し、設置した unit とスクリプトを外します。アクセスログの保管ディレクトリは保持します。
 
@@ -648,7 +648,7 @@ CDN 起動前に毎回 `findmnt --mountpoint /srv/sunaba-cdn-cache` と `test -d
 | Cache Key | 既定。ホスト、パス、大文字小文字と形式接尾辞を保持 |
 | Serve stale content while revalidating | Off |
 
-このルールに対して Origin Cache Control を有効にし、Cache Reserve、Polish と画像形式の自動変換を無効にします。200 の origin ヘッダは `public, max-age=300, s-maxage=1500` です。有効化後に CDN ホストで同一 URL の 200 が `CF-Cache-Status: MISS` → `HIT` になること、Tiered Cache でも `Age` が 1500 秒を超えないこと、400・404・429・503 が保存されないことを必ず確認します。NGINX の 30 分、edge の 25 分、ブラウザの 5 分を合計して最大 1 時間です。 [Cloudflare Cache Rules の設定](https://developers.cloudflare.com/cache/how-to/cache-rules/settings/)
+Edge TTL は表のとおりオリジンの Cache-Control に従う設定にし、Cache Reserve、Polish と画像形式の自動変換を無効にします。200 の origin ヘッダは `public, max-age=300, s-maxage=1500` です。設定後に CDN ホストで同一 URL の 200 が `CF-Cache-Status: MISS` → `HIT` になること、Tiered Cache でも `Age` が 1500 秒を超えないこと、400・404・429・503 が保存されないことを必ず確認します。NGINX の 30 分、edge の 25 分、ブラウザの 5 分を合計して最大 1 時間です。 [Cloudflare Cache Rules の設定](https://developers.cloudflare.com/cache/how-to/cache-rules/settings/)
 
 閲覧者 IP 単位の制限は **Security → WAF → Rate limiting rules** で CDN ホストと `/img/` に一致する規則を管理します。Method がプランで利用できれば上記と同じ式を使用し、利用できなければ host と path の条件を使用します。計数は IP 単位、初期値は 200 件 / 10 秒、動作は Block、適用時間は 10 秒を選びます。プランが対応していればキャッシュ HIT を計数から除きます。閾値または期間の選択肢が異なる場合は、40 件の初回 burst が通る値を選びます。 [Cloudflare Rate Limiting Rules](https://developers.cloudflare.com/waf/rate-limiting-rules/)
 
