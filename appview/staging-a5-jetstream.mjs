@@ -62,7 +62,7 @@ function emit(event) {
 let cursor
 const pds = 'http://a5-pds:3000'
 for await (const bytes of websocket(() => {
-  const url = new URL('ws://a5-relay:2470/xrpc/com.atproto.sync.subscribeRepos')
+  const url = new URL('ws://a5-pds:3000/xrpc/com.atproto.sync.subscribeRepos')
   if (cursor !== undefined) url.searchParams.set('cursor', cursor)
   return url
 }, { dataMode: 'binary', heartbeat: {}, shouldReconnect: () => true })) {

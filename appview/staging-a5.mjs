@@ -9,7 +9,6 @@ const outside = 'http://a5-pds:3000'
 const api = 'https://api.staging.sunaba.network'
 const ozone = 'https://mod.staging.sunaba.network'
 const mainRelay = 'http://relay:2470'
-const testRelay = 'http://a5-relay:2470'
 const testHost = 'a5-pds.pds.staging.sunaba.network'
 const issuer = process.env.OZONE_DID
 assert(issuer && issuer !== 'did:plc:hjhlwomi2kwyrss5w5i5l7xq')
@@ -94,7 +93,6 @@ try {
   const initial = await request(mainRelay, '/admin/pds/list', { auth: mainAuth })
   const oldEntry = initial.find(row => row.Host === testHost)
   assert(!oldEntry?.Registered, 'A5 test PDS must begin outside')
-  await crawl(testRelay, process.env.A5_RELAY_ADMIN_PASSWORD, testHost)
   const x = await createAccount(primary, 'a5-local-x', process.env.PDS_ADMIN_PASSWORD)
   const y = await createAccount(primary, 'a5-local-y', process.env.PDS_ADMIN_PASSWORD)
   const b = await createAccount(outside, 'a5-ext-b', process.env.A5_PDS_ADMIN_PASSWORD)
@@ -108,9 +106,9 @@ try {
     return row && info?.state === 'active' && { row, info }
   })
   assert(!await member(b) && !await tracked(b) && !await tap(b))
-  log('A1 exclusive external relay prior to follow', { stagingMembers: false, wanted: await wanted() })
+  log('A1 external PDS prior to follow', { stagingMembers: false, wanted: await wanted() })
 
-  await until("A1 external relay produced test events", async () => {
+  await until("A1 external PDS produced test events", async () => {
     const state = await wanted()
     return state.lastUri === first.uri && state
   })
