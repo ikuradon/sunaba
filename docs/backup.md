@@ -22,7 +22,7 @@ S3 の接続先・リージョン・バケットは PDS の稼働環境から取
 - Postgres は DB ごとの custom dump と同じエクスポート済みスナップショットからテーブル行数を記録する。旧構成は `pg_dumpall` も保存する。
 - S3 は最初の一覧にあるキーだけを取得し、そのキーの消失・変更を検出する。後から追加されたキーは次回の世代に入る。スナップショットに blob 行がある永続 blob のキーが揃い、各 raw CID を SHA256 で再計算・照合できた場合にだけ世代を確定する。件数または容量が前回から 20% 超減った場合は警告する。旧オブジェクト版は保全対象外。
 - 一致するオブジェクトは検証後に前世代からハードリンクし、追加・変更分を取得する。世代は内容を更新せず、復元や整理も元ファイルへ書き込まない。複数世代が同じ inode を共有するので、共通ディスクの破損は複数世代に影響し得る。
-- 新構成の project は `sunaba-prod`、配置は `/srv/compose/sunaba-prod`、サービスは `sunaba-prod-pds` と `postgres`。PDS は `./data/pds` の bind と S3、DB は relay、tap、appview、bsync、ozone。Compose 解決には稼働時と同じ順で `production.env`、`production-core.env`、`production-ui.env` を使う。各 DB と設定を保管し、relay の `/events` は PDS から再構築する。再構築後に下流 cursor が新しいイベント列と整合するよう、購読再開時に確認する。コンテナイメージ本体の保管は旧構成が対象で、新構成は参照・ローカル ID・利用可能な registry digest を記録する。
+- 新構成の project は `sunaba-prod`、配置は `/srv/compose/sunaba-prod`、サービスは `sunaba-prod-pds` と `postgres`。PDS は `./data/pds` の bind と S3、DB dump の対象は `relay`、メンバー用の `tap`、`appview`、`bsync`、`ozone`。相手用の `tap_counterparts` は AppView の追跡状態と相手 PDS から再構築できるため保全対象から外す。旧単一 Tap の退避 DB `tap_unsplit` も定期保全の対象外。Compose 解決には稼働時と同じ順で `production.env`、`production-core.env`、`production-ui.env` を使う。対象 DB と設定を保管し、relay の `/events` は PDS から再構築する。再構築後に下流 cursor が新しいイベント列と整合するよう、購読再開時に確認する。コンテナイメージ本体の保管は旧構成が対象で、新構成は参照・ローカル ID・利用可能な registry digest を記録する。
 
 新世代は直近のバックアップ日 14 日分と ISO 週 8 週分を保持する。両方に該当する世代は共用する。旧世代とリハーサル証拠は手動管理。作業前後でディスク空き 100 GB、利用可能メモリ 40 GiB、対象 sunaba project のコンテナ状態と Docker OOM イベントを確認する。旧構成では compose、env、config、actor の鍵の SHA も照合する。確定前にファイルシステムを同期し、同じ保管先内で改名して公開する。
 
@@ -46,11 +46,11 @@ systemctl enable --now sunaba-backup.timer
 systemctl list-timers sunaba-backup.timer
 ```
 
-実行は毎日 18:15 UTC（翌日 03:15 JST）から 20 分以内。失敗すると `OnFailure` が journal にエラーを記録する。運用監視でこのイベントを拾い、`journalctl -u sunaba-backup.service` と最新成功世代を確認する。隔離復元は切替後の初回と、その後週 1 回を目安に手動で実施する。
+実行は毎日 18:15 UTC（翌日 03:15 JST）を基準とし、最大 20 分のランダム遅延と systemd のタイマー精度が加わる。失敗すると `OnFailure` が `sunaba-backup-failed.service` を起動し、syslog タグ `sunaba-backup`、優先度 `daemon.err` で journal に記録する。`journalctl -t sunaba-backup -p err`、`journalctl -u sunaba-backup.service` と最新成功世代を照合する。隔離復元は切替後の初回と、その後週 1 回を目安に手動で実施する。
 
 ## 復元試験
 
-`restore-test-production` は世代の SHA256 を照合し、バインド先を専用 internal ネットワーク上の使い捨てコンテナに戻す。空の Postgres に全対象 DB を復元し、スナップショット時の行数と比較する。PDS は actor ストアも検査し、describeRepo、CAR、blob 参照を確かめる。外向きの crawler・spaces migration・PLC 通信は閉じる。S3 のバックアップはすべての永続参照と raw CID を再検証する。
+`restore-test-production` は世代の SHA256 を照合し、バインド先を専用 internal ネットワーク上の使い捨てコンテナに戻す。空の Postgres に全対象 DB を復元し、スナップショット時の行数と比較する。PDS は actor ストアも検査し、describeRepo、CAR、blob 参照を確かめる。外向きの crawler・spaces migration・PLC 通信は閉じる。S3 のバックアップはすべての永続参照と raw CID を再検証する。spaces migration 後の actor ディレクトリにある `kem_key` も、署名鍵や actor ストアとともにアーカイブに含む。
 
 2026-12-03 の旧構成試験で、専用 project 名を使った両 Compose の `config` と、全 6 DB の隔離復元および行数照合、Ozone のマイグレーション、旧・新 PDS の 2 repo 取得を確認した。suwako の MinIO に接続して S3 実データ 20 件、5,247,715 B を保全し、15 件の raw CID を照合した。バージョニングとライフサイクル設定はなかった。旧構成を公開起動する `compose up`、イメージの実 load・再タグ付け、本番サービスへの復旧は未試験。
 
@@ -76,7 +76,7 @@ python3 /usr/local/libexec/sunaba-backup/backup-s3-inventory.py verify \
 
 1. **PDS と鍵**。旧 data はディレクトリ単位で退避し、空のデータパスに復旧する。古い WAL/SHM が混ざらないようにし、UID・GID とキー・DB ファイルの権限を実行ユーザーに合わせる。旧 env は各 project の `env/`、新構成は `deployment/env/` と存在する場合は `deployment/.env` を戻す。Ozone の署名鍵、PDS の JWT・PLC rotation key と対象 DID を照合する。PLC の公開履歴はファイル復元とは独立して確認する。
 2. **S3**。既存オブジェクトとの一致と不足を確認する。復旧先を新規バケットにする場合は承認済みの書き込み用資格情報で `rclone copy --immutable "$generation/s3" recovery:bucket` を行い、`rclone check --one-way "$generation/s3" recovery:bucket` で照合する。復旧先が読めることを確認してから PDS の接続設定を切り替える。
-3. **Postgres**。対象と同じメジャー版を使う。新規クラスタに `all.sql` を適用する場合は、初期 superuser 名・role・DB の重複を先に調整する。custom dump を使う場合は各 DB を空で作って `pg_restore` を行う。Ozone の旧 DB に新イメージを繋ぐ前に移行前世代を確保する。新構成の DB 名は relay、tap、appview、bsync、ozone に読み替える。
+3. **Postgres**。対象と同じメジャー版を使う。新規クラスタに `all.sql` を適用する場合は、初期 superuser 名・role・DB の重複を先に調整する。custom dump を使う場合は各 DB を空で作って `pg_restore` を行う。Ozone の旧 DB に新イメージを繋ぐ前に移行前世代を確保する。新構成の dump 対象は `relay`、`tap`、`appview`、`bsync`、`ozone`。空の復元先では `tap_counterparts` も作成して相手用 Tap に初期化させる。AppView の追跡状態から相手を再登録し、履歴を再取得する。
 
 ### 旧イメージと Compose を戻す
 
