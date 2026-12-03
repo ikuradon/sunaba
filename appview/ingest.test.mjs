@@ -5,6 +5,7 @@ import { Database, RepoSubscription } from '@atproto/bsky'
 import { DidNotFoundError, IdResolver } from '@atproto/identity'
 import { cidForLex } from '@atproto/lex-cbor'
 import { handleTapEvent, handleTapFrame, IngestDidResolver, relatedDids } from './ingest-event.mjs'
+import { pruneCounterpartRecords } from './production-counterpart-maintenance.mjs'
 
 test('counterpart DIDs come from follow, reply, quote and like', () => {
   const did = 'did:plc:aaaaaaaaaaaaaaaaaaaaaaaa'
@@ -48,6 +49,30 @@ test('backfill and redelivery after lost ack', async t => {
     assert(acked)
     assert.equal(await count('follow', 'uri', uri), 1)
     assert.equal(await count('notification', 'recordUri', uri), 0)
+    await t.test('Jetstream creates a missing actor before indexing the first live record', async () => {
+      const did = 'did:plc:dddddddddddddddddddddddd'
+      const idResolver = new IdResolver({ plcUrl: 'https://plc.sunaba.test' })
+      let didLookups = 0
+      idResolver.did.resolveAtprotoData = async () => {
+        didLookups++
+        return { handle: 'counterpart.example' }
+      }
+      idResolver.handle.resolve = async () => did
+      const subscription = new RepoSubscription({ ...dbOptions, idResolver })
+      const handler = handleTapEvent({ db, subscription, logger, hydrateActor: true })
+      const collection = 'app.bsky.feed.post'
+      const record = { $type: collection, text: 'first live post', createdAt: new Date().toISOString() }
+      const cid = String(await cidForLex(record))
+      for (const rkey of ['first', 'second']) {
+        await handler({ ...base, did, collection, record, cid, rkey, live: true }, {
+          ack: async () => {
+            assert.equal(await count('actor', 'handle', 'counterpart.example'), 1)
+            assert.equal(await count('post', 'uri', 'at://' + did + '/' + collection + '/' + rkey), 1)
+          },
+        })
+      }
+      assert.equal(didLookups, 1)
+    })
     await t.test('acknowledges an invalid record and indexes the following live write', async () => {
       const receiveFrame = handleTapFrame({ onEvent: afterRestart, logger })
       const acknowledgements = []
@@ -114,6 +139,29 @@ test('backfill and redelivery after lost ack', async t => {
       ])
       assert.match(rejected.at(-1).reason, /after 3 attempts.*ENOTFOUND/)
       assert.equal(lookups, 3)
+    })
+    await t.test('scope cleanup uses the indexer to remove counterpart follows and recount aggregates', async () => {
+      const newMember = 'did:plc:eeeeeeeeeeeeeeeeeeeeeeee'
+      const keep = 'at://' + newMember + '/' + collection + '/member'
+      await db.db.schema.createTable('sunaba_member').addColumn('did', 'text', col => col.primaryKey()).execute()
+      await db.db.insertInto('sunaba_member').values({ did: newMember }).execute()
+      const subscription = new RepoSubscription(dbOptions)
+      const handler = handleTapEvent({ db, subscription, logger })
+      const previous = process.env.SUNABA_INLINE_AGGREGATES
+      process.env.SUNABA_INLINE_AGGREGATES = 'true'
+      try {
+        await handler({ ...event, did: newMember, rkey: 'member' }, { ack: async () => {} })
+        assert((await pruneCounterpartRecords(db, subscription.indexingSvc, () => {})) > 0)
+        assert.equal(await count('follow', 'uri', uri), 0)
+        assert.equal(await count('record', 'uri', uri), 0)
+        assert.equal(await count('follow', 'uri', keep), 1)
+        assert.equal((await db.db.selectFrom('profile_agg').select('followersCount')
+          .where('did', '=', subject).executeTakeFirstOrThrow()).followersCount, 1)
+        assert.equal(await count('post', 'uri', 'at://did:plc:dddddddddddddddddddddddd/app.bsky.feed.post/first'), 1)
+      } finally {
+        if (previous === undefined) delete process.env.SUNABA_INLINE_AGGREGATES
+        else process.env.SUNABA_INLINE_AGGREGATES = previous
+      }
     })
   } finally {
     await db.db.schema.dropSchema('sunaba_ingest_test').ifExists().cascade().execute()

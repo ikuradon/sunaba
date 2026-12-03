@@ -140,7 +140,13 @@ export class IngestDidResolver extends DidResolver {
   }
 }
 
-export function handleTapEvent({ db, subscription, addRepos, logger = console, inlineAggregates = false }) {
+export async function ensureIndexedActor(db, index, did, timestamp) {
+  const actor = await db.selectFrom('actor').select('did').where('did', '=', did).executeTakeFirst()
+  if (!actor) await index.indexHandle(did, timestamp)
+  return !actor
+}
+
+export function handleTapEvent({ db, subscription, addRepos, logger = console, inlineAggregates = false, hydrateActor = false }) {
   const { indexingSvc: index, background } = subscription
   return async (event, { ack }) => {
     const timestamp = new Date().toISOString()
@@ -170,6 +176,15 @@ export function handleTapEvent({ db, subscription, addRepos, logger = console, i
           cid = parseCid(event.cid)
         } catch (cause) {
           throw new RejectedTapEvent('Invalid record CID', { cause })
+        }
+        if (hydrateActor) {
+          // Identity resolution is best-effort. A temporary PDS or DNS error
+          // must not discard an otherwise valid live record.
+          try {
+            await ensureIndexedActor(db.db, index, event.did, timestamp)
+          } catch (error) {
+            logger.warn('Could not hydrate the Jetstream actor', { did: event.did, reason: error.message })
+          }
         }
         const previous = await db.db.selectFrom('record').select('cid')
           .where('uri', '=', uri.toString()).executeTakeFirst()

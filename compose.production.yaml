@@ -185,7 +185,8 @@ services:
     environment:
       <<: *tap-env
       TAP_DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD:?}@postgres/tap_counterparts?sslmode=disable
-      TAP_RESYNC_PARALLELISM: "2"
+      TAP_RESYNC_PARALLELISM: "6"
+      GOMEMLIMIT: 1400MiB
       TAP_OUTBOX_CAPACITY: "1500"
       TAP_COLLECTION_FILTERS: app.bsky.actor.profile,app.bsky.feed.post,app.bsky.feed.repost
   bsync:

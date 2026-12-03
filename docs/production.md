@@ -209,7 +209,9 @@ scripts/production-compose run --rm -T --no-deps ops node production-relay.mjs r
 
 登録後は `tap-members` と `ingest` が登録 PDS のメンバーを全コレクションで取り込む。メンバーの登録解除と相手の関係は従来どおり AppView DB に反映する。相手の登録は `ingest-counterparts` が独立して処理する。定期更新を待たずにホスト一覧を再取得する場合は、`scripts/production-compose restart ingest` を実行する。公開 relay は health、subscribeRepos、listRepos、listHosts のみ。管理 API は公開しない。
 
-Tap は relay と同じ Indigo `c6fa5eee` に固定する。`repos/add` は DID を解決し、公開 IP への接続に制限した transport で PDS の `getRepo` 全体を読み、署名を検証する。相手の履歴は `tap-counterparts` が profile、post、repost のみを outbox に載せる。相手の live は公式 Jetstream の `wantedDids` と同じ 3 コレクションの `wantedCollections` で読み取る。follow と like はメンバーの記録から取り込むため、相手のフォロー一覧・いいね件数には取り込み範囲の制限がある。identity/account イベントは継続して扱う。空集合時は接続せず、10,000 件を超えた分は警告しながら購読対象外となる。Jetstream は署名・MST の検証がなく、配信元を信頼する。再接続時は DB のカーソルから 5 秒巻き戻し、既処理の revision・時刻・CID を照合する。長期停止で配信元のリプレイ期間を超えた場合は、期間中のイベントをすべて復元できない。測定では 981 DID 指定で約 4.3 MB/日（圧縮なし）、公式 firehose 直結は約 119 GB/日だった。
+Tap は relay と同じ Indigo `c6fa5eee` に固定する。`repos/add` は DID を解決し、公開 IP への接続に制限した transport で PDS の `getRepo` 全体を読み、署名を検証する。相手の履歴は `tap-counterparts` が profile、post、repost のみを outbox に載せる。相手の live は公式 Jetstream の `wantedDids` と同じ 3 コレクションの `wantedCollections` で読み取る。相手の最初の live レコードでは DID とハンドルを照合して actor 行を初期化する。プロフィール欄は profile の live イベントか履歴の取り込みで埋まる。identity/account イベントは継続して扱う。空集合時は接続せず、10,000 件を超えた分は警告しながら購読対象外となる。Jetstream は署名・MST の検証がなく、配信元を信頼する。再接続時は DB のカーソルから 5 秒巻き戻し、既処理の revision・時刻・CID を照合する。長期停止で配信元のリプレイ期間を超えた場合は、期間中のイベントをすべて復元できない。測定では 981 DID 指定で約 4.3 MB/日（圧縮なし）、公式 firehose 直結は約 119 GB/日だった。
+
+相手から sunaba メンバーへのフォロー・いいねは通知やフォロワー数・いいね数に入らない。追跡中の相手の新規投稿に含まれるメンション・返信・引用と、新規リポストは通知対象。通知設定など AppView の通常の条件は適用される。相手の block、list、listitem、threadgate、postgate、feed generator、starter pack は取り込まないため、相手のブロック・リストに基づく制限や返信制限はこの AppView に反映されない。件数は結果整合で、同じ対象への同時書き込み中は差が出ることがある。
 
 Tap の ACK は DB への書き込みと集計が終わってから返す。各ワーカーは DID ごとの順序を保ち、異なる DID は最大 4 フレーム並行で処理する。処理中の同じイベント ID は一度だけ適用する。別々の outbox により相手の取り込みがメンバーの配信を占有しない。再送待ちは 180 秒、outbox の目安はメンバー 4,000、相手 1,500。Tap は取得した CAR をまとめて処理するため、実際の件数はこの目安を超えることがある。
 
@@ -237,6 +239,15 @@ scripts/production-compose up -d --no-deps --wait jetstream
 ```
 
 この手順で再作成するのは取り込みサービスだけ。AppView のデータ、メンバー・関係、ラベル、Jetstream カーソルは保持する。破棄前に、旧 Tap の停止済みコンテナと退避 DB を確認する。
+
+相手用 Tap は resync 6 並行、Go のメモリ目安は 1400 MiB、コンテナ上限は 2 GiB。大きな repo の CAR 処理中は `docker stats` と `RestartCount`・`OOMKilled` を確認し、`tap_counterparts.repos` の state 別件数と処理件数で履歴の進み方を見る。
+
+限定前に取り込んだ範囲外レコードを整理する場合は、先に `appview` の custom dump を `/srv/backup/sunaba` に root 限定で作成し、`pg_restore --list` と SHA256 を照合する。次のコマンドは AppView DB で現時点のメンバー以外の profile・post・repost 以外を、コレクションごとの削除処理で整理する。PDS のレコードには変更を送らない。
+
+```bash
+scripts/production-compose run --rm -T --no-deps \
+  -e SUNABA_INLINE_AGGREGATES=true ops node production-counterpart-maintenance.mjs prune
+```
 
 外向きのデータ取り込みは PLC/DID 解決、PDS の GET、Jetstream 購読。公式ラベラーや公式のラベルストリームは使わず、Ozone からローカル DID のラベルだけを保存する。Web の公式通信先は PLC と既存の DM（`api.bsky.chat`）。PDS は既存の公式 AppView 既定値と `bsky.network` crawler 動作を維持する。移行手順や取り込みワーカーから公式へ requestCrawl や書き込みは送らない。
 

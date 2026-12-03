@@ -33,7 +33,9 @@ const idResolver = new IdResolver({ plcUrl, fetch: identityFetch })
 idResolver.did = new IngestDidResolver(plcUrl, identityFetch)
 const subscription = new RepoSubscription({ service: '', db: database, idResolver, backgroundConcurrency: 1 })
 const inlineAggregates = process.env.SUNABA_INLINE_AGGREGATES === 'true'
-const receive = orderedIngest(db, handleTapEvent({ db: database, subscription, inlineAggregates }), 'jetstream')
+const receive = orderedIngest(db, handleTapEvent({
+  db: database, subscription, inlineAggregates, hydrateActor: true,
+}), 'jetstream')
 const collections = process.env.SUNABA_LIMIT_COUNTERPART_COLLECTIONS === 'true' ? counterpartCollections : undefined
 const dictionary = endpoints.length ? await readFile(new URL('./jetstream-zstd.dict', import.meta.url)) : null
 let overflow = 0
