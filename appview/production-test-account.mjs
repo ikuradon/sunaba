@@ -11,7 +11,13 @@ const issuer = 'did:plc:hjhlwomi2kwyrss5w5i5l7xq'
 const handle = 'test.sunaba.io'
 const [mode] = process.argv.slice(2)
 assert(['create-account', 'configure-account', 'verify'].includes(mode), 'Invalid production test mode')
-const { email, password } = JSON.parse(await readFile('/run/sunaba-test-account.json', 'utf8'))
+let credentials
+try {
+  credentials = JSON.parse(await readFile('/run/sunaba-test-account.json', 'utf8'))
+} catch {
+  throw new Error('Could not read the production test account credentials')
+}
+const { email, password } = credentials ?? {}
 assert(typeof password === 'string' && password.length >= 12, 'Missing test-account password')
 
 // Write only to the fixed sunaba PDS and only with the owner's explicit mode.
