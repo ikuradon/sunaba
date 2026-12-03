@@ -181,6 +181,7 @@ services:
       TAP_OUTBOX_CAPACITY: "4000"
   tap-counterparts:
     <<: *tap
+    mem_limit: 2g
     environment:
       <<: *tap-env
       TAP_DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD:?}@postgres/tap_counterparts?sslmode=disable
