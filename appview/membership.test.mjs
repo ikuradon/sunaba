@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { Database } from '@atproto/bsky'
-import { activeHosts, createIngestTables, listRepos, memberEdges, nextTracking, reconcileCounterparts, reconcileTracking, refreshMembers, relayInventory } from './membership.mjs'
+import { activeHosts, createIngestTables, listRepos, memberEdges, nextTracking, reconcileTracking, refreshMembers, relayInventory } from './membership.mjs'
 import { orderedIngest } from './ingest-order.mjs'
 import { tapEventQueue } from './ingest-queue.mjs'
 import { counterpartCollections, jetstreamEvent, jetstreamOptions, wantedDids } from './jetstream-event.mjs'
@@ -133,12 +133,9 @@ test('durable revision ordering and subscription scope across reconnects', async
     await orderedIngest(db, index, 'jetstream')(latest, { ack })
     assert.deepEqual(actions, ['delete'])
     const memberTap = orderedIngest(db, index, 'tap', 'member')
-    const counterpartTap = orderedIngest(db, index, 'tap', 'counterpart')
     await memberTap({ ...base, action: 'rejected-counterpart' }, { ack })
-    await counterpartTap({ ...base, did: alice, action: 'rejected-member' }, { ack })
     await memberTap({ ...base, did: alice, action: 'member-write' }, { ack })
-    await counterpartTap({ ...base, action: 'counterpart-write' }, { ack })
-    assert.deepEqual(actions, ['delete', 'member-write', 'counterpart-write'])
+    assert.deepEqual(actions, ['delete', 'member-write'])
   } finally {
     await db.schema.dropSchema('sunaba_membership_test').cascade().execute()
     await database.close()
@@ -206,57 +203,42 @@ test('reconcile with PostgreSQL persists edges and retries partial Tap failures'
   const reconcile = now => reconcileTracking({
     db, members, tapDids: async () => [...actual], tapRequest, graceMs: 7, stats, now,
   })
-  const counterpartDids = async () => (await db.selectFrom('sunaba_tracking')
-    .innerJoin('sunaba_tap_managed', 'sunaba_tap_managed.did', 'sunaba_tracking.did')
-    .select('sunaba_tracking.did').where('role', '=', 'counterpart').execute()).map(row => row.did)
+  const snapshot = did => db.selectFrom('sunaba_counterpart_snapshot').selectAll()
+    .where('did', '=', did).executeTakeFirst()
   try {
     await db.schema.createSchema('sunaba_reconcile_test').ifNotExists().execute()
     await db.schema.createTable('record').addColumn('uri', 'text', col => col.primaryKey())
       .addColumn('did', 'text').addColumn('json', 'text').execute()
     await createIngestTables(db)
     await db.insertInto('record').values([follow(alice, bob), follow(bob, carol)]).execute()
-    await assert.rejects(reconcile(100), /Tap unavailable/)
-    assert.deepEqual(await counterpartDids(), [])
+    await reconcile(100)
+    assert.deepEqual(calls, [])
     assert.deepEqual(await db.selectFrom('sunaba_edge').select('target').execute(), [{ target: bob }])
+    const first = await snapshot(bob)
+    assert(first.generation)
+    members.set(bob, hostB)
+    await assert.rejects(reconcile(101), /Tap unavailable/)
+    assert.equal(await snapshot(bob), undefined)
+    assert(await snapshot(carol))
     unavailable = undefined
-    await reconcile(101)
     await reconcile(102)
-    assert.deepEqual(await counterpartDids(), [bob])
+    assert(actual.has(bob))
     assert.deepEqual(calls, [['add', [bob]], ['add', [bob]]])
-    await db.deleteFrom('record').where('did', '=', alice).execute()
-    await reconcile(103)
-    assert.equal((await db.selectFrom('sunaba_tracking').select('expires').where('did', '=', bob)
-      .executeTakeFirst()).expires, 110)
-    assert.deepEqual(await counterpartDids(), [bob])
+
+    members.delete(bob)
     unavailable = 'remove'
-    await assert.rejects(reconcile(110), /Tap unavailable/)
-    assert.deepEqual(await counterpartDids(), [])
+    await assert.rejects(reconcile(103), /Tap unavailable/)
+    assert.notEqual((await snapshot(bob)).generation, first.generation)
     assert(actual.has(bob))
     unavailable = undefined
-    await reconcile(111)
+    await reconcile(104)
     assert(!actual.has(bob))
     assert.deepEqual(calls.slice(2), [['remove', [bob]], ['remove', [bob]]])
+    await db.deleteFrom('record').where('did', '=', alice).execute()
+    await reconcile(105)
+    await reconcile(112)
+    assert.equal(await snapshot(bob), undefined)
     assert.equal(stats.counterparts, 0)
-
-    // The member registration finishes even when the other Tap API fails.
-    await db.insertInto('record').values(follow(alice, bob)).execute()
-    await reconcileTracking({ db, members, tapDids: async () => [...actual], tapRequest,
-      scope: 'member', graceMs: 7, stats, now: 112 })
-    assert.deepEqual([...actual], [alice])
-    assert.deepEqual(await counterpartDids(), [])
-    const other = new Set()
-    const counterpartRequest = async (operation, dids) => {
-      assert.equal(operation, 'add')
-      assert.deepEqual(dids, [bob])
-      other.add(bob)
-    }
-    await assert.rejects(reconcileCounterparts(db, async () => [], async () => {
-      throw new Error('Counterpart Tap unavailable')
-    }), /Counterpart Tap unavailable/)
-    assert(stats.membershipReady)
-    assert.deepEqual(await counterpartDids(), [])
-    assert.equal(await reconcileCounterparts(db, async () => [...other], counterpartRequest), 1)
-    assert.deepEqual(await counterpartDids(), [bob])
   } finally {
     try {
       await db.schema.dropSchema('sunaba_reconcile_test').ifExists().cascade().execute()

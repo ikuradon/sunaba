@@ -34,7 +34,6 @@ services:
     environment:
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?}
-      SUNABA_POSTGRES_EXTRA_DATABASES: tap_counterparts
     volumes:
       - postgres:/var/lib/postgresql/data
       - ./config/createdb-staging.sh:/docker-entrypoint-initdb.d/createdb.sh:ro
@@ -179,16 +178,6 @@ services:
       TAP_DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD:?}@postgres/tap?sslmode=disable
       TAP_RESYNC_PARALLELISM: "4"
       TAP_OUTBOX_CAPACITY: "4000"
-  tap-counterparts:
-    <<: *tap
-    mem_limit: 2g
-    environment:
-      <<: *tap-env
-      TAP_DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD:?}@postgres/tap_counterparts?sslmode=disable
-      TAP_RESYNC_PARALLELISM: "6"
-      GOMEMLIMIT: 1400MiB
-      TAP_OUTBOX_CAPACITY: "1500"
-      TAP_COLLECTION_FILTERS: app.bsky.actor.profile,app.bsky.feed.post,app.bsky.feed.repost
   bsync:
     restart: unless-stopped
     mem_limit: 512m
@@ -255,7 +244,6 @@ services:
     environment:
       <<: *bsky-env
       TAP_URL: http://tap-members:2480
-      SUNABA_TAP_SCOPE: member
       SUNABA_INLINE_AGGREGATES: "true"
       TAP_ADMIN_PASSWORD: ${TAP_ADMIN_PASSWORD}
       SUNABA_RELAY_ADMIN_URL: http://relay:2470
@@ -266,31 +254,13 @@ services:
     healthcheck:
       <<: *node-health
       test: [CMD, node, -e, "fetch('http://127.0.0.1:3000/health').then(r=>{if(!r.ok)process.exitCode=1})"]
-  ingest-counterparts:
-    restart: unless-stopped
-    mem_limit: 512m
-    <<: *appview
-    command: [node, ingest.mjs]
-    depends_on:
-      ingest: {condition: service_healthy}
-      tap-counterparts: {condition: service_healthy}
-    environment:
-      <<: *bsky-env
-      TAP_URL: http://tap-counterparts:2480
-      SUNABA_TAP_SCOPE: counterpart
-      SUNABA_INLINE_AGGREGATES: "true"
-      TAP_ADMIN_PASSWORD: ${TAP_ADMIN_PASSWORD:?}
-      SUNABA_TAP_DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD:?}@postgres/tap_counterparts
-    healthcheck:
-      <<: *node-health
-      test: [CMD, node, -e, "fetch('http://127.0.0.1:3000/health').then(r=>{if(!r.ok)process.exitCode=1})"]
   jetstream:
     restart: unless-stopped
     mem_limit: 256m
     <<: *appview
     command: [node, jetstream.mjs]
     depends_on:
-      ingest-counterparts: {condition: service_healthy}
+      ingest: {condition: service_healthy}
     environment:
       <<: *bsky-env
       SUNABA_INLINE_AGGREGATES: "true"

@@ -65,6 +65,22 @@ get -G https://api.sunaba.network/xrpc/com.atproto.label.queryLabels \
 scripts/production-compose exec -T ozone-daemon node -e '
   fetch("http://127.0.0.1:3900/readyz").then(r => { if (!r.ok) process.exitCode = 1 })
 '
+scripts/production-compose exec -T ingest node --input-type=module -e '
+  import { Database } from "@atproto/bsky"
+  const appview = new Database({ url: process.env.DATABASE_URL, poolSize: 1 })
+  const tap = new Database({ url: process.env.SUNABA_TAP_DATABASE_URL, poolSize: 1 })
+  try {
+    const health = await fetch("http://127.0.0.1:3000/health")
+    const status = await health.json()
+    const members = new Set((await appview.db.selectFrom("sunaba_member").select("did").execute()).map(row => row.did))
+    const registered = new Set((await tap.db.selectFrom("repos").select("did").execute()).map(row => row.did))
+    console.log(JSON.stringify({ members: members.size, registered: registered.size }))
+    if (!health.ok || status.membershipError || registered.size !== members.size ||
+        [...registered].some(did => !members.has(did))) process.exitCode = 1
+  } finally {
+    await Promise.all([appview.close(), tap.close()])
+  }
+'
 scripts/production-compose exec -T jetstream node -e '
   fetch("http://127.0.0.1:3000/health").then(async r => {
     const status = await r.json()

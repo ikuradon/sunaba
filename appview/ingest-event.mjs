@@ -148,7 +148,7 @@ export async function ensureIndexedActor(db, index, did, timestamp) {
 
 export function handleTapEvent({ db, subscription, addRepos, logger = console, inlineAggregates = false, hydrateActor = false }) {
   const { indexingSvc: index, background } = subscription
-  return async (event, { ack }) => {
+  return async (event, { ack, txn }) => {
     const timestamp = new Date().toISOString()
     const uri = event.type === 'record'
       ? new AtUri(`at://${event.did}/${event.collection}/${event.rkey}`) : undefined
@@ -168,7 +168,9 @@ export function handleTapEvent({ db, subscription, addRepos, logger = console, i
           }
         }
       } else if (event.action === 'delete') {
-        await index.deleteRecord(uri)
+        const indexer = txn && index.transact(txn).findIndexerForCollection(uri.collection)
+        if (indexer) await indexer.deleteRecord(uri)
+        else await index.deleteRecord(uri)
       } else {
         if (!event.record || !event.cid) throw new RejectedTapEvent('Tap write is missing CID or record')
         let cid

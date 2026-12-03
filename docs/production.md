@@ -1,6 +1,6 @@
 # 本番 sunaba-prod
 
-本番は suwako の `/srv/compose/sunaba-prod` に配置する。PostgreSQL の DB は `relay`、メンバー用の `tap`、相手用の `tap_counterparts`、`appview`、`bsync`、`ozone`。PDS の正本は `data/pds` と既存 S3。relay の `/events` はバックアップ対象外で、PDS から再構築する。Jetstream のカーソル、メンバー、関係と猶予は `appview` DB に保存する。相手用 Tap の DB は、その関係と相手 PDS の公開 repo から再構築できる。
+本番は suwako の `/srv/compose/sunaba-prod` に配置する。PostgreSQL の DB は `relay`、メンバー用の `tap`、`appview`、`bsync`、`ozone`。PDS の正本は `data/pds` と既存 S3。relay の `/events` はバックアップ対象外で、PDS から再構築する。Jetstream のカーソル、メンバー、関係と猶予は `appview` DB に保存する。相手の初回取得状態も `appview` に保存する。
 
 ## 事前配置
 
@@ -40,7 +40,7 @@ ingress_aliases() {
     jq -r '.[]?' | sort
 }
 ingress_aliases > artifacts/ingress.before
-scripts/production-compose up -d --wait postgres sunaba-prod-relay tap-members tap-counterparts bsync dataplane sunaba-prod-api ingest ingest-counterparts jetstream
+scripts/production-compose up -d --wait postgres sunaba-prod-relay tap-members bsync dataplane sunaba-prod-api ingest jetstream
 ingress_aliases > artifacts/ingress.after
 test "$(grep -cx api artifacts/ingress.before)" = "$(grep -cx api artifacts/ingress.after)"
 ! comm -13 artifacts/ingress.before artifacts/ingress.after | grep -Ev '^sunaba-prod-'
@@ -187,7 +187,7 @@ T14 では 11 コンテナのヘルス、2 メンバーと 980 相手 DID、事�
 4. relay の `HasActiveConnection`、`ingest` の member 数、`jetstream` の connected と cursor、Ozone のラベル同期を確認する。まず読み取りの確認を行い、投稿・フォロー・通知・Ozone のラベル付与などの書き込み確認は別途指示に従う。Ozone のラベルとは別に、承認後、試験アカウント用の投稿だけを期限付きテイクダウンし、AppView から取得できなくなることを確認する。解除して同じ投稿が取得できることと、daemon ログにイベント配信エラーがないことを確かめる。
 
    ```bash
-   scripts/production-compose logs --since 10m sunaba-prod-relay tap-members ingest tap-counterparts ingest-counterparts jetstream labels ozone-daemon
+   scripts/production-compose logs --since 10m sunaba-prod-relay tap-members ingest jetstream labels ozone-daemon
    scripts/verify-production
    ```
 
@@ -207,40 +207,27 @@ scripts/production-compose run --rm -T --no-deps ops node production-relay.mjs u
 scripts/production-compose run --rm -T --no-deps ops node production-relay.mjs register pds.example.net
 ```
 
-登録後は `tap-members` と `ingest` が登録 PDS のメンバーを全コレクションで取り込む。メンバーの登録解除と相手の関係は従来どおり AppView DB に反映する。相手の登録は `ingest-counterparts` が独立して処理する。定期更新を待たずにホスト一覧を再取得する場合は、`scripts/production-compose restart ingest` を実行する。公開 relay は health、subscribeRepos、listRepos、listHosts のみ。管理 API は公開しない。
+登録後は `tap-members` と `ingest` が登録 PDS のメンバーを全コレクションで取り込む。メンバーの登録解除と相手の関係は従来どおり AppView DB に反映する。メンバーの投稿やフォロー等から相手の追跡を開始する。相手のレコードから追跡範囲は広げない。定期更新を待たずにホスト一覧を再取得する場合は、`scripts/production-compose restart ingest` を実行する。公開 relay は health、subscribeRepos、listRepos、listHosts のみ。管理 API は公開しない。
 
-Tap は relay と同じ Indigo `c6fa5eee` に固定する。`repos/add` は DID を解決し、公開 IP への接続に制限した transport で PDS の `getRepo` 全体を読み、署名を検証する。相手の履歴は `tap-counterparts` が profile、post、repost のみを outbox に載せる。相手の live は公式 Jetstream の `wantedDids` と同じ 3 コレクションの `wantedCollections` で読み取る。相手の最初の live レコードでは DID とハンドルを照合して actor 行を初期化する。プロフィール欄は profile の live イベントか履歴の取り込みで埋まる。identity/account イベントは継続して扱う。空集合時は接続せず、10,000 件を超えた分は警告しながら購読対象外となる。Jetstream は署名・MST の検証がなく、配信元を信頼する。再接続時は DB のカーソルから 5 秒巻き戻し、既処理の revision・時刻・CID を照合する。長期停止で配信元のリプレイ期間を超えた場合は、期間中のイベントをすべて復元できない。測定では 981 DID 指定で約 4.3 MB/日（圧縮なし）、公式 firehose 直結は約 119 GB/日だった。
+Tap は relay と同じ Indigo `c6fa5eee` に固定する。`repos/add` は DID を解決し、公開 IP への接続に制限した transport で PDS の `getRepo` 全体を読み、署名を検証する。Tap の登録先はメンバーに限る。相手の追跡開始時に、DID が示す公開 PDS の `getRecord` で自己プロフィール、`listRecords` の降順先頭 20 件で投稿を補う。取得済みレコードは保持し、補充による通知は生成しない。失敗は最大 5 回試行し、確認済みのプロフィール不在は 24 時間後に再確認する。相手の live は公式 Jetstream の `wantedDids` と同じ 3 コレクションの `wantedCollections` で読み取る。相手の最初の live レコードでは DID とハンドルを照合して actor 行を初期化する。プロフィールの変更は Jetstream から反映する。identity/account イベントは継続して扱う。空集合時は接続せず、10,000 件を超えた分は警告しながら購読対象外となる。Jetstream は署名・MST の検証がなく、配信元を信頼する。再接続時は DB のカーソルから 5 秒巻き戻し、既処理の revision・時刻・CID を照合する。長期停止で配信元のリプレイ期間を超えた場合は、期間中のイベントをすべて復元できない。測定では 981 DID 指定で約 4.3 MB/日（圧縮なし）、公式 firehose 直結は約 119 GB/日だった。
 
 相手から sunaba メンバーへのフォロー・いいねは通知やフォロワー数・いいね数に入らない。追跡中の相手の新規投稿に含まれるメンション・返信・引用と、新規リポストは通知対象。通知設定など AppView の通常の条件は適用される。相手の block、list、listitem、threadgate、postgate、feed generator、starter pack は取り込まないため、相手のブロック・リストに基づく制限や返信制限はこの AppView に反映されない。件数は結果整合で、同じ対象への同時書き込み中は差が出ることがある。
 
-Tap の ACK は DB への書き込みと集計が終わってから返す。各ワーカーは DID ごとの順序を保ち、異なる DID は最大 4 フレーム並行で処理する。処理中の同じイベント ID は一度だけ適用する。別々の outbox により相手の取り込みがメンバーの配信を占有しない。再送待ちは 180 秒、outbox の目安はメンバー 4,000、相手 1,500。Tap は取得した CAR をまとめて処理するため、実際の件数はこの目安を超えることがある。
+Tap の ACK は DB への書き込みと集計が終わってから返す。各ワーカーは DID ごとの順序を保ち、異なる DID は最大 4 フレーム並行で処理する。処理中の同じイベント ID は一度だけ適用する。再送待ちは 180 秒、outbox の目安は 4,000。Tap は取得した CAR をまとめて処理するため、実際の件数はこの目安を超えることがある。
 
-### 単一 Tap から分割構成への移行
+### 相手用 Tap からの移行
 
-変更後の Compose と、RootFS を照合した新 AppView イメージを配置する。この移行ブロックはファイルとして保存し、suwako で Bash から実行する。旧 Tap の DB は `tap_unsplit` に退避する。再開時はどの DB が存在するか確認して失敗した箇所から進める。
+旧 Compose、稼働イメージ、相手用 Tap の DB（outbox と cursor を含む）を退避する。旧 Compose を使用して相手用 ingest の ACK が進んだことを確認し、猶予付きで `ingest-counterparts`、次に `tap-counterparts` を停止する。移行を承認された時点で、新 Compose と RootFS を照合したイメージを配置する。
 
 ```bash
-set -euo pipefail
 cd /srv/compose/sunaba-prod
-scripts/production-compose stop ingest jetstream
-old_tap=$(docker ps -q --filter label=com.docker.compose.project=sunaba-prod \
-  --filter label=com.docker.compose.service=tap)
-[[ $old_tap =~ ^[0-9a-f]+$ ]]
-docker stop "$old_tap"
-scripts/production-compose exec -T postgres psql -X -v ON_ERROR_STOP=1 -U postgres -d postgres \
-  -c 'ALTER DATABASE tap RENAME TO tap_unsplit' </dev/null
-scripts/production-compose exec -T postgres createdb -U postgres tap </dev/null
-scripts/production-compose exec -T postgres createdb -U postgres tap_counterparts </dev/null
-scripts/production-compose up -d --no-deps --wait tap-members
-scripts/production-compose up -d --no-deps --wait ingest
-scripts/production-compose up -d --no-deps --wait tap-counterparts
-scripts/production-compose up -d --no-deps --wait ingest-counterparts
-scripts/production-compose up -d --no-deps --wait jetstream
+scripts/production-compose up -d --no-deps --wait ingest jetstream
+scripts/verify-production
 ```
 
-この手順で再作成するのは取り込みサービスだけ。AppView のデータ、メンバー・関係、ラベル、Jetstream カーソルは保持する。破棄前に、旧 Tap の停止済みコンテナと退避 DB を確認する。
+旧サービスの停止済みコンテナと `tap_counterparts` DB は監視期間中保持する。戻す場合は旧 Compose と旧イメージで `ingest`、`tap-counterparts`、`ingest-counterparts`、`jetstream` を順に起動する。AppView の履歴や Jetstream のカーソルは共有 DB に残る。配信元のリプレイ期間を越えた場合は、必要なプロフィールと投稿の範囲を確認してから再照合する。
 
-相手用 Tap は resync 6 並行、Go のメモリ目安は 1400 MiB、コンテナ上限は 2 GiB。大きな repo の CAR 処理中は `docker stats` と `RestartCount`・`OOMKilled` を確認し、`tap_counterparts.repos` の state 別件数と処理件数で履歴の進み方を見る。
+起動後は Jetstream の `/health` の `snapshotCompleted` と `snapshotFailures` を確認する。失敗上限に達した DID は、正常な公開 PDS が確認できた段階で `sunaba_counterpart_snapshot` の対象行を削除すると再実行される。既存のプロフィール欠損だけを補う場合は `node backfill-counterpart-profiles.mjs` の件数を確認してから `--apply` 付きで実行する。
 
 限定前に取り込んだ範囲外レコードを整理する場合は、先に `appview` の custom dump を `/srv/backup/sunaba` に root 限定で作成し、`pg_restore --list` と SHA256 を照合する。次のコマンドは AppView DB で現時点のメンバー以外の profile・post・repost 以外を、コレクションごとの削除処理で整理する。PDS のレコードには変更を送らない。
 
