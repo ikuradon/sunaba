@@ -129,7 +129,7 @@ TXT 不一致で更新できない場合は、staging の 2 ルーターに関�
    ssh root@suwako 'cd /srv/compose/sunaba-staging && scripts/staging-compose --profile moderation --profile ozone-ui --profile social-app up -d --wait'
    ```
 
-4. 公開 HTTPS の staging.sunaba.network と embed の `/_health`、mod の `/oauth-client.json` を確認します。`cdn` は AppView の `/img/` を使います。staging PDS にアップロードした画像を元に、`https://cdn.staging.sunaba.network/img/feed_thumbnail/plain/<did>/<cid>` で画像が取得できてから、`env/staging.env` の `STAGING_CDN_URL_PATTERN` を `https://cdn.staging.sunaba.network/img/%s/plain/%s/%s` に設定して `scripts/staging-compose up -d --wait staging-pds` を実行します。PLC DB のバックアップは `scripts/staging-compose exec -T plc-postgres pg_dump -U postgres -Fc plc` を別保管先に保存し、対応する PDS スナップショットと同一の保管世代で管理します。別 DB で復元して DID 文書と監査ログを確認します。
+4. 公開 HTTPS の staging.sunaba.network と embed の `/_health`、mod の `/oauth-client.json` を確認します。既定では `cdn` は AppView の `/img/` を使います。画像 CDN を試す場合は、`CDN_TRUSTED_PROXY=traefik` を設定し、`scripts/staging-compose up -d --wait cdn` で並行起動し、`cdn-route`、`cdn-compat-route`、`api-cdn-route` を本番手順と同じ順で有効化します。staging では `api-cdn` の `BSKY_CDN_URL` が staging のホストを指します。staging PDS にアップロードした画像を元に、`https://cdn.staging.sunaba.network/img/feed_thumbnail/plain/<did>/<cid>` で画像が取得できてから、`env/staging.env` の `STAGING_CDN_URL_PATTERN` を `https://cdn.staging.sunaba.network/img/%s/plain/%s/%s` に設定して `scripts/staging-compose up -d --wait staging-pds` を実行します。PLC DB のバックアップは `scripts/staging-compose exec -T plc-postgres pg_dump -U postgres -Fc plc` を別保管先に保存し、対応する PDS スナップショットと同一の保管世代で管理します。別 DB で復元して DID 文書と監査ログを確認します。
 
 ## 丸ごと消す
 

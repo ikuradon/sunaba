@@ -1,0 +1,144 @@
+proxy_cache_path /var/cache/nginx/images levels=1:2 keys_zone=images:16m
+                 max_size=5g min_free=512m inactive=7d use_temp_path=off;
+
+# Inspect the raw target before using NGINX's decoded URI. Only DID colons
+# may be encoded. The optional query never reaches either upstream.
+map $request_uri $raw_image_path {
+    default 0;
+    "~^/img/[a-z_]+/plain/[A-Za-z0-9._:-]*(?:%3[aA][A-Za-z0-9._:-]*)*/[a-z0-9]+(?:@[a-z]+)?(?:\?.*)?$" 1;
+}
+
+map $uri $image_path {
+    default 0;
+    "~^/img/(?<preset>avatar|avatar_thumbnail|banner|feed_thumbnail|feed_fullsize|download)/plain/(?<did>did:(?:plc:[a-z2-7]{24}|web:[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*(?::[A-Za-z0-9._-]+)*))/(?<cid>bafkrei[a-h][a-z2-7]{50}[aeimquy4])(?:@(?<suffix>webp|jpg|jpeg|png|avif))?$" 1;
+}
+
+map "$preset:$suffix" $format {
+    "~:jpe?g$" jpg;
+    download: jpg;
+    "~:$" webp;
+    default $suffix;
+}
+
+map $preset $disposition {
+    download attachment;
+    default inline;
+}
+
+map $request_method $image_method {
+    default 0;
+    GET 1;
+    HEAD 1;
+}
+
+limit_req_zone $binary_remote_addr zone=images_per_client:2m rate=60r/s;
+limit_req_zone $server_name zone=images_total_rate:1m rate=240r/s;
+limit_conn_zone $binary_remote_addr zone=images_client_connections:2m;
+limit_conn_zone $server_name zone=images_total_connections:1m;
+
+map $status $image_cache_control {
+    200 "public, max-age=300, s-maxage=1500";
+    default "no-cache";
+}
+
+map $upstream_status $skip_cache {
+    200 0;
+    default 1;
+}
+
+# Only complete, bounded-size responses can be written to the cache.
+# This is 8 MB in decimal. Missing Content-Length also bypasses storage.
+map $upstream_http_content_length $skip_large_output {
+    default 1;
+    "~^[0-9]{1,6}$" 0;
+    "~^[1-7][0-9]{6}$" 0;
+    8000000 0;
+}
+
+map $status $empty_body {
+    default "";
+}
+
+server {
+    listen 8080 default_server;
+    server_name images;
+    set_real_ip_from ${CDN_TRUSTED_PROXY};
+    real_ip_header X-Forwarded-For;
+
+    error_page 400 401 403 405 408 413 414 415 422 431 494 495 496 497 = /_cdn_error400;
+    error_page 404 = @missing_image;
+    error_page 429 = @rate_limited;
+    error_page 500 502 503 504 = @unavailable;
+    add_header Cache-Control no-cache always;
+    add_header X-Content-Type-Options nosniff always;
+    server_tokens off;
+    resolver 127.0.0.11 valid=5s ipv6=off;
+    resolver_timeout 2s;
+
+    location = /health { return 204; }
+
+    location / {
+        if ($raw_image_path = 0) { return 400; }
+        if ($image_path = 0) { return 400; }
+        if ($image_method = 0) { return 400; }
+
+        limit_req zone=images_per_client burst=96 delay=20;
+        limit_req zone=images_total_rate burst=256 delay=60;
+        limit_req_status 429;
+        limit_conn images_client_connections 80;
+        limit_conn images_total_connections 192;
+        limit_conn_status 429;
+
+        set $transformer imgproxy:8080;
+        proxy_pass http://$transformer/unsafe/$preset/plain/$did/$cid@$format;
+        proxy_pass_request_headers off;
+        proxy_pass_request_body off;
+        proxy_set_header Content-Length "";
+        proxy_connect_timeout 2s;
+        proxy_read_timeout 43s;
+        proxy_intercept_errors on;
+
+        proxy_cache images;
+        proxy_cache_key "${CDN_CACHE_GENERATION}|$did|$cid|$preset|$format";
+        proxy_cache_valid 200 30m;
+        proxy_cache_lock on;
+        proxy_cache_lock_timeout 43s;
+        proxy_cache_lock_age 43s;
+        proxy_no_cache $skip_cache $skip_large_output;
+        proxy_max_temp_file_size 0;
+        proxy_ignore_headers Cache-Control Expires;
+        proxy_hide_header Cache-Control;
+        proxy_hide_header Expires;
+        proxy_hide_header Content-Disposition;
+        proxy_hide_header ETag;
+        proxy_hide_header Last-Modified;
+        proxy_hide_header Vary;
+        proxy_hide_header X-Request-Id;
+
+        add_header Cache-Control $image_cache_control always;
+        add_header Content-Disposition '$disposition; filename="$cid.$format"';
+        add_header X-Content-Type-Options nosniff always;
+        add_header X-Cache $upstream_cache_status always;
+    }
+
+    location = /_cdn_error400 {
+        internal;
+        default_type "";
+        return 400 $empty_body;
+    }
+
+    location @missing_image {
+        default_type "";
+        return 404 $empty_body;
+    }
+
+    location @rate_limited {
+        default_type "";
+        return 429 $empty_body;
+    }
+
+    location @unavailable {
+        default_type "";
+        return 503 $empty_body;
+    }
+}

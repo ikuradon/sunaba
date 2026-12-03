@@ -1,5 +1,16 @@
 name: sunaba-prod
 
+# Route labels live independently of the HTTP backends. Stopping a route
+# switches Traefik to the legacy router without replacing any backend.
+x-cdn-route: &cdn-route
+  image: nginx:1.30.0-alpine@sha256:0272e4604ed93c1792f03695a033a6e8546840f86e0de20a884bb17d2c924883
+  entrypoint: [sleep, infinity]
+  stop_grace_period: 1s
+  profiles: [cdn-routes]
+  restart: unless-stopped
+  mem_limit: 16m
+  networks: [ingress]
+
 x-appview: &appview
   image: ${PRODUCTION_APPVIEW_IMAGE:?load env/production-core.env}
   pull_policy: never
@@ -233,6 +244,74 @@ services:
       dataplane: {condition: service_healthy}
     environment: *bsky-env
     healthcheck: *node-health
+  cdn:
+    extends: {file: compose.cdn.yaml, service: cdn}
+    profiles: [cdn]
+    networks: [cdn-transform, ingress]
+    labels:
+      traefik.enable: "${SUNABA_PUBLIC:-false}"
+      traefik.docker.network: traefik_network
+      traefik.http.services.sunaba-prod-images.loadbalancer.server.port: "8080"
+  imgproxy:
+    extends: {file: compose.cdn.yaml, service: imgproxy}
+    profiles: [cdn]
+  cdn-blob:
+    extends: {file: compose.cdn.yaml, service: cdn-blob}
+    profiles: [cdn]
+    environment:
+      CDN_BLOB_HOST: ${CDN_BLOB_HOST:-sunaba-prod-api}
+      CDN_BLOB_FALLBACK_HOST: api-cdn
+  api-cdn:
+    profiles: [cdn-api]
+    restart: unless-stopped
+    mem_limit: 1536m
+    <<: *appview
+    image: ${CDN_APPVIEW_IMAGE:-${PRODUCTION_APPVIEW_IMAGE}}
+    command: [node, api.mjs]
+    depends_on:
+      dataplane: {condition: service_healthy}
+    environment:
+      <<: *bsky-env
+      BSKY_CDN_URL: https://cdn.sunaba.network/img
+    healthcheck: *node-health
+    networks:
+      default:
+        gw_priority: 1
+      ingress: {}
+    labels:
+      traefik.enable: "${SUNABA_PUBLIC:-false}"
+      traefik.docker.network: traefik_network
+      traefik.http.services.sunaba-prod-api-cdn.loadbalancer.server.port: "3000"
+  cdn-route:
+    <<: *cdn-route
+    labels:
+      traefik.enable: "${SUNABA_PUBLIC:-false}"
+      traefik.docker.network: traefik_network
+      traefik.http.routers.sunaba-prod-images.rule: "Host(`cdn.sunaba.network`) && PathPrefix(`/img/`)"
+      traefik.http.routers.sunaba-prod-images.priority: "200"
+      traefik.http.routers.sunaba-prod-images.entrypoints: "websecure"
+      traefik.http.routers.sunaba-prod-images.service: "sunaba-prod-images@docker"
+      traefik.http.routers.sunaba-prod-images.tls: "true"
+  cdn-compat-route:
+    <<: *cdn-route
+    labels:
+      traefik.enable: "${SUNABA_PUBLIC:-false}"
+      traefik.docker.network: traefik_network
+      traefik.http.routers.sunaba-prod-images-legacy.rule: "Host(`api.sunaba.network`) && PathPrefix(`/img/`)"
+      traefik.http.routers.sunaba-prod-images-legacy.priority: "200"
+      traefik.http.routers.sunaba-prod-images-legacy.entrypoints: "websecure"
+      traefik.http.routers.sunaba-prod-images-legacy.service: "sunaba-prod-images@docker"
+      traefik.http.routers.sunaba-prod-images-legacy.tls: "true"
+  api-cdn-route:
+    <<: *cdn-route
+    labels:
+      traefik.enable: "${SUNABA_PUBLIC:-false}"
+      traefik.docker.network: traefik_network
+      traefik.http.routers.sunaba-prod-api-cdn.rule: "Host(`api.sunaba.network`)"
+      traefik.http.routers.sunaba-prod-api-cdn.priority: "100"
+      traefik.http.routers.sunaba-prod-api-cdn.entrypoints: "websecure"
+      traefik.http.routers.sunaba-prod-api-cdn.service: "sunaba-prod-api-cdn@docker"
+      traefik.http.routers.sunaba-prod-api-cdn.tls: "true"
   ingest:
     restart: unless-stopped
     mem_limit: 512m
@@ -418,6 +497,10 @@ services:
       OZONE_SIGNING_KEY_HEX: ${OZONE_SIGNING_KEY_HEX:?}
 
 networks:
+  cdn-transform:
+    internal: true
+  cdn-source:
+    internal: true
   default:
     driver: bridge
   ingress:
@@ -425,5 +508,11 @@ networks:
     name: traefik_network
 
 volumes:
+  cdn-cache:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: ${CDN_CACHE_DIR:-/srv/sunaba-cdn-cache/data}
   postgres:
   relay:
