@@ -81,6 +81,7 @@ case "$target" in
     install -m 0644 appview/*.mjs "$context/atproto/sunaba-entrypoints/"
     cp "$context/atproto/services/bsky/api.ts" "$service/"
     patch --batch -d "$context/atproto" -p1 < appview/indexing.patch
+    patch --batch -d "$context/atproto" -p1 < appview/image-presets.patch
     python3 scripts/prepare-appview.py "$context/atproto"
     docker build --target bsky -f "$context/atproto/Dockerfile" -t "sunaba-appview:$app_rev" "$context/atproto"
     ;;
