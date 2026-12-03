@@ -32,7 +32,8 @@ try {
           const origin = pdsOrigin(pds)
           const job = (hosts.get(origin) ?? Promise.resolve()).then(async () => {
             const record = await fetchProfile(origin, did)
-            if (!record) return 'missing'
+            if (record === null) return 'missing'
+            if (!record) return 'skipped'
             const inserted = await withCounterpart(db.db, did, trx =>
               insertMissingRecord(trx, indexingSvc, did, record))
             return inserted ? 'added' : 'skipped'

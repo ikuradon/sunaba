@@ -1,14 +1,25 @@
 import { cidForLex } from '@atproto/lex-cbor'
 import { parseCid } from '@atproto/lex-data'
 import { jsonToLex } from '@atproto/lex-json'
+import { LexValidationError } from '@atproto/lex-schema'
 import { WriteOpAction } from '@atproto/repo'
 import { AtUri, isValidRecordKey } from '@atproto/syntax'
 import { identityFetch } from './identity-fetch.mjs'
+import { isInvalidRecordSqlState } from './ingest-event.mjs'
 import { lockDid } from './ingest-order.mjs'
 
 export const profileCollection = 'app.bsky.actor.profile'
 export const postCollection = 'app.bsky.feed.post'
 export const profileUri = did => `at://${did}/${profileCollection}/self`
+
+export class CounterpartRepoNotFound extends Error {}
+
+class PdsResponseError extends Error {
+  constructor(method, httpStatus) {
+    super('PDS ' + method + ' HTTP ' + httpStatus)
+    this.httpStatus = httpStatus
+  }
+}
 
 export function pdsOrigin(endpoint) {
   const url = new URL(endpoint)
@@ -42,13 +53,14 @@ async function recordRequest(origin, method, params, fetchRecord) {
     method: 'GET', redirect: 'error', signal: AbortSignal.timeout(8000),
   })
   if (!response.ok) {
-    if (method === 'getRecord' && [400, 404].includes(response.status)) {
+    if ([400, 404].includes(response.status)) {
       const error = await boundedJson(response)
-      if (error?.error === 'RecordNotFound') return null
+      if (error?.error === 'RepoNotFound') throw new CounterpartRepoNotFound('PDS repo not found')
+      if (method === 'getRecord' && error?.error === 'RecordNotFound') return undefined
     } else {
       await response.body?.cancel()
     }
-    throw new Error('PDS ' + method + ' HTTP ' + response.status)
+    throw new PdsResponseError(method, response.status)
   }
   return boundedJson(response)
 }
@@ -67,31 +79,55 @@ async function verifiedRecord(did, collection, row) {
   return { uri, cid, value }
 }
 
-export async function fetchProfile(origin, did, fetchRecord = identityFetch) {
+async function verifyOrSkip(did, collection, row, position, logger) {
+  try {
+    return await verifiedRecord(did, collection, row)
+  } catch (error) {
+    // The response fields and validation messages can contain arbitrary PDS data.
+    logger.warn('Counterpart record verification rejected', { did, collection, position, kind: error.name })
+  }
+}
+
+export async function fetchProfile(origin, did, fetchRecord = identityFetch, logger = console) {
   const row = await recordRequest(origin, 'getRecord', {
     repo: did, collection: profileCollection, rkey: 'self',
   }, fetchRecord)
-  return row === null ? null : verifiedRecord(did, profileCollection, row)
+  return row === undefined ? null : verifyOrSkip(did, profileCollection, row, 1, logger)
 }
 
-export async function fetchPosts(origin, did, fetchRecord = identityFetch) {
+export async function fetchPosts(origin, did, fetchRecord = identityFetch, logger = console) {
   const page = await recordRequest(origin, 'listRecords', {
     repo: did, collection: postCollection, limit: '20', reverse: 'false',
   }, fetchRecord)
   if (!Array.isArray(page?.records) || page.records.length > 20) throw new Error('Invalid PDS post page')
-  return Promise.all(page.records.map(row => verifiedRecord(did, postCollection, row)))
+  const records = []
+  for (const [position, row] of page.records.entries()) {
+    const record = await verifyOrSkip(did, postCollection, row, position + 1, logger)
+    if (record) records.push(record)
+  }
+  return records
 }
 
-export async function insertMissingRecord(db, index, did, record) {
+export async function insertMissingRecord(db, index, did, record, logger = console) {
   const uri = record.uri.toString()
   const version = await db.selectFrom('sunaba_event_version').select('key')
     .where('key', '=', [did, record.uri.collection, record.uri.rkey].join('/')).executeTakeFirst()
   const existing = await db.selectFrom('record').select('uri').where('uri', '=', uri).executeTakeFirst()
   // A version with no record can be a tombstone from before this deployment.
   if (version || existing) return false
-  await index.indexRecord(record.uri, record.cid, record.value, WriteOpAction.Create,
-    new Date().toISOString(), { disableNotifs: true })
-  return true
+  try {
+    await index.indexRecord(record.uri, record.cid, record.value, WriteOpAction.Create,
+      new Date().toISOString(), { disableNotifs: true })
+    return true
+  } catch (error) {
+    const invalidRow = isInvalidRecordSqlState(error.code)
+    const nestedRecord = error instanceof RangeError && error.message === 'Maximum call stack size exceeded'
+    if (!(invalidRow || error instanceof LexValidationError || nestedRecord)) throw error
+    logger.warn('Counterpart record indexing rejected', {
+      uri, kind: error.name, ...(invalidRow && { sqlState: error.code }),
+    })
+    return false
+  }
 }
 
 export function withCounterpart(db, did, apply) {

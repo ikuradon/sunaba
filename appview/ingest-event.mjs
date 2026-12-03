@@ -49,6 +49,10 @@ export function relatedDids(event) {
 }
 
 class RejectedTapEvent extends Error {}
+export function isInvalidRecordSqlState(code) {
+  return typeof code === 'string' && (/^22[A-Z0-9]{3}$/.test(code) || code === '23502' || code === '23514')
+}
+
 class DidRequestError extends Error {}
 
 const webAttempts = 3
@@ -213,7 +217,7 @@ export function handleTapEvent({ db, subscription, addRepos, logger = console, i
       // Class 22 is a data exception. A missing required field or a failed
       // CHECK is row-local. Unique/FK conflicts may clear on replay.
       const code = typeof error?.code === 'string' && error.code
-      const invalidRow = code && (/^22[A-Z0-9]{3}$/.test(code) || code === '23502' || code === '23514')
+      const invalidRow = isInvalidRecordSqlState(code)
       if (!(invalidRow || error instanceof RejectedTapEvent || error instanceof LexValidationError ||
         error instanceof DidNotFoundError || error instanceof PoorlyFormattedDidDocumentError ||
         error instanceof PoorlyFormattedDidError || error instanceof UnsupportedDidMethodError ||

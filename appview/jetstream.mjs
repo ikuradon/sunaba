@@ -23,16 +23,24 @@ const endpoints = (process.env.SUNABA_JETSTREAM_URLS ?? '').split(',').filter(Bo
   }
   return url
 })
-const stats = { state: endpoints.length ? 'starting' : 'disabled', tracked: 0 }
+const stats = { state: endpoints.length ? 'starting' : 'disabled', tracked: 0, snapshotRetrying: 0, snapshotAbsent: 0 }
 const health = healthServer(() => ['disabled', 'idle', 'connected'].includes(stats.state), stats)
 const shutdown = new AbortController()
 process.once('SIGTERM', () => shutdown.abort())
 const database = new Database({ url: process.env.DATABASE_URL })
 const db = database.db
 const plcUrl = process.env.BSKY_DID_PLC_URL
-const timedFetch = (url, init) => identityFetch(url, {
-  ...init, signal: AbortSignal.any([AbortSignal.timeout(8000), ...(init?.signal ? [init.signal] : [])]),
-})
+const timedFetch = async (url, init) => {
+  const response = await identityFetch(url, {
+    ...init, signal: AbortSignal.any([AbortSignal.timeout(8000), ...(init?.signal ? [init.signal] : [])]),
+  })
+  // The upstream did:web resolver otherwise treats every HTTP error as a missing DID.
+  if (!response.ok && response.status !== 404) {
+    await response.body?.cancel()
+    throw Object.assign(new Error('DID document HTTP ' + response.status), { httpStatus: response.status })
+  }
+  return response
+}
 const snapshotResolver = new IdResolver({ plcUrl, fetch: timedFetch, timeout: 8000 })
 const idResolver = new IdResolver({ plcUrl, fetch: identityFetch })
 idResolver.did = new IngestDidResolver(plcUrl, identityFetch)

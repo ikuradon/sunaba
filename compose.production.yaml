@@ -256,7 +256,7 @@ services:
       test: [CMD, node, -e, "fetch('http://127.0.0.1:3000/health').then(r=>{if(!r.ok)process.exitCode=1})"]
   jetstream:
     restart: unless-stopped
-    mem_limit: 256m
+    mem_limit: 512m
     <<: *appview
     command: [node, jetstream.mjs]
     depends_on:
