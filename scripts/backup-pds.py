@@ -1,12 +1,22 @@
 """Take and validate PDS SQLite snapshots without copying WAL sidecars."""
 import argparse
+from contextlib import closing
 import json
 from pathlib import Path
 import re
 import shutil
 import sqlite3
+import sys
+from tempfile import TemporaryDirectory
+import time
 
 DATABASES = ("account", "sequencer", "did_cache")
+SNAPSHOT_ATTEMPTS = 3
+SNAPSHOT_RETRY_SECONDS = 1
+
+
+class RepoRootMismatch(ValueError):
+    """The account and actor snapshots captured different repository heads."""
 
 
 def readonly(path):
@@ -19,7 +29,7 @@ def quick_check(db):
 
 
 def copy_database(source, target):
-    with readonly(source) as live, sqlite3.connect(target) as copy:
+    with closing(readonly(source)) as live, closing(sqlite3.connect(target)) as copy:
         live.backup(copy)
         copy.execute("PRAGMA journal_mode=DELETE")
         quick_check(copy)
@@ -45,18 +55,19 @@ def snapshot(source, target):
 
 
 def inspect_snapshot(source):
-    with readonly(source / "account.sqlite") as db:
+    with closing(readonly(source / "account.sqlite")) as db:
         quick_check(db)
         accounts = [row[0] for row in db.execute("SELECT did FROM actor ORDER BY did")]
         roots = dict((did, (cid, rev)) for did, cid, rev in db.execute("SELECT did,cid,rev FROM repo_root"))
     for name in DATABASES[1:]:
-        with readonly(source / f"{name}.sqlite") as db:
+        with closing(readonly(source / f"{name}.sqlite")) as db:
             quick_check(db)
 
     if not accounts or not roots.keys() <= set(accounts):
         raise ValueError("Unexpected accounts or repo roots in PDS snapshot")
     stores = set()
     blobs = []
+    missing = []
     for store in sorted((source / "actors").glob("*/*/store.sqlite")):
         did = store.parent.name
         if not re.fullmatch(r"did:[a-z0-9]+:[A-Za-z0-9._:%-]+", did) or did in stores:
@@ -64,20 +75,22 @@ def inspect_snapshot(source):
         stores.add(did)
         if not (store.parent / "key").is_file():
             raise ValueError("Actor signing key is missing")
-        with readonly(store) as db:
+        with closing(readonly(store)) as db:
             quick_check(db)
             root = db.execute("SELECT did,cid,rev FROM repo_root").fetchall()
             expected = [(did, *roots[did])] if did in roots else []
             if root != expected:
-                raise ValueError("Account and actor repo_root CID/rev disagree")
+                raise RepoRootMismatch("Account and actor repo_root CID/rev disagree")
             if root and db.execute(
                 "SELECT repoRev FROM repo_block WHERE cid=?", (root[0][1],)
             ).fetchone() != (root[0][2],):
                 raise ValueError("Actor root commit missing or rev disagrees")
-            if db.execute(
-                "SELECT 1 FROM record_blob AS r LEFT JOIN blob AS b ON r.blobCid=b.cid WHERE b.cid IS NULL LIMIT 1"
-            ).fetchone():
-                raise ValueError("Actor record references unknown blob")
+            # Imported records may arrive before the corresponding blobs.
+            for (cid,) in db.execute(
+                "SELECT DISTINCT r.blobCid FROM record_blob AS r "
+                "LEFT JOIN blob AS b ON r.blobCid=b.cid WHERE b.cid IS NULL ORDER BY r.blobCid"
+            ):
+                missing.append({"did": did, "cid": cid})
             # A temporary upload with no record is not yet a repository reference.
             for cid, size, quarantined in db.execute(
                 "SELECT cid,size,takedownRef IS NOT NULL FROM blob "
@@ -90,7 +103,29 @@ def inspect_snapshot(source):
 
     if not roots.keys() <= stores:
         raise ValueError("Actor store missing for an account repo root")
-    return sorted(roots), blobs
+    return sorted(roots), blobs, missing
+
+
+def copy_snapshot(source, target):
+    if target.exists() or target.is_symlink():
+        raise FileExistsError(target)
+    for attempt in range(1, SNAPSHOT_ATTEMPTS + 1):
+        with TemporaryDirectory(prefix=".pds-attempt.", dir=target.parent) as staging:
+            candidate = Path(staging) / "pds"
+            snapshot(source, candidate)
+            try:
+                records = inspect_snapshot(candidate)
+            except RepoRootMismatch:
+                if attempt == SNAPSHOT_ATTEMPTS:
+                    raise
+            else:
+                candidate.rename(target)
+                return records
+        print(
+            f"WARNING: PDS account and actor repo roots changed during snapshot (attempt {attempt}/{SNAPSHOT_ATTEMPTS}); retrying",
+            file=sys.stderr,
+        )
+        time.sleep(SNAPSHOT_RETRY_SECONDS)
 
 
 def main():
@@ -99,15 +134,17 @@ def main():
     parser.add_argument("source", type=Path)
     parser.add_argument("target", type=Path)
     parser.add_argument("references", type=Path)
+    parser.add_argument("missing_references", type=Path)
     args = parser.parse_args()
-    data = args.source
     if args.mode == "copy":
-        snapshot(args.source, args.target)
-        data = args.target
-    accounts, blobs = inspect_snapshot(data)
-    if args.mode == "inspect":
+        accounts, blobs, missing = copy_snapshot(args.source, args.target)
+    else:
+        accounts, blobs, missing = inspect_snapshot(args.source)
         args.target.write_text(json.dumps(accounts) + "\n")
     args.references.write_text(json.dumps(blobs) + "\n")
+    args.missing_references.write_text(json.dumps(missing) + "\n")
+    if missing:
+        print(f"WARNING: {len(missing)} actor blob references have no local blob row", file=sys.stderr)
     print(f"PDS SQLite and repo root checks: {len(accounts)} repos, {len(blobs)} blob references")
 
 

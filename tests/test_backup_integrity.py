@@ -26,7 +26,7 @@ class BackupIntegrityTest(unittest.TestCase):
             [sys.executable, SCRIPTS / script, *args], capture_output=True, text=True,
         )
 
-    def test_actor_wal_and_repo_root(self):
+    def actor_fixture(self):
         source = self.root / "source"
         did = "did:plc:synthetic"
         actor = source / "actors" / "01" / did
@@ -54,20 +54,100 @@ class BackupIntegrityTest(unittest.TestCase):
             "INSERT INTO blob VALUES('testcid',3,NULL,NULL);"
             "INSERT INTO record_blob VALUES('testcid');"
         )
-        assert (actor / "store.sqlite-wal").stat().st_size > 0
+        return source, actor, account, store
+
+    def test_actor_wal_and_repo_root(self):
+        source, actor, _, store = self.actor_fixture()
+        self.assertGreater((actor / "store.sqlite-wal").stat().st_size, 0)
         target = self.root / "copy"
         refs = self.root / "refs.json"
-        result = self.run_script("backup-pds.py", "copy", source, target, refs)
+        missing = self.root / "missing.json"
+        result = self.run_script("backup-pds.py", "copy", source, target, refs, missing)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(refs.read_text()), [
-            {"key": f"blocks/{did}/testcid", "cid": "testcid", "size": 3},
+            {"key": "blocks/did:plc:synthetic/testcid", "cid": "testcid", "size": 3},
         ])
+        self.assertEqual(json.loads(missing.read_text()), [])
         self.assertEqual(list(target.rglob("*-wal")), [])
+
         store.execute("UPDATE repo_root SET rev='different'")
         store.commit()
-        result = self.run_script("backup-pds.py", "copy", source, self.root / "bad-copy", refs)
+        result = self.run_script(
+            "backup-pds.py", "copy", source, self.root / "bad-copy", self.root / "bad-refs.json", missing,
+        )
         self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stderr.count("; retrying"), 2)
         self.assertIn("repo_root CID/rev disagree", result.stderr)
+        self.assertFalse((self.root / "bad-copy").exists())
+        self.assertFalse((self.root / "bad-refs.json").exists())
+        self.assertEqual(list(self.root.glob(".pds-attempt.*")), [])
+
+    def test_imported_record_with_missing_blob(self):
+        source, _, _, store = self.actor_fixture()
+        store.executemany("INSERT INTO record_blob VALUES(?)", [("missingcid",), ("missingcid",)])
+        store.commit()
+        target = self.root / "copy"
+        refs = self.root / "refs.json"
+        missing = self.root / "missing.json"
+        result = self.run_script("backup-pds.py", "copy", source, target, refs, missing)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("WARNING: 1 actor blob reference", result.stderr)
+        retained = json.loads(refs.read_text())
+        self.assertEqual([blob["cid"] for blob in retained], ["testcid"])
+        self.assertEqual(json.loads(missing.read_text()), [
+            {"did": "did:plc:synthetic", "cid": "missingcid"},
+        ])
+
+        restored_refs = self.root / "restored-refs.json"
+        restored_missing = self.root / "restored-missing.json"
+        result = self.run_script(
+            "backup-pds.py", "inspect", target, self.root / "restored-accounts.json",
+            restored_refs, restored_missing,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(restored_refs.read_bytes(), refs.read_bytes())
+        self.assertEqual(restored_missing.read_bytes(), missing.read_bytes())
+
+        copied = self.root / "s3" / retained[0]["key"]
+        copied.parent.mkdir(parents=True)
+        copied.write_bytes(b"abc")
+        (self.root / "s3-objects.json").write_text(json.dumps([
+            {"Path": retained[0]["key"], "Size": 3},
+        ]))
+        result = self.run_script("backup-s3-inventory.py", "verify", self.root, refs)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        copied.unlink()
+        self.assertNotEqual(self.run_script("backup-s3-inventory.py", "verify", self.root, refs).returncode, 0)
+
+    def test_repo_commit_between_account_and_actor_snapshots_is_retried(self):
+        source, _, account, store = self.actor_fixture()
+        target = self.root / "copy"
+        module = runpy.run_path(str(SCRIPTS / "backup-pds.py"))
+        copy_database = module["copy_database"]
+        account_snapshots = 0
+
+        def copy_with_commit(original, destination):
+            nonlocal account_snapshots
+            copy_database(original, destination)
+            if original.name != "account.sqlite":
+                return
+            account_snapshots += 1
+            if account_snapshots == 1:
+                account.execute("UPDATE repo_root SET cid='new-commit', rev='new-rev'")
+                account.commit()
+                store.executescript(
+                    "UPDATE repo_root SET cid='new-commit', rev='new-rev';"
+                    "INSERT INTO repo_block VALUES('new-commit','new-rev');"
+                )
+
+        with patch.dict(module["snapshot"].__globals__, {"copy_database": copy_with_commit}):
+            with patch("time.sleep") as wait:
+                module["copy_snapshot"](source, target)
+        wait.assert_called_once_with(1)
+        self.assertEqual(account_snapshots, 2)
+        with sqlite3.connect(target / "account.sqlite") as restored:
+            self.assertEqual(restored.execute("SELECT cid,rev FROM repo_root").fetchone(), ("new-commit", "new-rev"))
+        self.assertEqual(list(self.root.glob(".pds-attempt.*")), [])
 
     def test_s3_gate_checks_full_inventory_and_actor_paths(self):
         contents = [b"first", b"second"]

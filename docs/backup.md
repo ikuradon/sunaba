@@ -16,9 +16,9 @@ scripts/restore-test-production
 切替直前は書き込み停止のタイミングを担当間で合わせ、旧バックアップと復元試験を繰り返す。`backup-legacy --local-only` は S3 障害時にローカル部分を保全する調査用モードで、完全世代の代わりにはならない。調査世代は `restore-test-production --legacy-local` で指定できる。
 
 - 旧構成では参照されている全イメージと `alpine:latest` を ID で保存し、tar manifest・構成 ID・レイヤー参照を確認する。旧 bigsky・bsky の data tar は稼働時の補助データで、時点整合性は保証しない。旧 repos は status、diff、stash 一覧を保管する。
-- PDS は 3 DB と各 actor の `store.sqlite` をオンライン SQLite バックアップし、すべて quick_check する。actor の鍵、各 repo の CID・rev と root commit、永続 blob 参照を検査する。取得中の書き込みで account と actor の rev がずれた場合は失敗し、落ち着いてから再取得する。複数 DB と S3 の時点は独立している。
+- PDS は 3 DB と各 actor の `store.sqlite` をオンライン SQLite バックアップし、すべて quick_check する。actor の鍵、各 repo の CID・rev と root commit、永続 blob 参照を検査する。取得中の書き込みで account と actor の rev がずれた場合は、1 秒間隔で最初から最大 3 回取得し、整合しなければ失敗する。移行直後などでレコードの参照に対応する blob 行がまだない場合は警告し、DID と CID を `pds-missing-blob-references.json` に記録する。複数 DB と S3 の時点は独立している。
 - Postgres は DB ごとの custom dump と同じエクスポート済みスナップショットからテーブル行数を記録する。旧構成は `pg_dumpall` も保存する。
-- S3 は最初の一覧にあるキーだけを取得し、そのキーの消失・変更を検出する。後から追加されたキーは次回の世代に入る。各 actor が参照する blob のキーが揃い、各 raw CID を SHA256 で再計算できた場合にだけ世代を確定する。件数または容量が前回から 20% 超減った場合は警告する。旧オブジェクト版は保全対象外。
+- S3 は最初の一覧にあるキーだけを取得し、そのキーの消失・変更を検出する。後から追加されたキーは次回の世代に入る。スナップショットに blob 行がある永続 blob のキーが揃い、各 raw CID を SHA256 で再計算・照合できた場合にだけ世代を確定する。件数または容量が前回から 20% 超減った場合は警告する。旧オブジェクト版は保全対象外。
 - 一致するオブジェクトは検証後に前世代からハードリンクし、追加・変更分を取得する。世代は内容を更新せず、復元や整理も元ファイルへ書き込まない。複数世代が同じ inode を共有するので、共通ディスクの破損は複数世代に影響し得る。
 - 新構成の project は `sunaba-prod`、配置は `/srv/compose/sunaba-prod`、サービスは `pds` と `postgres`。PDS は `./data/pds` の bind と S3、DB は relay、tap、appview、bsync、ozone。Compose 解決には稼働時と同じ順で `production.env`、`production-core.env`、`production-ui.env` を使う。各 DB と設定を保管し、relay の `/events` は PDS から再構築する。再構築後に下流 cursor が新しいイベント列と整合するよう、購読再開時に確認する。コンテナイメージ本体の保管は旧構成が対象で、新構成は参照・ローカル ID・利用可能な registry digest を記録する。
 

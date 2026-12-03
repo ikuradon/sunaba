@@ -68,7 +68,8 @@ checkpoint() {
 
 pds_backup() {
   local source=$1
-  python3 "$backup_scripts/backup-pds.py" copy "$source" "$work/pds" "$work/pds-blob-references.json"
+  python3 "$backup_scripts/backup-pds.py" copy "$source" "$work/pds" \
+    "$work/pds-blob-references.json" "$work/pds-missing-blob-references.json"
   tar -C "$work/pds" -cf "$work/pds/actors.tar" actors
   rm -r -- "$work/pds/actors"
 }

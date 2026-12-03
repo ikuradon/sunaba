@@ -130,9 +130,14 @@ pds_rehearse() {
   mkdir "$work/pds-data"
   tar -xf "$generation/pds/actors.tar" -C "$work/pds-data"
   for db in "${sql_dbs[@]}"; do cp "$generation/pds/$db.sqlite" "$work/pds-data/"; done
-  python3 "$backup_scripts/backup-pds.py" inspect "$work/pds-data" "$work/accounts.json" "$work/$run-blobs.json"
+  python3 "$backup_scripts/backup-pds.py" inspect "$work/pds-data" "$work/accounts.json" \
+    "$work/$run-blobs.json" "$work/$run-missing-blobs.json"
   if [[ -f $generation/pds-blob-references.json ]]; then
     cmp -s "$generation/pds-blob-references.json" "$work/$run-blobs.json" || die "Restored actor blob references differ"
+  fi
+  if [[ -f $generation/pds-missing-blob-references.json ]]; then
+    cmp -s "$generation/pds-missing-blob-references.json" "$work/$run-missing-blobs.json" ||
+      die "Restored missing actor blob references differ"
   fi
   docker run -d --name "$pds" "${docker_args[@]}" --memory=1g --env-file "$work/pds.env" \
     -e PDS_DATA_DIRECTORY=/data -e PDS_BLOBSTORE_DISK_LOCATION=/data/blobs \
