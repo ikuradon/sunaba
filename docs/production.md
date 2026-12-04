@@ -4,24 +4,182 @@
 
 ## PostgreSQL の共有バッファ変更
 
-`shared_buffers` の既定値は 128 MB。staging で比較した本番試行候補は 512 MB。承認後、最新の DB バックアップの成功、ホストの `MemAvailable`、DB のメモリ使用量を確認し、メンテナンス枠で実施する。対象は共有 PostgreSQL コンテナ 1 台で、再作成中は AppView、relay、Tap、bsync、Ozone の DB 接続が切れる。再接続と取得系の復帰までを作業時間に含める。
+既定は 128 MB。2026-12-05 04:00 JST の窓では、リーダーの指示を受けて 512 MB を試す。staging では 180 秒後の効果を確認したが、冷状態と 180 秒後は各設定につき 1 回の観測で、合成データを使った読み取り試験。本番では複数 DB、取り込み、checkpoint、autovacuum、バックアップで共有バッファを取り合うため、効果を適用後に判定する。
 
-1. `/srv/compose/sunaba-prod` の稼働中の Compose と承認済みの差分を照合し、`postgres.command` の変更を反映する。既存の `env/production.env` をモード 0600 のまま退避し、同ファイルの `POSTGRES_SHARED_BUFFERS` に承認済みの値を 1 行で指定する。
-2. 親シェルの環境変数による上書きを避け、Compose のコマンドとメモリ上限を確認してから DB を再作成する。
+### 作業を始める条件
 
-   ```bash
-   cd /srv/compose/sunaba-prod
-   unset POSTGRES_SHARED_BUFFERS
-   scripts/production-compose config --quiet
-   scripts/production-compose config --format json postgres |
-     jq '.services.postgres | {command, mem_limit}'
-   scripts/production-compose up -d --no-deps --wait --wait-timeout 60 postgres
-   scripts/production-compose exec -T postgres psql -XAt -U postgres -d appview \
-     -c 'SHOW shared_buffers; SHOW work_mem; SHOW effective_cache_size; SHOW track_io_timing;'
-   ```
+- [AppView 第4回（PR #16）](https://github.com/ikuradon/sunaba/pull/16) の切替と判定を完了し、認証読み取りの中央値、Tap ACK と cursor、CDN の合格を確認する。通常ルートで 5〜10 分安定した時点を PostgreSQL 作業の基準にする。第4回が切り戻しまたは保留なら、この試行を延期する。第4回の最中に `postgres.command` を追加すると、値が 128 MB でも、その後の Compose `up` が依存サービスとともに PostgreSQL を再作成し得る。
+- 稼働ファイルには第4回の配備結果が入るため、第4回後の実ファイルに承認済みの `postgres.command` 1 行を反映する。リポジトリ側は #16 の取り込みで main が進んだ後、#17 のブランチで `git fetch origin` と `git rebase origin/main` を実行する。競合時は第4回のサービス、イメージ指定と手順を保ち、この節と `postgres.command` の差分を重ねる。 `git diff origin/main...HEAD` を再確認して #17 を更新し、マージは本番確認後に行う。
+- suwako で 03:40 JST 以降にバックアップの状態を確認する。 `sunaba-backup.service` が `inactive`、指標の `sunaba_backup_success` が `1`、成功時刻が当日 03:15〜03:40 JST、タイマーの次回が翌日 03:15 JST 以降であること。追い付き・手動バックアップ・復元リハーサルが走っていれば延期する。作業中に手動で開始しないよう調整し、直前にもサービス状態とロックを再確認する。
 
-3. フォロー 0 件・多数のタイムライン、投稿取得、通知、プロフィールを読み取りで確認する。relay の接続、Tap と ingest の取り込み、bsync と Ozone の状態を確認する。カーネルの OOM 記録、DB のメモリ使用量、ホストの `MemAvailable`、取得エラーと遅延を切替前と比較する。
-4. 設定の不一致、復帰しない DB 接続、OOM、または取得の回帰があれば、`env/production.env` の `POSTGRES_SHARED_BUFFERS` を旧値に戻す。旧値が既定値なら設定行を外す。手順 2 と 3 を繰り返し、旧値とサービスの復帰を確認する。
+```bash
+set -euo pipefail
+cd /srv/compose/sunaba-prod
+umask 077
+record=$(mktemp -d /srv/backup/sunaba/pg-memory.XXXXXXXX)
+printf '採取先 %s\n' "$record"
+pc=(scripts/production-compose --profile '*')
+unset POSTGRES_SHARED_BUFFERS
+backup_idle() {
+  [[ $(systemctl show -p ActiveState --value sunaba-backup.service) == inactive ]] &&
+    test -f /srv/backup/sunaba/.lock &&
+    flock -n /srv/backup/sunaba/.lock true
+}
+backup_idle
+journalctl -u sunaba-backup.service -n 20 --no-pager > "$record/backup.log"
+TZ=Asia/Tokyo systemctl list-timers --all sunaba-backup.timer > "$record/backup.timer"
+cp /var/lib/alloy-textfile/sunaba_backup.prom "$record/backup.prom"
+awk '$1=="sunaba_backup_success" && $2==1 {ok=1} END {exit !ok}' "$record/backup.prom"
+last=$(awk '$1=="sunaba_backup_last_success_timestamp_seconds" {print $2}' "$record/backup.prom")
+[[ $last =~ ^[1-9][0-9]+$ ]]
+TZ=Asia/Tokyo date -d "@$last" '+%F %T %Z'
+cat "$record/backup.timer"
+install -m 0600 compose.production.yaml "$record/compose.production.yaml"
+install -m 0600 env/production.env "$record/production.env"
+"${pc[@]}" config --hash '*' | sort > "$record/compose.before"
+```
+
+### 観測と事前検証
+
+共有 PostgreSQL の直接利用先は `sunaba-prod-relay`（relay）、`tap-members`（tap）、`bsync`（bsync）、`dataplane`・`sunaba-prod-api`・`api-cdn`・`jetstream`・`jetstream-inbound`・`labels`・`ops`（appview）、`ingest`（appview と tap）、`sunaba-prod-ozone`・`ozone-daemon`（ozone）。停止中のプロファイルを起こさず、作業中は `ops` の実行を避ける。PDS は SQLite を使うが、AppView に転送する読み取りは PostgreSQL の停止の影響を受ける。
+
+次の採取を変更直前、healthy 後、追い付き後に行う。最初の採取を `pg_snapshot before` とする。途中で DB が未復帰なら採取の失敗時刻も記録する。
+
+```bash
+pg_snapshot() {
+  local phase=$1 id pid cg
+  date -u +%FT%TZ > "$record/$phase.time"
+  docker ps -aq --filter label=com.docker.compose.project=sunaba-prod |
+    xargs -r docker inspect --format '{{.Name}} {{.Id}} {{.State.Status}} {{.RestartCount}} {{.State.StartedAt}} {{.State.FinishedAt}} {{.State.OOMKilled}}' |
+    sort > "$record/$phase.containers"
+  "${pc[@]}" exec -T postgres psql -XqAt -v ON_ERROR_STOP=1 -U postgres -d tap \
+    -c "SELECT 'outbox', count(*), coalesce(min(id),0) FROM outbox_buffers" \
+    -c "SELECT 'resync', count(*), coalesce(min(id),0) FROM resync_buffers" \
+    -c 'SELECT state,count(*) FROM repos GROUP BY state ORDER BY state' \
+    -c 'SELECT url,cursor FROM firehose_cursors ORDER BY url' </dev/null > "$record/$phase.tap"
+  "${pc[@]}" exec -T postgres psql -XqAt -v ON_ERROR_STOP=1 -U postgres -d relay \
+    -c "SELECT hostname,last_seq FROM host WHERE hostname='sunaba.io'" </dev/null > "$record/$phase.relay"
+  "${pc[@]}" exec -T postgres psql -XqAt -v ON_ERROR_STOP=1 -U postgres -d appview \
+    -c 'SELECT stream,time_us FROM sunaba_jetstream_cursor ORDER BY stream' \
+    -c 'SELECT issuer,seq FROM sunaba_label_cursor ORDER BY issuer' \
+    -c "SELECT pg_relation_size('feed_item'),pg_relation_size('feed_item_cursor_idx')" \
+    -c "SELECT datname,blks_read,blks_hit,stats_reset FROM pg_stat_database
+        WHERE datname IN ('relay','tap','appview','bsync','ozone') ORDER BY datname" </dev/null > "$record/$phase.appview"
+  id=$("${pc[@]}" ps -q postgres)
+  pid=$(docker inspect --format '{{.State.Pid}}' "$id")
+  cg=/sys/fs/cgroup$(awk -F: '$1==0 {print $3}' "/proc/$pid/cgroup")
+  {
+    cat "$cg/memory.current" "$cg/memory.max"
+    awk '$1=="anon" || $1=="shmem" {print; bytes+=$2} END {print "anon+shmem",bytes}' "$cg/memory.stat"
+    cat "$cg/memory.events"
+    grep -E '^(MemAvailable|SwapTotal|SwapFree):' /proc/meminfo
+  } > "$record/$phase.memory"
+}
+pg_snapshot before
+```
+
+`memory.current` と Docker のメモリ表示にはファイルキャッシュの影響がある。 `anon + shmem`、ホストの available・swap と `memory.events` の `oom`・`oom_kill` を併読する。swap がほぼ満杯のため、共有領域を swap で回収できる前提は置かない。 `blks_read` は OS キャッシュからの読取も含むので、`stats_reset` が同じ測定間隔の差分を比較する。
+
+第4回後のタイミングを基準として、同じ試験アカウント、投稿、経路で、フォロー 0 件・多数の `getTimeline`、`getPosts`、`listNotifications`、`getProfile` を各 1 回温めてから 3 回ずつ測り、応答の件数・形と中央値を記録する。認証付きの計測は第4回の手順を使い、多数のフォローとプロフィールも同じ形式で別に測る。フォロー 0 件のアカウントで再測定する場合に備え、秘密を端末や採取ログに出さない。
+
+`postgres.command` の 1 行を反映後、まだ再作成せず、以下のレンダー検査を行う。リポジトリの既定値を確認するときは、同じ検査を検証用の Compose とダミー env でも実行できる。PostgreSQL の `-C` は稼働中のコンテナで設定を解釈して終了する。 `shared_buffers` の表示はブロック数なので、現在の 8 KiB ブロックと 512 MB に対応する 65536 を確認する。 [PostgreSQL 16 の `postgres -C`](https://www.postgresql.org/docs/16/app-postgres.html)
+
+```bash
+target=512MB
+[[ $target =~ ^[0-9]+(MB|GB)$ && $target == 512MB ]]
+expect_pg_command() {
+  "${pc[@]}" config --format json postgres |
+    jq -e --arg expected "shared_buffers=$1" '
+      .services.postgres |
+      .command == ["postgres","-c",$expected] and
+      (.mem_limit | tostring) == "2147483648"'
+}
+POSTGRES_SHARED_BUFFERS= expect_pg_command 128MB
+POSTGRES_SHARED_BUFFERS="$target" expect_pg_command "$target"
+[[ $("${pc[@]}" exec -T postgres psql -XAt -v ON_ERROR_STOP=1 -U postgres -d appview \
+  -c 'SHOW block_size' </dev/null) == 8192 ]]
+[[ $("${pc[@]}" exec -T -u postgres postgres postgres -C shared_buffers -c "shared_buffers=$target" </dev/null) == 65536 ]]
+```
+
+`env/production.env` に `POSTGRES_SHARED_BUFFERS=512MB` を 1 行だけ保存する。シェルに同名変数を残さず、再度 `expect_pg_command "$target"` と `"${pc[@]}" config --quiet` を実行する。次の比較は `postgres` の 1 行だけが変わった場合に通る。
+
+```bash
+"${pc[@]}" config --hash '*' | sort > "$record/compose.after"
+cmp <(awk '$1!="postgres"' "$record/compose.before") <(awk '$1!="postgres"' "$record/compose.after")
+pg_hash_before=$(awk '$1=="postgres" {print $2}' "$record/compose.before")
+pg_hash_after=$(awk '$1=="postgres" {print $2}' "$record/compose.after")
+[[ -n $pg_hash_before && -n $pg_hash_after && $pg_hash_before != "$pg_hash_after" ]]
+```
+
+### 再作成と復帰判定
+
+公開 AppView の `/xrpc/_health` と既知の `getProfile`、PDS 経由の同じ `getProfile` を、再作成前から復帰後まで経路ごとに約 1 秒間隔で記録する。UTC の開始・終了、HTTP ステータス、応答時間を保存し、通信エラーは 000 として別集計する。PDS 用のヘッダーは承認済みの試験認証と `atproto-proxy: did:web:api.sunaba.network#bsky_appview` を記した 0600 の一時ファイル `pds_headers` を使う。 `fixture_did` は第4回と同じ既知の公開プロフィール。
+
+```bash
+probe_pg_route() {
+  local start result
+  start=$(date +%s%3N)
+  result=$(curl --silent --show-error --max-time 8 -o /dev/null -w '%{http_code}\t%{time_total}' "$@") ||
+    result=$'000\t-'
+  printf '%s\t%s\t%s\n' "$start" "$(date +%s%3N)" "$result"
+}
+(
+  while [[ ! -f "$record/probe.stop" ]]; do
+    probe_pg_route https://api.sunaba.network/xrpc/_health >> "$record/api-health.tsv" &
+    probe_pg_route -G --data-urlencode "actor=$fixture_did" \
+      https://api.sunaba.network/xrpc/app.bsky.actor.getProfile >> "$record/api-profile.tsv" &
+    probe_pg_route -G --data-urlencode "actor=$fixture_did" --header "@$pds_headers" \
+      https://sunaba.io/xrpc/app.bsky.actor.getProfile >> "$record/pds-profile.tsv" &
+    sleep 1
+  done
+  wait
+) &
+pg_probe=$!
+trap 'touch "$record/probe.stop"; wait "$pg_probe" || true' EXIT
+```
+
+3 経路の基準応答が 200 になってから、バックアップ、ホストの available、進行中の他作業を再確認する。再作成の前後の UTC 時刻と healthy までの経過を保存する。staging のコンテナ healthy までの実測は約 6.4 秒で、本番の公開経路と取り込みの復帰時間は個別に記録する。
+
+```bash
+backup_idle
+start=$(date +%s%3N)
+date -u +%FT%T.%NZ > "$record/recreate.start"
+if "${pc[@]}" up -d --no-deps --wait --wait-timeout 60 postgres; then
+  date -u +%FT%T.%NZ > "$record/postgres.healthy"
+  printf '%s\n' "$(( $(date +%s%3N) - start ))" > "$record/healthy.ms"
+  "${pc[@]}" exec -T postgres psql -XAt -v ON_ERROR_STOP=1 -U postgres -d appview \
+    -c 'SHOW shared_buffers; SHOW work_mem; SHOW effective_cache_size; SHOW track_io_timing;' </dev/null
+  pg_snapshot healthy
+else
+  printf 'exit=%s\n' "$?" > "$record/recreate.failed"
+  date -u +%FT%T.%NZ >> "$record/recreate.failed"
+  printf '%s\n' 'PostgreSQL の再作成に失敗。切り戻しへ進む。' >&2
+fi
+```
+
+- **公開停止時間。** 実効値が 512 MB / 4 MB / 4 GB / off で、3 経路が正常に戻ること。再作成開始から 30 秒までの一過性 5xx を許容し、30 秒を超える失敗は切り戻し。復帰後に `date -u +%FT%T.%NZ > "$record/recreate.end"` と `touch "$record/probe.stop"; wait "$pg_probe"` を実行し、各 TSV を開始時刻で並べる。経路ごとに 5xx 件数、000 件数、最長連続失敗（最初の失敗開始から次の連続成功の最初の終了まで）、再作成開始から安定した 200 までを保存する。終了前に成功がなければ復帰未確認。下の集計で同じ窓の Traefik の 5xx を照合する。
+- **取り込み。** healthy 後と 15 秒以上空けた追い付き後の `pg_snapshot` を比べ、Tap の DB で outbox が空に戻る、件数が減る、または最古 ID が前進することを確認する。resync 件数の増え続け、`repos` のエラー増加も調べる。 `ingest /health` の `tapOutbox`・`tapResync` は 30 秒キャッシュを含む。Tap の ACK は DB 書き込み後であり、DB 切断時は ingest が未 ACK のまま終了して Tap から再送され得る。 `RestartCount` の一過性増加は ingest・Tap・relay の接続回復と合わせて判断し、連続再起動、PostgreSQL 以外の予期しないコンテナ ID の変化、PDS の再起動は切り戻し条件とする。
+- **カーソルと接続。** relay の `last_seq`、Tap の firehose cursor、相手・inbound の `time_us`、ラベル発行元ごとの `seq` は後退せず、対象イベント後に前進すること。Jetstream は保存位置から 5 秒巻き戻して再接続する。 `ingest`、`jetstream`、`jetstream-inbound`、`labels` の `/health` を稼働中のサービスについて取得し、購読の接続と異常の有無を保存する。イベントが流れていれば Jetstream の `now − cursor` を第4回後の平常値と比較する（T31 参考値は中央値 12.5 秒、最大 119.7 秒）。アイドルの stream はイベント到着後に再確認する。relay・bsync・Ozone API と daemon の接続・ヘルスを確認し、`scripts/verify-production` の読み取り検査を実行する。
+- **性能。** 再作成後のフォロー 0 件の最初の読み取りを、ウォームアップ兼冷試行として別記録する。staging の初回は約 6.3 秒で、PDS の約 7 秒制限に近い。この初回の遅延を温中央値から外し、公開 5xx と通信エラーの記録には含める。続く 3 回の温中央値は 0.5 秒台を目安とし、試験リクエストを止めて 180 秒経過後の同じ読み取り 1 回で HTTP 200・1.5 秒以下を効果の基準とする。フォロー多数・投稿取得・通知・プロフィールは各 3 回の温中央値が第4回後の基準の 1.5 倍以内で、全応答が 200、本文が期待どおりなら合格。効果が不足しても回帰がなければ、再作成を伴う切り戻しの要否はオーナーが判断する。
+- **メモリ。** 追い付き後に `pg_snapshot settled` を保存して `before` と比較する。作業開始から終了までの `docker events --since <開始UTC> --until <終了UTC> --filter event=oom` と `journalctl -k --since <開始時刻> --until <終了時刻>` を確認する。OOM、復帰しない依存サービス、設定不一致または取得の回帰は切り戻す。
+
+Traefik の集計では、下の `access` に窓と重なるローテート済みファイルも指定する。 `/var/log/sunaba-access` のアーカイブを使う場合は、同じ窓を覆うアーカイブ一式を指定し、同じ行の二重集計を避ける。
+
+```bash
+access=(/srv/compose/traefik/data/traefik/logs/access.log)
+zcat -f -- "${access[@]}" |
+  jq -r --arg start "$(<"$record/recreate.start")" --arg end "$(<"$record/recreate.end")" '
+    def utc_ns: sub("Z$";"") | split(".") |
+      .[0] + "." + (((.[1] // "") + "000000000")[0:9]);
+    select((.StartUTC | utc_ns) >= ($start | utc_ns) and
+           (.StartUTC | utc_ns) <= ($end | utc_ns) and
+           ((.RequestHost // "") | test("(^|\\.)(sunaba\\.io|sunaba\\.network)$")) and
+           .DownstreamStatus >= 500 and .DownstreamStatus < 600) |
+    [.RequestHost, (.ServiceName // "-"), (.RouterName // "-"), .DownstreamStatus] | @tsv' |
+  sort | uniq -c > "$record/traefik-5xx.txt"
+```
+
+切り戻す場合は第4回の構成・イメージを維持し、この作業で退避した Compose と env の PostgreSQL 差分だけを復元する。既定の 128 MB なら `POSTGRES_SHARED_BUFFERS` の行を外し、退避時に `postgres.command` が無ければ追加した 1 行も外す。 `"${pc[@]}" config --hash '*' | sort | cmp "$record/compose.before" -` で退避時の実効 Compose と一致することを確認する。同じ `up -d --no-deps --wait --wait-timeout 60 postgres` を実行し、`SHOW shared_buffers` と公開・取り込みの復帰を再確認する。作業後は次回バックアップの成功時刻と成功指標を確認する。
 
 ## 事前配置
 
