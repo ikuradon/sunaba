@@ -32,14 +32,16 @@ S3 の接続先・リージョン・バケットは PDS の稼働環境から取
 
 切替後、手動バックアップと復元が成功してから suwako で設置する。レビュー済みの Git checkout から root がスクリプトを配置する。`/usr/local/libexec/sunaba-backup` とその親は root 所有で、他のユーザーに書き込みを許可しない。
 
+既存の設置を更新する場合は timer の次回起動時刻を確認し、バックアップが実行されていない間に旧 `backup-common.sh` と旧 `backup-production` を退避する。指標出力には両ファイルが必要なので、同じ revision の `backup-common.sh`、`backup-production` の順に更新する。
+
 ```bash
 install -d -o root -g root -m 0755 /usr/local/libexec/sunaba-backup
-install -o root -g root -m 0755 \
-  scripts/backup-production scripts/restore-test-production scripts/backup-legacy scripts/backup-legacy-compose \
-  /usr/local/libexec/sunaba-backup/
 install -o root -g root -m 0644 \
   scripts/backup-common.sh scripts/backup-pds.py scripts/backup-postgres.py \
   scripts/backup-s3.py scripts/backup-s3-inventory.py scripts/restore-pds-api.mjs \
+  /usr/local/libexec/sunaba-backup/
+install -o root -g root -m 0755 \
+  scripts/backup-production scripts/restore-test-production scripts/backup-legacy scripts/backup-legacy-compose \
   /usr/local/libexec/sunaba-backup/
 install -o root -g root -m 0644 config/sunaba-backup.{service,timer} \
   config/sunaba-backup-failed.service /etc/systemd/system/
@@ -49,6 +51,10 @@ systemctl list-timers sunaba-backup.timer
 ```
 
 実行は毎日 18:15 UTC（翌日 03:15 JST）を基準とし、最大 20 分のランダム遅延と systemd のタイマー精度が加わる。失敗すると `OnFailure` が `sunaba-backup-failed.service` を起動し、syslog タグ `sunaba-backup`、優先度 `daemon.err` で journal に記録する。`journalctl -t sunaba-backup -p err`、`journalctl -u sunaba-backup.service` と最新成功世代を照合する。隔離復元は切替後の初回と、その後週 1 回を目安に手動で実施する。
+
+指標は `/var/lib/alloy-textfile/sunaba_backup.prom` に出力する。設置後は `systemctl start sunaba-backup.service` で一度実行し、ファイルのモードが 0644、指標が 6 件、`sunaba_backup_success` が 1、`sunaba_backup_last_success_timestamp_seconds` が今回の成功時刻になったことを確認する。このファイルで成功を記録する前に初回実行が失敗した場合、`sunaba_backup_last_success_timestamp_seconds` は 0 になる。
+
+指標を追加する前の版へ戻す場合は、バックアップが実行されていない間に退避した `backup-production`、`backup-common.sh` の順に戻し、古い指標が収集されないよう `/var/lib/alloy-textfile/sunaba_backup.prom` を削除する。
 
 ## 復元試験
 

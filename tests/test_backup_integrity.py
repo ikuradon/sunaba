@@ -1,8 +1,9 @@
-"""Regression tests for live actor snapshots and the S3 publication gate."""
+"""Regression tests for backup integrity and monitoring output."""
 import base64
 from contextlib import closing
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import runpy
@@ -16,6 +17,98 @@ import unittest
 from unittest.mock import patch
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
+
+
+class BackupMetricsTest(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        self.backup_root = root / "backup"
+        self.backup_root.mkdir()
+        self.prom = root / "textfile" / "sunaba_backup.prom"
+        self.prom.parent.mkdir()
+        self.script = root / "backup-production"
+
+        # Exercise the production EXIT trap without executing the backup or writing system files.
+        preamble, boundary, _ = (SCRIPTS / "backup-production").read_text().partition("\ninit_backup\n")
+        self.assertTrue(boundary)
+        self.assertIn("/var/lib/alloy-textfile/sunaba_backup.prom", preamble)
+        (root / "backup-common.sh").write_text("""set -euo pipefail
+umask 077
+backup_root=$TEST_BACKUP_ROOT
+init_backup() {
+  if [[ $TEST_BACKUP_MODE == contention ]]; then exit 9; fi
+  backup_lock_acquired=1
+  work=$(mktemp -d "$backup_root/.partial.XXXXXXXX")
+  touch "$work/.s3-rclone-env"
+}
+""")
+        self.script.write_text(preamble.replace(
+            "/var/lib/alloy-textfile/sunaba_backup.prom", "$TEST_BACKUP_PROM",
+        ) + boundary + """case $TEST_BACKUP_MODE in
+  failure) exit 7 ;;
+  success)
+    printf 'fixture' > "$work/data"
+    printf '[{}, {}]\n' > "$work/s3-objects.json"
+    s3_verified=1
+    mv "$work" "$generation"
+    generation_finished=1
+    ;;
+esac
+""")
+
+    def run_backup(self, mode, expected_status):
+        result = subprocess.run(
+            ["bash", self.script], capture_output=True, text=True,
+            env={**os.environ, "TEST_BACKUP_MODE": mode, "TEST_BACKUP_ROOT": str(self.backup_root),
+                 "TEST_BACKUP_PROM": str(self.prom)},
+        )
+        self.assertEqual(result.returncode, expected_status, result.stderr)
+        return result
+
+    def read_metrics(self):
+        self.assertEqual(self.prom.stat().st_mode & 0o777, 0o644)
+        self.assertEqual(list(self.prom.parent.iterdir()), [self.prom])
+        metrics = {key.removeprefix("sunaba_backup_"): int(value)
+                   for key, value in (line.split() for line in self.prom.read_text().splitlines())}
+        self.assertEqual(set(metrics), {
+            "success", "last_success_timestamp_seconds", "duration_seconds",
+            "size_bytes", "s3_verified_objects", "free_bytes",
+        })
+        self.assertGreater(metrics["free_bytes"], 0)
+        self.assertGreaterEqual(metrics["duration_seconds"], 0)
+        return metrics
+
+    def test_success_and_failure_metrics_preserve_last_success(self):
+        self.run_backup("failure", 7)
+        failed = self.read_metrics()
+        self.assertEqual(failed["success"], 0)
+        self.assertEqual(failed["last_success_timestamp_seconds"], 0)
+        self.assertEqual(failed["size_bytes"], 0)
+        self.assertEqual(failed["s3_verified_objects"], 0)
+        self.assertEqual(list(self.backup_root.glob(".partial.*/.s3-rclone-env")), [])
+
+        self.run_backup("success", 0)
+        succeeded = self.read_metrics()
+        self.assertEqual(succeeded["success"], 1)
+        self.assertGreater(succeeded["last_success_timestamp_seconds"], 0)
+        self.assertGreater(succeeded["size_bytes"], 0)
+        self.assertEqual(succeeded["s3_verified_objects"], 2)
+
+        self.run_backup("contention", 9)
+        self.assertEqual(self.read_metrics(), succeeded)
+        self.run_backup("failure", 7)
+        failed = self.read_metrics()
+        self.assertEqual(failed["success"], 0)
+        self.assertEqual(failed["last_success_timestamp_seconds"], succeeded["last_success_timestamp_seconds"])
+
+    def test_unwritable_textfile_preserves_backup_exit_status(self):
+        self.prom.parent.rmdir()
+        for mode, status in (("success", 0), ("failure", 7)):
+            with self.subTest(mode=mode):
+                result = self.run_backup(mode, status)
+                self.assertIn("Could not write backup metrics", result.stderr)
 
 
 class BackupIntegrityTest(unittest.TestCase):
