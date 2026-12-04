@@ -8,7 +8,7 @@ cache=${SUNABA_BUILD_CACHE:-$HOME/.cache/sunaba-build}
 app_rev=675396f349891c9a153a0046d35c86ec7032bc82
 relay_rev=c6fa5eee6ba5edfd8f07f6e99ae9b27f39071a65
 plc_rev=9137bfec3c34d5003e35d26cabb7bb172610f2d8
-social_rev=f3ad1969bca1930453e64c9e7604b31c628d5674
+social_rev=7c307aa12cbd71003a5ec25093f75861f1159f23
 ozone_rev=65d152e10eee2341fb76d7731590e57b38d8bed1
 target=${1:-core}
 if [[ $target == production-* ]]; then
@@ -129,6 +129,9 @@ case "$target" in
     if [[ $target == staging-social-app ]]; then
       patch --batch -d "$context/social-app" -p1 < images/social-app-staging.patch
     fi
+    social_dockerfile="$context/social-app/Dockerfile"
+    grep -Fxq 'RUN pnpm build-web' "$social_dockerfile"
+    sed -i '/^RUN pnpm build-web$/i RUN test -z "${SENTRY_AUTH_TOKEN+x}${EXPO_PUBLIC_SENTRY_DSN+x}${EXPO_PUBLIC_BITDRIFT_API_KEY+x}" || { echo "Sunaba Web telemetry build inputs must be unset" >\&2; exit 1; }' "$social_dockerfile"
     social_audit_args=()
     if [[ $target == staging-social-app || $target == production-social-app ]]; then
       mkdir "$context/ui-audit"
@@ -136,8 +139,7 @@ case "$target" in
       social_audit_args+=(--build-context "sunaba-audit=$context/ui-audit")
       # Check the static files and templates in the same stage that embeds
       # them in the release binary. A failed audit prevents the final image.
-      grep -Fxq 'RUN pnpm build-web' "$context/social-app/Dockerfile"
-      sed -i '/^RUN pnpm build-web$/a RUN --mount=type=bind,from=sunaba-audit,source=audit-staging-ui.mjs,target=/tmp/audit-sunaba-ui.mjs pnpm exec node /tmp/audit-sunaba-ui.mjs social-app "$EXPO_PUBLIC_MOD_PROXY_DID" bskyweb/static bskyweb/templates' "$context/social-app/Dockerfile"
+      sed -i '/^RUN pnpm build-web$/a RUN --mount=type=bind,from=sunaba-audit,source=audit-staging-ui.mjs,target=/tmp/audit-sunaba-ui.mjs pnpm exec node /tmp/audit-sunaba-ui.mjs social-app "$EXPO_PUBLIC_MOD_PROXY_DID" bskyweb/static bskyweb/templates' "$social_dockerfile"
     fi
     docker build --label "org.opencontainers.image.revision=$social_rev" -t "$social_image" \
       "${social_audit_args[@]}" \

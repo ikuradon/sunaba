@@ -486,8 +486,14 @@ services:
     environment:
       ATP_APPVIEW_HOST: https://api.sunaba.network
       APP_ORIGIN: https://sunaba.network
+      FEATURE_GATE_BOOTSTRAP: "false"
+      GROWTHBOOK_API_HOST: ""
+      GROWTHBOOK_CLIENT_KEY: ""
+      CORS_ALLOWED_ORIGINS: https://sunaba.network
       EMBED_ORIGIN: https://embed.sunaba.network
       BSKY_CANONICAL_INSTANCE: "false"
+    extra_hosts:
+      events.bsky.app: "127.0.0.1"
     healthcheck:
       test:
         - CMD

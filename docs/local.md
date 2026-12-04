@@ -92,7 +92,7 @@ scripts/verify-social-ui
 
 スクリーンショット、ブラウザリクエスト、DNS ログ、Playwright trace・HAR・storageState は実行ごとの `artifacts/t3.*` に保存します。認証情報が含まれるため、実行ディレクトリごと共有対象から外してください。`embed.sunaba.test` は同じ bskyweb に接続します。専用の埋め込み配信サービス（embedr）は fork の Web イメージに含まれていません。
 
-C4 の監査は `scripts/build-images` の `social_rev` と同じコミットの fork で行います。ソースは `scripts/sunaba-audit.sh`、local Web 成果物は `--env local --ozone-did "$OZONE_DID" --bundle DIR` を付けて監査します。ビルドステージから監査対象を取り出す手順は fork の文書を参照してください。[fork のビルド・監査手順](https://github.com/ikuradon/sunaba-social-app/blob/f3ad1969bca1930453e64c9e7604b31c628d5674/docs/sunaba-build.md#audit)
+C4 の監査は `scripts/build-images` の `social_rev` と同じコミットの fork で行います。ソースは `scripts/sunaba-audit.sh`、local Web 成果物は `--env local --ozone-did "$OZONE_DID" --bundle DIR` を付けて監査します。ビルドステージから監査対象を取り出す手順は fork の文書を参照してください。[fork のビルド・監査手順](https://github.com/ikuradon/sunaba-social-app/blob/7c307aa12cbd71003a5ec25093f75861f1159f23/docs/sunaba-build.md#audit)
 
 AppView は同一コミットの workspace 依存を `pnpm deploy` で同梱します。API は上流と同じ `BskyAppView.create()` と署名鍵を使い、受け付けるラベラー DID だけを絞ります。dataplane の JSON RPC でヘルスを確認し、Tap レコードと集計は同じ DB トランザクションで確定します。Tap ingest は `processAll()` を待ってから ack し、再送は CID と既存インデックスで処理します。不正なレコードや status、DID が存在しないという確定応答は、イベント ID・DID・レコード URI・理由をログに残して ack します。Postgres のデータ例外（SQLSTATE 22）と行の必須項目・CHECK 違反（23502・23514）も同様です。did:web の通信失敗は 1 回の処理で最大 3 回まで再試行し、解決できなければログを残して ack します。DB 障害、PLC への通信障害、解釈できない例外は未 ack のまま再試行します。ingest の `/health` は起動後の本文パース拒否の累計と連続件数を返し、連続 20 件ごとに error ログを出します。有効なイベント ID を取得できないフレームも再試行扱いです。購読 worker の進捗は `scripts/compose logs ingest labels` で確認できます。ラベルは同じ発行元・URI・CID・値の最新状態を保存し、seq とラベルを一緒にコミットします。
 

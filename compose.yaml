@@ -289,10 +289,17 @@ services:
     environment:
       ATP_APPVIEW_HOST: https://api.${SUNABA_DOMAIN}
       APP_ORIGIN: https://app.${SUNABA_DOMAIN}
+      FEATURE_GATE_BOOTSTRAP: "false"
+      GROWTHBOOK_API_HOST: ""
+      GROWTHBOOK_CLIENT_KEY: ""
+      CORS_ALLOWED_ORIGINS: https://sunaba.network
       EMBED_ORIGIN: https://embed.${SUNABA_DOMAIN}
       BSKY_CANONICAL_INSTANCE: "false"
       ROBOTS_DISALLOW_ALL: "true"
       SSL_CERT_FILE: /ca-bundle.pem
+    extra_hosts:
+      # This service does not expose HTTPS inside its container.
+      events.bsky.app: "127.0.0.1"
     volumes: [./certs/ca-bundle.pem:/ca-bundle.pem:ro]
     healthcheck:
       test:

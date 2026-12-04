@@ -51,7 +51,7 @@ function scan(directory, root) {
       scan(path, root)
       continue
     }
-    if (production && entry.name.endsWith(".map")) {
+    if ((production || app === 'social-app') && entry.name.endsWith(".map")) {
       problems.add(relative(root, path) + ": source map")
     }
     if (!entry.isFile() || !/\.(?:[cm]?js|html?|json|css|txt|xml|svg)$/.test(entry.name)) continue
