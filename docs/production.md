@@ -207,7 +207,7 @@ test -n "$layers"
 printf '%s' "$layers" | sha256sum
 ```
 
-切り戻す場合は退避した `PRODUCTION_SOCIAL_APP_IMAGE` と `# SOCIAL_APP_ROOTFS_SHA256` の2行を復元し、`scripts/production-compose up -d --wait --no-deps sunaba-prod-social-app` で旧イメージを起動する。Compose の4変数は旧イメージでも同じ意味になるため保持してよい。旧 ID と RootFS ハッシュを切替前の記録に照合し、`scripts/verify-social-web production running` を実行する。`scripts/production-images verify ui` は `scripts/staging-images` の新 fork SHA を参照するので、切り戻し時は旧タグの RootFS を記録と直接照合する。固定 SHA を使った全 UI 検査を再開する際は、稼働中のイメージに対応するイメージ検査スクリプトと UI マニフェストを同じ revision で揃える。
+切り戻す場合は退避した `PRODUCTION_SOCIAL_APP_IMAGE` と `# SOCIAL_APP_ROOTFS_SHA256` の2行を復元し、`scripts/production-compose up -d --wait --no-deps sunaba-prod-social-app` で旧イメージを起動する。Compose の4変数は旧イメージでも同じ意味になるため保持してよい。旧 ID と RootFS ハッシュを切替前の記録に照合し、`scripts/verify-social-web production running` を実行する。Compose も4変数が入る前の版に戻す場合、新版の `verify-production` は設定検査で失敗するため、退避した旧版の検査スクリプトを使う。`scripts/production-images verify ui` は `scripts/staging-images` の新 fork SHA を参照するので、切り戻し時は旧タグの RootFS を記録と直接照合する。固定 SHA を使った全 UI 検査を再開する際は、稼働中のイメージに対応するイメージ検査スクリプトと UI マニフェストを同じ revision で揃える。
 
 ## 取り込み範囲と relay の管理
 
@@ -335,7 +335,7 @@ scripts/verify-production
 
 独立レビューと適用指示の後、suwako で root として実行する。最初のブロックで相手用 Tap の ACK の進行を確認して停止し、停止後の DB を退避する。未取得の全履歴はここで打ち切り、既存の AppView 履歴は保持する。実行中は PDS・Web・Ozone・AppView API を稼働させたまま、メンバー ingest と Jetstream の再作成中に取り込みが短時間中断する。
 
-murasa で承認済み HEAD のイメージを作り、`scripts/production-images save core | ssh root@suwako docker load` で転送する。suwako の root 専用ディレクトリへ同じ HEAD の `compose.production.yaml` と `scripts/verify-production`、ビルドが生成した `env/production-core.env`（`PRODUCTION_APPVIEW_IMAGE` と `# APPVIEW_ROOTFS_SHA256` を含む）を相対パスどおりに配置し、そのディレクトリを `T20_RELEASE_DIR` に設定する。配布物の RootFS は `scripts/production-images verify core "$T20_RELEASE_DIR/env/production-core.env"` で照合する。`T20_APPVIEW_ID` には照合済み AppView イメージを `docker image inspect --format '{{.Id}}'` して得られる `sha256:` 付きの完全 ID を指定する。各ブロックを Bash ファイルに保存して実行できる。
+murasa で承認済み HEAD のイメージを作り、`scripts/production-images save core | ssh root@suwako docker load` で転送する。suwako の root 専用ディレクトリへ同じ HEAD の `compose.production.yaml`、`scripts/verify-production`、`scripts/verify-social-web` と、ビルドが生成した `env/production-core.env`（`PRODUCTION_APPVIEW_IMAGE` と `# APPVIEW_ROOTFS_SHA256` を含む）を相対パスどおりに配置し、そのディレクトリを `T20_RELEASE_DIR` に設定する。配布物の RootFS は `scripts/production-images verify core "$T20_RELEASE_DIR/env/production-core.env"` で照合する。`T20_APPVIEW_ID` には照合済み AppView イメージを `docker image inspect --format '{{.Id}}'` して得られる `sha256:` 付きの完全 ID を指定する。各ブロックを Bash ファイルに保存して実行できる。
 
 ```bash
 set -euo pipefail
@@ -346,6 +346,7 @@ release=$(realpath "$T20_RELEASE_DIR")
 [[ $T20_APPVIEW_ID =~ ^sha256:[a-f0-9]{64}$ ]]
 test -s "$release/compose.production.yaml"
 test -s "$release/scripts/verify-production"
+test -s "$release/scripts/verify-social-web"
 test -s "$release/env/production-core.env"
 scripts/production-images verify core "$release/env/production-core.env"
 image=$(sed -n 's/^PRODUCTION_APPVIEW_IMAGE=//p' "$release/env/production-core.env")
@@ -368,7 +369,7 @@ compose=(scripts/production-compose)
 files=(compose.production.yaml scripts/production-compose scripts/verify-production
   env/production.env env/production-core.env env/production-ui.env
   config/production-blob-override.yaml config/production-r2.yaml)
-for optional in .env env/r2.env; do
+for optional in .env env/r2.env scripts/verify-social-web; do
   if [[ -f $optional ]]; then files+=("$optional"); fi
 done
 tar -cf "$backup/old-config.tar" -- "${files[@]}"
@@ -425,6 +426,7 @@ image=$(sed -n 's/^PRODUCTION_APPVIEW_IMAGE=//p' "$T20_RELEASE_DIR/env/productio
 install -m 0644 "$T20_RELEASE_DIR/compose.production.yaml" compose.production.yaml
 install -m 0600 "$T20_RELEASE_DIR/env/production-core.env" env/production-core.env
 install -m 0755 "$T20_RELEASE_DIR/scripts/verify-production" scripts/verify-production
+install -m 0755 "$T20_RELEASE_DIR/scripts/verify-social-web" scripts/verify-social-web
 "${compose[@]}" config --quiet
 "${compose[@]}" stop -t 60 jetstream
 "${compose[@]}" exec -T postgres psql -XqAt -v ON_ERROR_STOP=1 -U postgres -d appview \
