@@ -297,6 +297,9 @@ services:
       BSKY_CANONICAL_INSTANCE: "false"
       ROBOTS_DISALLOW_ALL: "true"
       SSL_CERT_FILE: /ca-bundle.pem
+    extra_hosts:
+      # This service does not expose HTTPS inside its container.
+      events.bsky.app: "127.0.0.1"
     volumes: [./certs/ca-bundle.pem:/ca-bundle.pem:ro]
     healthcheck:
       test:

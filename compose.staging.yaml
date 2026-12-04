@@ -458,6 +458,8 @@ services:
       EMBED_ORIGIN: https://embed.staging.sunaba.network
       BSKY_CANONICAL_INSTANCE: "false"
       ROBOTS_DISALLOW_ALL: "true"
+    extra_hosts:
+      events.bsky.app: "127.0.0.1"
     healthcheck:
       test:
         - CMD

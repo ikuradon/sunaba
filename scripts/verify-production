@@ -17,6 +17,7 @@ case ${1:-} in
     ;;
   --*) printf '%s\n' 'Unknown mode' >&2; exit 2 ;;
 esac
+scripts/verify-social-web production running
 did=did:plc:hjhlwomi2kwyrss5w5i5l7xq
 actor=${1:-did:plc:fwetqlbl2shpywa6yuge3prw}
 get() { curl --fail --silent --show-error --max-time 15 "$@"; }

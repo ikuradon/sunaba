@@ -10,7 +10,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class SocialWebComposeTest(unittest.TestCase):
-    def test_explicit_feature_gate_and_cors_settings(self):
+    def test_feature_gate_cors_and_events_host(self):
         expected = {
             "FEATURE_GATE_BOOTSTRAP": "false",
             "GROWTHBOOK_API_HOST": "",
@@ -35,5 +35,9 @@ class SocialWebComposeTest(unittest.TestCase):
                      "--profile", "social-app", "config", "--format", "json", service],
                     cwd=ROOT, env=env, check=True, capture_output=True, text=True,
                 )
-                effective = json.loads(result.stdout)["services"][service]["environment"]
-                self.assertEqual({key: effective[key] for key in expected}, expected)
+                effective = json.loads(result.stdout)["services"][service]
+                self.assertEqual({key: effective["environment"][key] for key in expected}, expected)
+                hosts = effective.get("extra_hosts", {})
+                if isinstance(hosts, list):
+                    hosts = dict(entry.split("=", 1) for entry in hosts)
+                self.assertEqual(hosts.get("events.bsky.app"), "127.0.0.1")

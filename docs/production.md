@@ -197,7 +197,7 @@ social-app の Go サーバーは `FEATURE_GATE_BOOTSTRAP=false` と、明示的
 
 1. murasa で承認済み revision から `scripts/build-images production-social-app` を実行する。ビルドログの Web telemetry 入力検査、`Skipping Sentry source map upload`、静的ファイルとテンプレートの本番監査の成功を保存する。
 2. suwako の `/srv/compose/sunaba-prod` で `env/production-ui.env`、現在の Compose と UI イメージ検査スクリプトを退避する。稼働中の `sunaba-prod-social-app` のタグ、イメージ ID、linux/amd64 の ordered RootFS layer digest を記録し、元のタグがそのイメージを指すことを確認する。旧タグを保持する。
-3. 稼働中の Compose と承認済みの定義を比較し、social-app の4変数と `scripts/verify-social-web` を配置する。旧イメージの設定のまま `scripts/verify-social-web production config` を実行し、4つの実効値を確認してから新イメージを指定する。
+3. 稼働中の Compose と承認済みの定義を比較し、social-app の4変数と `extra_hosts`、`scripts/verify-social-web`、`scripts/verify-production` を配置する。`extra_hosts` は公式 GrowthBook の `events.bsky.app` を HTTPS リスナーのないコンテナ内のループバックに向ける。旧イメージの設定のまま `scripts/verify-social-web production config` を実行し、4つの実効値を確認してから新イメージを指定する。
 4. `docker image save --platform linux/amd64 "$new_tag" | ssh root@suwako docker image load` で候補の social-app イメージだけを転送する。下記のハッシュを両側で比較する。 `env/production-ui.env` の `PRODUCTION_SOCIAL_APP_IMAGE` と `# SOCIAL_APP_ROOTFS_SHA256` を新タグと一致したハッシュに更新する。Ozone UI の2行は保持する。
 5. `scripts/production-compose up -d --wait --no-deps sunaba-prod-social-app` を実行し、`scripts/verify-social-web production running` でコンテナの実効 env と HTML を検査する。通常表示、主要 JS の `.map` URL が 404、従来許可される origin（`https://sunaba.network`）と許可されない origin の CORS を確認する。アイドル時の外向き通信は Docker ホスト上で `scripts/verify-social-web production observe` を実行して75秒間検査できる。root 権限と `nsenter` / `tcpdump` が必要。通常アクセスの処理が外向き通信を発生させた場合は宛先を確かめ、アイドル時に再計測する。
 
