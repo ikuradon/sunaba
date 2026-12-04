@@ -7,6 +7,7 @@ case ${1:-} in
     secrets=/srv/compose/sunaba-prod/env/test-account.json
     [[ $(stat -c '%a' "$secrets") == 600 ]]
     mounts=(-v "$PWD/appview/production-test-account.mjs:/app/services/sunaba-appview/production-test-account.mjs:ro"
+      -v "$PWD/appview/production-auth-read.mjs:/app/services/sunaba-appview/production-auth-read.mjs:ro"
       -v "$secrets:/run/sunaba-test-account.json:ro")
     args=(read "$2")
     if [[ $# == 3 ]]; then
@@ -29,6 +30,7 @@ case ${1:-} in
     [[ $(stat -c '%a' "$secrets") == 600 ]]
     exec scripts/production-compose run --rm -T --no-deps --user 0:0 \
       -v "$PWD/appview/production-test-account.mjs:/app/services/sunaba-appview/production-test-account.mjs:ro" \
+      -v "$PWD/appview/production-auth-read.mjs:/app/services/sunaba-appview/production-auth-read.mjs:ro" \
       -v "$secrets:/run/sunaba-test-account.json:ro" ops node production-test-account.mjs "$mode"
     ;;
   --*) printf '%s\n' 'Unknown mode' >&2; exit 2 ;;

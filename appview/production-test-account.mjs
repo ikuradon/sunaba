@@ -3,6 +3,7 @@ import { readFile } from 'node:fs/promises'
 import { randomInt } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
 import { basic, bearer, xrpc } from './local-xrpc.mjs'
+import { measureAuthenticatedReads } from './production-auth-read.mjs'
 
 const pds = 'https://sunaba.io'
 const api = 'https://api.sunaba.network'
@@ -61,40 +62,8 @@ assert(profileRecord.value.labels?.values?.some(label => label.val === '!no-unau
 if (mode === 'read') {
   assert(/^at:\/\/[^/]+\/app\.bsky\.feed\.post\/[^/]+$/.test(samplePost), 'Pass a known public post URI')
   const baseline = baselinePath && JSON.parse(await readFile(baselinePath, 'utf8'))
-  const previous = new Map(baseline ? baseline.map(row => [row.method, row]) : [])
-  const timeoutMs = 15_000
-  const checks = [
-    ['app.bsky.feed.getTimeline', { limit: 30 }, 'feed'],
-    ['app.bsky.feed.getPosts', { uris: samplePost }, 'posts'],
-    ['app.bsky.notification.listNotifications', { limit: 5 }, 'notifications'],
-  ]
-  const measured = await Promise.all(checks.map(async ([method, params, key]) => {
-    const old = previous.get(method)
-    if (baseline) {
-      assert(old?.passed && old.status === 200 && Number.isFinite(old.ms) && old.ms > 0,
-        'Missing passing baseline for ' + method)
-    }
-    const limitMs = old ? Math.min(timeoutMs, old.ms * 1.5) : timeoutMs
-    const begin = performance.now()
-    try {
-      const url = pds + '/xrpc/' + method + '?' + new URLSearchParams(params)
-      const response = await fetch(url, {
-        headers: { authorization: auth, ...view.headers },
-        redirect: 'error',
-        signal: AbortSignal.timeout(timeoutMs),
-      })
-      const payload = await response.json()
-      const elapsed = performance.now() - begin
-      const matches = Array.isArray(payload[key]) &&
-        (key !== 'posts' || payload.posts.some(post => post.uri === samplePost))
-      return {
-        method, status: response.status, ms: Math.round(elapsed), limitMs,
-        passed: response.status === 200 && matches && elapsed <= limitMs,
-      }
-    } catch (error) {
-      return { method, error: error.name, ms: Math.round(performance.now() - begin), limitMs, passed: false }
-    }
-  }))
+  const measured = await measureAuthenticatedReads({ origin: pds, headers: { authorization: auth, ...view.headers },
+    samplePost, baseline })
   console.log(JSON.stringify(measured, null, 2))
   process.exit(measured.every(row => row.passed) ? 0 : 1)
 }

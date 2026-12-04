@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+tmp=$(mktemp -d)
+trap 'unlink "$tmp/headers"; unlink "$tmp/body"; rmdir "$tmp"' EXIT
+trap 'exit 0' INT TERM
+touch "$tmp/headers" "$tmp/body"
+
+printf 'start_ms\tend_ms\tprobe\thttp\tseconds\thandoff\tcache\tpayload_ok\n'
+probe() {
+  local name=$1 value=$2 start end result handoff cache valid=false
+  shift 2
+  start=$(date +%s%3N)
+  : > "$tmp/headers"
+  : > "$tmp/body"
+  result=$(curl -sS --max-time 5 -D "$tmp/headers" -o "$tmp/body" -w '%{http_code}\t%{time_total}' "$@") ||
+    result=$'000\t-'
+  end=$(date +%s%3N)
+  handoff=$(awk 'tolower($1)=="x-sunaba-appview-handoff:" { gsub(/\r/,"",$2); print $2 }' "$tmp/headers")
+  cache=$(awk 'tolower($1)=="x-cache:" { gsub(/\r/,"",$2); print $2 }' "$tmp/headers")
+  if [[ $result == 200$'\t'* ]]; then
+    case $name in
+      profile) jq -e --arg did "$value" '.did == $did' "$tmp/body" >/dev/null && valid=true ;;
+      posts) jq -e --arg uri "$value" 'any(.posts[]; .uri == $uri)' "$tmp/body" >/dev/null && valid=true ;;
+      image) tr -d '\r' < "$tmp/headers" | grep -qi '^content-type: image/' && valid=true ;;
+    esac
+  fi
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$start" "$end" "$name" "$result" "${handoff:-normal}" "${cache:--}" "$valid"
+}
+case "$#" in
+  2)
+    [[ $1 == --cdn-urls ]]
+    while IFS= read -r url; do
+      [[ $url == https://* ]]
+      probe image '' "$url"
+      sleep .15
+    done < "$2"
+    ;;
+  3)
+    [[ $1 == https://* && $2 == did:* && $3 == at://* ]]
+    while :; do
+      probe profile "$2" -G --data-urlencode "actor=$2" "$1/xrpc/app.bsky.actor.getProfile"
+      probe posts "$3" -G --data-urlencode "uris=$3" "$1/xrpc/app.bsky.feed.getPosts"
+      sleep .25
+    done
+    ;;
+  *) echo "usage: $0 API_ORIGIN ACTOR POST_URI | --cdn-urls URLS_FILE" >&2; exit 2 ;;
+esac

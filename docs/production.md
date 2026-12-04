@@ -378,48 +378,336 @@ compose=(scripts/production-compose -f "$backup/rollback-images.yaml"
 
 ## AppView 分離イメージの切替と切り戻し（T29 第4回）
 
-独立レビューと本番適用指示の後に実行する。`api-cdn` と一時 API は API イメージを使い、`dataplane`、`ingest`、`jetstream`、`jetstream-inbound`、`labels`、`ops` は writer イメージを使う。一時 dataplane は同じ DB のマイグレーション履歴を照合してから RPC を受け付ける。定常 dataplane だけが Bsync を購読する。この切替では同じ DB スキーマを引き継ぐ。
+独立レビューと本番適用指示の後に実行する。公開 XRPC を一時 API に移して定常 dataplane を再作成する。一時 dataplane は候補の worker イメージで起動し、既存スキーマを照合する。定常 dataplane だけが Bsync を購読する。
 
-### 退避と配布
+### 旧版の保全と候補の配布
 
-1. 第3回と同様に `/srv/backup/sunaba/` の root 専用ディレクトリに Compose、env、検査スクリプト、AppView DB の dump、cursor と Tap DB の outbox 実測を保全する。`api-cdn-route`、CDN のルーターと `cdn-blob` の稼働状態も保存する。`sunaba-prod-api` と各定常サービスについて、コンテナ ID、実際のイメージ ID、退避タグ、切替後のイメージ ID を表に記録する。常駐しない `ops` は実効設定上のイメージを記録する。配布タグを付ける前に旧イメージの各 ID へ固有の退避タグを付け、表と照合する。
-2. staging で検証した API と writer の両方について、承認済みの完全 ID と ordered `RootFS.Layers` の SHA-256 を照合する。その成果物に固有の本番タグを付けて `docker image save --platform linux/amd64` と `docker image load` で転送し、suwako でも RootFS を照合してホスト上の完全 ID を表に記す。`production-images prepare` は作業用マニフェストに出力する。固定タグを採用する場合はそのタグとハッシュを個別に照合してから、`env/production-core.env` の `PRODUCTION_APPVIEW_API_IMAGE`、`PRODUCTION_APPVIEW_INGEST_IMAGE` とそれぞれの `ROOTFS_SHA256` 行を更新する。切替が済むまでシェルの export で候補を指定する。`CDN_APPVIEW_IMAGE` が設定されている場合は API 候補に揃える。
-3. 旧 API の停止判定（12/05 予定）は分離の切替と別に扱う。稼働中なら `PRODUCTION_LEGACY_APPVIEW_IMAGE` に旧 API の退避タグを指定し、この作業で再作成・停止しない。承認済みの停止が済んでいる場合は起動しない。旧 API が担う `api` 別名や直接の画像取得元は停止手順で引き継ぎを確認する。切替前に `api-cdn-route` が公開 XRPC に応答し、CDN の `/img/` ルートが別に有効であることを確認する。
+suwako の本番ディレクトリで、候補ファイルの配置前に実行する。`sunaba-prod-api` はイメージと稼働状態を記録し、分離作業中は再作成しない。12/05 の停止判定で退役が承認済みの場合も、その停止状態を引き継ぐ。
+
+```bash
+set -euo pipefail
+umask 077
+cd /srv/compose/sunaba-prod
+backup=$(mktemp -d /srv/backup/sunaba/t29r4.XXXXXXXX)
+profiles=(--profile inbound-notifications --profile cdn --profile cdn-api --profile cdn-routes --profile ops)
+pc() { scripts/production-compose "${profiles[@]}" "$@"; }
+writers=(ingest jetstream jetstream-inbound labels)
+services=(dataplane api-cdn "${writers[@]}" ops sunaba-prod-api)
+cp -a --parents compose.production.yaml env/{production,production-core}.env \
+  scripts/{production-compose,verify-production,verify-social-web} appview/production-test-account.mjs "$backup/"
+pc exec -T postgres pg_dump -U postgres -Fc appview </dev/null > "$backup/appview.dump"
+pc exec -T postgres pg_restore -l < "$backup/appview.dump" > "$backup/appview.dump.list"
+pc ps -q api-cdn-route cdn-route cdn-compat-route > "$backup/routes.before"
+pc exec -T cdn-blob printenv CDN_BLOB_HOST </dev/null > "$backup/blob-host.before"
+
+image_id() { docker image inspect --format '{{.Id}}' "$1"; }
+pin_old() {
+  local id=$1 tag="sunaba-rollback/appview:pre-t29r4-${1#sha256:}" existing
+  if existing=$(image_id "$tag" 2>/dev/null); then
+    [[ $existing == "$id" ]] || return 1
+  else
+    docker image tag "$id" "$tag"
+  fi
+  [[ $(image_id "$tag") == "$id" ]] || return 1
+  printf '%s\n' "$tag"
+}
+old_config=$(pc config --format json | jq -ce '.services | map_values(.image)')
+printf 'service\trole\twas_running\told_tag\told_id\n' > "$backup/old.tsv"
+printf 'services:\n' > "$backup/rollback-images.yaml"
+for service in "${services[@]}"; do
+  case "$service" in api-cdn) role=api ;; sunaba-prod-api) role=legacy ;; *) role=worker ;; esac
+  cid=$(pc ps --all --quiet "$service")
+  running=false
+  if [[ -n $cid ]]; then
+    id=$(docker inspect --format '{{.Image}}' "$cid")
+    running=$(docker inspect --format '{{.State.Running}}' "$cid")
+  else
+    id=$(image_id "$(jq -er --arg svc "$service" '.[$svc]' <<<"$old_config")")
+  fi
+  tag=$(pin_old "$id")
+  printf '%s\t%s\t%s\t%s\t%s\n' "$service" "$role" "$running" "$tag" "$id" >> "$backup/old.tsv"
+  printf '  %s:\n    image: %s\n' "$service" "$tag" >> "$backup/rollback-images.yaml"
+done
+(cd "$backup" && sha256sum old.tsv rollback-images.yaml appview.dump compose.production.yaml \
+  env/{production,production-core}.env > SHA256SUMS)
+printf 'backup=%s\n' "$backup"
+```
+
+murasa でレビュー済みの API・worker それぞれの staging タグ、完全 ID、RootFS ハッシュを設定する。再ビルドの代わりに照合済みの2イメージを本番固有タグで転送する。既存タグが別の成果物を指す場合は中断する。
+
+```bash
+set -euo pipefail
+: "${api_source:?}" "${api_source_id:?}" "${api_rootfs:?}"
+: "${worker_source:?}" "${worker_source_id:?}" "${worker_rootfs:?}"
+api_tag="sunaba-prod/appview-api:t29r4-$api_rootfs"
+worker_tag="sunaba-prod/appview-ingest:t29r4-$worker_rootfs"
+image_id() { docker image inspect --format '{{.Id}}' "$1"; }
+rootfs() {
+  local layers checksum
+  layers=$(docker image inspect --platform linux/amd64 --format '{{json .RootFS.Layers}}' "$1") || return
+  [[ $layers == '["sha256:'* ]] || return 1
+  checksum=$(printf '%s' "$layers" | sha256sum)
+  printf '%s\n' "${checksum%% *}"
+}
+ship_tag() {
+  local source=$1 approved_id=$2 digest=$3 dest=$4 existing
+  [[ $(image_id "$source") == "$approved_id" && $(rootfs "$source") == "$digest" ]] || return 1
+  if existing=$(image_id "$dest" 2>/dev/null); then
+    [[ $existing == "$approved_id" ]] || return 1
+  else
+    docker image tag "$approved_id" "$dest"
+  fi
+}
+ship_tag "$api_source" "$api_source_id" "$api_rootfs" "$api_tag"
+ship_tag "$worker_source" "$worker_source_id" "$worker_rootfs" "$worker_tag"
+docker image save --platform linux/amd64 "$api_tag" "$worker_tag" | ssh root@suwako docker image load
+```
+
+suwako の作業シェルで `api_rootfs` と `worker_rootfs` を同じ承認値に設定し、上の `rootfs` 関数を定義する。承認済みの候補 Compose、handoff overlay、`scripts/probe-appview-cutover` と `verify-production`、`verify-social-web`、認証用 `appview/production-{test-account,auth-read}.mjs` を所定の場所へ配置する。秘密を含む既存 env は保全したものを使う。API と worker の RootFS は転送の前後で一致し、サービスの ID は suwako 上の値で照合する。
+
+```bash
+api_tag="sunaba-prod/appview-api:t29r4-$api_rootfs"
+worker_tag="sunaba-prod/appview-ingest:t29r4-$worker_rootfs"
+[[ $(rootfs "$api_tag") == "$api_rootfs" && $(rootfs "$worker_tag") == "$worker_rootfs" ]]
+api_id=$(image_id "$api_tag")
+worker_id=$(image_id "$worker_tag")
+legacy_tag=$(awk -F '\t' '$1=="sunaba-prod-api" { print $4 }' "$backup/old.tsv")
+export PRODUCTION_APPVIEW_API_IMAGE="$api_tag" PRODUCTION_APPVIEW_INGEST_IMAGE="$worker_tag"
+export CDN_APPVIEW_IMAGE="$api_tag" PRODUCTION_LEGACY_APPVIEW_IMAGE="$legacy_tag"
+printf 'service\trole\twas_running\told_tag\told_id\tnew_tag\tnew_id\n' > "$backup/images.tsv"
+while IFS=$'\t' read -r service role running old_tag old_id; do
+  case "$role" in
+    api) tag=$api_tag; id=$api_id ;;
+    worker) tag=$worker_tag; id=$worker_id ;;
+    legacy) tag=$old_tag; id=$old_id ;;
+  esac
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$service" "$role" "$running" \
+    "$old_tag" "$old_id" "$tag" "$id" >> "$backup/images.tsv"
+done < <(tail -n +2 "$backup/old.tsv")
+cat > "$backup/handoff-images.yaml" <<YAML
+services:
+  dataplane-handoff:
+    image: $worker_tag
+  api-handoff:
+    image: $api_tag
+YAML
+(cd "$backup" && sha256sum images.tsv handoff-images.yaml >> SHA256SUMS)
+export SUNABA_HANDOFF_COMPOSE=compose.production.yaml SUNABA_HANDOFF_NAME=sunaba-prod
+export SUNABA_HANDOFF_HOST=api.sunaba.network SUNABA_HANDOFF_PUBLIC=true
+handoff() {
+  pc -f compose.appview-handoff.yaml -f "$backup/handoff-images.yaml" --profile appview-handoff "$@"
+}
+running_before() {
+  awk -F '\t' -v s="$1" '$1==s {ok=($3=="true")} END {exit !ok}' "$backup/images.tsv"
+}
+expected_id() {
+  awk -F '\t' -v s="$1" -v c="$2" '$1==s {print $c; found=1} END {exit !found}' "$backup/images.tsv"
+}
+restart_appview_service() {
+  local service=$1 expected=$2 cid configured
+  shift 2
+  [[ $service != sunaba-prod-api && $expected =~ ^sha256:[a-f0-9]{64}$ ]] || return 1
+  configured=$("$@" config --format json | jq -er --arg s "$service" '.services[$s].image')
+  [[ $(image_id "$configured") == "$expected" ]] || return 1
+  "$@" up -d --no-deps --wait --wait-timeout 120 "$service"
+  cid=$("$@" ps --quiet "$service")
+  [[ $(docker inspect --format '{{.Image}}' "$cid") == "$expected" ]] || return 1
+  printf '%s\t%s\t%s\n' "$service" "$cid" "$expected" | tee -a "$backup/recreated.tsv"
+}
+rollback() { pc -f "$backup/rollback-images.yaml" "$@"; }
+pc config --quiet
+handoff config --quiet
+```
 
 ### 認証付き読み取りの個別計測
 
-旧版が稼働している時点で、試験アカウントから公開済みの既知の投稿 URI を指定して基準値を採取する。本番の `appview/production-test-account.mjs` と `scripts/verify-production` は同じ revision を配置する。既存の `env/test-account.json` は mode 0600 で保持する。読み取りは PDS `sunaba.io` の AppView プロキシ経由で、`getTimeline`、`getPosts`、`listNotifications` を個別に計測する。各 API が 15 秒以内に HTTP 200 と期待する形の応答を返すことを確認する。切替後は同じ URI で、各 API が 15 秒と同一 API の旧版値の 1.5 倍の両方を満たす。応答本文や認証情報は記録せず、メソッド・ステータス・所要時間を保存する。
+切替前に旧版の基準を採る。同じ試験アカウントと公開投稿 URI を使い、PDS 経由の `getTimeline`、`getPosts`、`listNotifications` をそれぞれウォームアップ1回の後に逐次3回計測する。ウォームアップの結果は JSON に残し、中央値から除外する。各本計測は15秒以内の HTTP 200 と応答の形を確認する。切替後の各中央値の上限は `min(15秒, max(旧版の同一 API の中央値 × 1.5, 3秒))`。基準にも新方式で採った3サンプルを使う。
 
 ```bash
 umask 077
 scripts/verify-production --auth-read "$fixture_uri" > "$backup/auth.before.json"
-# 切替と通常ルートの確認後に同じ fixture_uri で実行する。
+# 通常ルートへ戻した後に同じ fixture_uri を使う。
 scripts/verify-production --auth-read "$fixture_uri" "$backup/auth.before.json" > "$backup/auth.after.json"
 ```
 
 ### 公開経路を維持した更新
 
-1. 切替前から公開 `getProfile`・`getPosts` と代表画像を連続取得し、HTTP 状態、所要時間、一時ルートの応答ヘッダーを記録する。既知の投稿を使い、200 の応答内容も照合する。本番の標準 Compose に次のオーバーレイを重ね、実効設定と既存サービスの稼働状態を確認する。
+1. 既知の公開プロフィールの `fixture_did` と投稿の `fixture_uri` を使い、プローブを開始する。HTTP 状態・実測時間・応答内の DID/URI・一時経路の印を記録する。通常の `api-cdn-route` と CDN 経路が稼働していることを確認する。一時 API 内部でプロフィールと投稿を読み、実効 dataplane URL が `http://dataplane-handoff:3000`、一時 worker の `SUNABA_DATAPLANE_HANDOFF` が `true` であることを確認してからルーターを起動する。
 
    ```bash
-   export SUNABA_HANDOFF_COMPOSE=compose.production.yaml SUNABA_HANDOFF_NAME=sunaba-prod
-   export SUNABA_HANDOFF_HOST=api.sunaba.network SUNABA_HANDOFF_PUBLIC=true
-   compose=(scripts/production-compose -f compose.appview-handoff.yaml
-     --profile appview-handoff --profile inbound-notifications --profile cdn --profile cdn-api --profile cdn-routes --profile ops)
-   "${compose[@]}" config --quiet
-   "${compose[@]}" up -d --no-deps --wait --wait-timeout 120 dataplane-handoff api-handoff
+   scripts/probe-appview-cutover https://api.sunaba.network "$fixture_did" "$fixture_uri" > "$backup/xrpc.tsv" &
+   xrpc_probe=$!
+   restart_appview_service dataplane-handoff "$worker_id" handoff
+   restart_appview_service api-handoff "$api_id" handoff
+   [[ $(handoff exec -T dataplane-handoff printenv SUNABA_DATAPLANE_HANDOFF </dev/null) == true ]]
+   [[ $(handoff exec -T api-handoff printenv BSKY_DATAPLANE_URLS </dev/null) == http://dataplane-handoff:3000 ]]
+   probe_internal() {
+     "$1" exec -T "$2" node --input-type=module -e '
+       const [did, uri] = process.argv.slice(1)
+       const get = (method, params) => fetch("http://127.0.0.1:3000/xrpc/" + method +
+         "?" + new URLSearchParams(params), { signal: AbortSignal.timeout(5000) }).then(r => {
+           if (!r.ok) throw new Error(method + " HTTP " + r.status)
+           return r.json()
+         })
+       const profile = await get("app.bsky.actor.getProfile", {actor: did})
+       const {posts} = await get("app.bsky.feed.getPosts", {uris: uri})
+       if (profile.did !== did || !posts.some(post => post.uri === uri)) process.exitCode = 1
+     ' "$fixture_did" "$fixture_uri" </dev/null
+   }
+   probe_internal handoff api-handoff
+   handoff up -d --no-deps --wait api-handoff-route
    ```
 
-2. `api-handoff` のコンテナ内から `127.0.0.1:3000/xrpc/` の `app.bsky.actor.getProfile` と `app.bsky.feed.getPosts` を確認する。`BSKY_DATAPLANE_URLS` が `http://dataplane-handoff:3000` であることを確認する。`up -d --no-deps --wait api-handoff-route` で優先度 150 の経路を有効にし、公開プローブで `X-Sunaba-AppView-Handoff: true` と応答内容の一致を確認する。`/img/` のルート優先度は 200 のまま。
-3. キャッシュにない画像は `cdn-blob` の AppView 接続先も必要とする。切替前に `CDN_BLOB_HOST=api-handoff` を指定し `up -d --no-deps --wait cdn-blob` で接続先を準備する。画像の CDN と互換 URL で応答を確認し、新しい表現の MISS まで確認してから dataplane を止める。この `cdn-blob` の再作成自体は別の作業窓で観測する。既定接続先のままでは、dataplane の停止中にキャッシュ MISS が影響を受け得る。旧 `api` 別名を直接使う内部クライアントがある場合は、事前に有効な接続先を確認する。公開 XRPC の一時ルートが内部 DNS 名を切り替えることはない。
-4. 稼働していた `ingest → jetstream → jetstream-inbound → labels` を順に停止する。primary `dataplane` の停止直前と再起動完了の時刻を記録し、`stop -t 45 dataplane`、`up -d --no-deps --wait --wait-timeout 120 dataplane` の順で writer イメージへ更新する。公開プローブが一時ルートで応答を続け、候補 dataplane が healthy になったことを確認する。続いて同じ `up` のオプションで `api-cdn` を再作成し、コンテナ内部で実際のプロフィールと投稿を読む。元々稼働していた writer を停止時と同じ順で更新し、各 healthy、イメージ ID、Tap ACK と cursor を確認する。`ops` は `run --rm -T --no-deps ops node --check verify.mjs` で確認する。
-5. `stop api-handoff-route` の後、公開ヘッダーから一時ルートの印が消え、通常の XRPC、CDN と互換画像に応答があることを確認する。`cdn-blob` を退避した接続先に戻して冷たい画像を再確認する。旧 API が退役済みなら、停止手順で確定した `api-cdn` への接続を使う。`stop api-handoff dataplane-handoff` で一時サービスを停止する。通常ルートで認証付き個別計測、`scripts/verify-production`、承認済みの投稿・通知・ラベルの試験と後片付けを実施する。同居サービスとメモリを切替前と比較し、env 保存後に実効設定と表を再照合する。
+   公開のプロフィール・投稿の両方が `handoff=true`、`http=200`、`payload_ok=true` になったことを確認する。一時ルートの優先度は150、`/img/` は200。
 
-公開 XRPC の 5xx、健康確認の失敗、取り込み停止や対象イベントで cursor が前進しない場合は次の停止を行わず、切り戻す。Tap ACK は第3回の訂正後の基準に従って Tap DB の件数と最古 ID で判定する。公開経路を一時 API に切り替えられない場合は本番作業を中断し、許容停止時間を別途承認する。
+2. **先に `cdn-blob` だけを別の作業窓で更新する。** 実在するテスト画像の異なる DID・CID・プリセット・形式から、既存キャッシュにない変換 URL を複数作り、`$backup/cdn-to-handoff.urls` に1行ずつ書く。クエリ文字列はキャッシュキーに入らない。同様に復元観測用の別 URL リスト `cdn-restore.urls` と dataplane 更新用の別 URL リスト `cdn-dataplane.urls` を用意する。再作成前・中・後の応答と時刻を記録し、404・5xx・通信失敗を含む全結果を数える。staging では `cdn-blob` 単独の切替と復元で404が発生した。HTTP 200 と `X-Cache: MISS` の復帰を複数確認する。エラーがあれば件数・時間・回復後の応答を記録し、本番で定常 dataplane の更新に進む判断を得る。
+
+   ```bash
+   switch_blob() {
+     local target=$1 run=$2 probe
+     scripts/probe-appview-cutover --cdn-urls "$backup/cdn-$run.urls" > "$backup/cdn-$run.tsv" &
+     probe=$!
+     for _ in {1..40}; do
+       if awk -F '\t' 'NR>1 && $4==200 && $7=="MISS" && $8=="true" {ok=1} END {exit !ok}' "$backup/cdn-$run.tsv"; then break; fi
+       sleep .15
+     done
+     awk -F '\t' 'NR>1 && $4==200 && $7=="MISS" && $8=="true" {ok=1} END {exit !ok}' "$backup/cdn-$run.tsv" || return 1
+     kill -0 "$probe"
+     date +%s%3N > "$backup/cdn-$run.start"
+     CDN_BLOB_HOST="$target" pc up -d --no-deps --wait cdn-blob
+     date +%s%3N > "$backup/cdn-$run.end"
+     [[ $(pc exec -T cdn-blob printenv CDN_BLOB_HOST </dev/null) == "$target" ]]
+     wait "$probe"
+     awk -F '\t' -v end="$(cat "$backup/cdn-$run.end")" '
+       NR>1 {status[$4]++}
+       NR>1 && $1>=end && $4==200 && $7=="MISS" && $8=="true" {after++}
+       END {
+         for (code in status) printf "%s=%d\n", code, status[code]
+         printf "after_200_miss=%d\n", after
+         exit (after<2)
+       }' "$backup/cdn-$run.tsv"
+   }
+   switch_blob api-handoff to-handoff
+   ```
+
+3. 別の未キャッシュ画像を連続取得しながら定常 dataplane と writer を切り替える。停止直前・更新後に Tap DB の outbox 件数・最古 ID と cursor を採る。writer は元々稼働していたものだけを順に停止・再開し、各 healthy と実イメージ ID を確認する。初期化の待ち時間と、試験イベント投入後に Tap ACK・相手と inbound の cursor・labels が進むかを分けて観測する。
+
+   ```bash
+   progress() {
+     pc exec -T postgres psql -XqAt -v ON_ERROR_STOP=1 -U postgres -d tap \
+       -c 'SELECT count(*),coalesce(min(id),0) FROM outbox_buffers' </dev/null
+     pc exec -T postgres psql -XqAt -v ON_ERROR_STOP=1 -U postgres -d appview \
+       -c 'SELECT stream,time_us FROM sunaba_jetstream_cursor ORDER BY stream' \
+       -c 'SELECT issuer,seq FROM sunaba_label_cursor ORDER BY issuer' </dev/null
+   }
+   progress > "$backup/progress.before"
+   for svc in "${writers[@]}"; do
+     if running_before "$svc"; then pc stop -t 45 "$svc"; fi
+   done
+   scripts/probe-appview-cutover --cdn-urls "$backup/cdn-dataplane.urls" > "$backup/cdn-dataplane.tsv" &
+   dataplane_cdn_probe=$!
+   date +%s%3N > "$backup/dataplane.start"
+   pc stop -t 45 dataplane
+   restart_appview_service dataplane "$(expected_id dataplane 7)" pc
+   date +%s%3N > "$backup/dataplane.end"
+   restart_appview_service api-cdn "$(expected_id api-cdn 7)" pc
+   probe_internal pc api-cdn
+   for svc in "${writers[@]}"; do
+     if running_before "$svc"; then restart_appview_service "$svc" "$(expected_id "$svc" 7)" pc; fi
+   done
+   wait "$dataplane_cdn_probe"
+   awk -F '\t' -v start="$(cat "$backup/dataplane.start")" -v end="$(cat "$backup/dataplane.end")" '
+     NR>1 && $1<=end && $2>=start {
+       if ($4==200 && $7=="MISS" && $8=="true") misses++
+       if ($4!=200 || $8!="true") errors++
+     }
+     END {printf "dataplane_window_200_miss=%d errors=%d\n", misses, errors; exit (misses<2 || errors>0)}' \
+     "$backup/cdn-dataplane.tsv"
+   progress > "$backup/progress.after"
+   pc run --rm -T --no-deps ops node --check verify.mjs </dev/null
+   ```
+
+   `ozone-daemon` の `http://api:3000` は旧 API の内部 DNS を使う。公開ルートの切替中も定常 dataplane に依存するため、同期の一時失敗は定常 dataplane の再作成窓内に限って許容する。復旧後に `ozone-daemon /readyz`、`api:3000` の実プロフィール取得、ラベル・同期の進捗を確認し、窓外の失敗は切り戻しの対象とする。
+
+4. 一時ルートだけを外し、公開 XRPC が通常経路で成功することを確認する。元の `CDN_BLOB_HOST` を未キャッシュの復元用 URL で観測しながら戻す。旧 API の退役が済んでいる場合は、退役作業で確定した `api-cdn` を使う。一時 API と dataplane は認証付き読み取り、`verify-production`、取り込みと同居サービスの観測が完了するまで保持する。問題があれば下の切り戻しへ進む。
+
+   ```bash
+   handoff stop api-handoff-route
+   # xrpc.tsv で normal / 200 / payload_ok=true を確認してから復元する。
+   switch_blob "$(cat "$backup/blob-host.before")" restore
+   scripts/verify-production --auth-read "$fixture_uri" "$backup/auth.before.json" > "$backup/auth.after.json"
+   scripts/verify-production
+   ```
+
+5. 元の env の権限を保って候補を保存する。`PRODUCTION_LEGACY_APPVIEW_IMAGE` は同じ旧タグを永続化する。シェルの値を外し、実効設定と `images.tsv` を照合してから一時コンテナを停止する。
+
+   ```bash
+   set_env() {
+     local file=$1 key=$2 value=$3 tmp
+     tmp=$(mktemp "${file}.XXXXXX")
+     awk -v key="$key" 'index($0,key "=")!=1' "$file" > "$tmp"
+     printf '%s=%s\n' "$key" "$value" >> "$tmp"
+     chmod --reference="$file" "$tmp"
+     chown --reference="$file" "$tmp"
+     mv -f "$tmp" "$file"
+   }
+   set_env env/production-core.env PRODUCTION_APPVIEW_API_IMAGE "$api_tag"
+   set_env env/production-core.env PRODUCTION_APPVIEW_INGEST_IMAGE "$worker_tag"
+   set_env env/production-core.env '# APPVIEW_API_ROOTFS_SHA256' "$api_rootfs"
+   set_env env/production-core.env '# APPVIEW_INGEST_ROOTFS_SHA256' "$worker_rootfs"
+   set_env env/production.env CDN_APPVIEW_IMAGE "$api_tag"
+   set_env env/production.env PRODUCTION_LEGACY_APPVIEW_IMAGE "$legacy_tag"
+   unset PRODUCTION_APPVIEW_API_IMAGE PRODUCTION_APPVIEW_INGEST_IMAGE CDN_APPVIEW_IMAGE PRODUCTION_LEGACY_APPVIEW_IMAGE CDN_BLOB_HOST
+   configured=$(pc config --format json | jq -ce '.services | map_values(.image)')
+   while IFS=$'\t' read -r service _ _ _ _ tag id; do
+     [[ $(jq -er --arg s "$service" '.[$s]' <<<"$configured") == "$tag" && $(image_id "$tag") == "$id" ]]
+   done < <(tail -n +2 "$backup/images.tsv")
+   handoff stop api-handoff dataplane-handoff
+   kill "$xrpc_probe"
+   ```
+
+   旧 API の退役作業は別枠で行う。退役時には `api` 別名を旧 API の default ネットワークから外し、`api-cdn` の default ネットワークへ移す。Ozone の依存サービスと `ozone-daemon` の接続をその経路で確認し、共有 ingress には汎用別名を追加しない。`api-cdn` の再作成には、この節の一時ルートを使える。
 
 ### 切り戻し
 
-退避タグと表の旧 ID を照合し、一時 API と dataplane が healthy なら手順 2 と同じ経路を先に有効にする。一時サービスの候補タグは退避した旧タグへ付け替えず、そのまま使う。CDN の MISS の経路を手順 3 と同様に確認する。定常 writer を順に止め、退避したサービス別イメージ override を Compose に重ねて、定常 dataplane、`api-cdn`、元々稼働していた writer の順に `--no-deps --wait` で戻す。実イメージの旧 ID、内部 XRPC、Tap DB の進捗、cursor を照合してから一時ルートを外す。通常経路で公開 API・CDN・認証付き読み取りと `verify-production` を再確認し、旧 Compose と env を復元する。旧 API の稼働状態は切替前のままにする。AppView の DB と保存済み cursor は引き継ぐ。
+公開 XRPC の 5xx または本文不一致、healthy 失敗、取り込み停止、対象イベントでの ACK・cursor の停滞で中断する。まず候補 Compose が配置された状態で、候補の worker・API イメージを固定した一時サービスを起動または再開する。**旧 Compose・env を先に復元しない。** 旧イメージの dataplane は handoff フラグに対応せず、二重に Bsync を購読する。切り戻し用の未キャッシュ URL は `cdn-rollback-handoff.urls` と `cdn-rollback-restore.urls` に分けて用意する。
+
+```bash
+(cd "$backup" && sha256sum -c SHA256SUMS)
+while IFS=$'\t' read -r _ _ _ tag id; do
+  [[ $(image_id "$tag") == "$id" ]]
+done < <(tail -n +2 "$backup/old.tsv")
+restart_appview_service dataplane-handoff "$worker_id" handoff
+restart_appview_service api-handoff "$api_id" handoff
+[[ $(handoff exec -T dataplane-handoff printenv SUNABA_DATAPLANE_HANDOFF </dev/null) == true ]]
+probe_internal handoff api-handoff
+handoff up -d --no-deps --wait api-handoff-route
+# 通常ルートが既に壊れている場合も、一時ルートで 200 と DID/URI を確認してから進む。
+switch_blob api-handoff rollback-handoff
+for svc in "${writers[@]}"; do
+  if running_before "$svc"; then pc stop -t 45 "$svc"; fi
+done
+pc stop -t 45 dataplane
+restart_appview_service dataplane "$(expected_id dataplane 5)" rollback
+restart_appview_service api-cdn "$(expected_id api-cdn 5)" rollback
+probe_internal rollback api-cdn
+for svc in "${writers[@]}"; do
+  if running_before "$svc"; then restart_appview_service "$svc" "$(expected_id "$svc" 5)" rollback; fi
+done
+progress > "$backup/progress.rollback"
+handoff stop api-handoff-route
+# 通常ルートで 200 と DID/URI を確認してから CDN の元の接続先を復元する。
+switch_blob "$(cat "$backup/blob-host.before")" rollback-restore
+scripts/verify-production --auth-read "$fixture_uri" "$backup/auth.before.json" > "$backup/auth.rollback.json"
+scripts/verify-production
+handoff stop api-handoff dataplane-handoff
+unset PRODUCTION_APPVIEW_API_IMAGE PRODUCTION_APPVIEW_INGEST_IMAGE CDN_APPVIEW_IMAGE PRODUCTION_LEGACY_APPVIEW_IMAGE CDN_BLOB_HOST
+cp -a "$backup/compose.production.yaml" compose.production.yaml
+cp -a "$backup/env/"{production,production-core}.env env/
+rollback config --quiet
+```
+
+切り戻し後、AppView を個別再作成する際は旧 API/worker をそれぞれ固定した `rollback-images.yaml` を重ねる。後続作業は元の稼働状態・イメージ ID・通常経路を再確認してから始める。AppView DB と保存済み cursor はそのまま引き継ぐ。
 
 ## 取り込み範囲と relay の管理
 
@@ -472,7 +760,7 @@ scripts/production-compose exec -T jetstream unlink /tmp/sunaba-reference-paused
 
 `jetstream-inbound` を有効にすると、公式 Jetstream を DID で絞らず、post・like・repost・follow のコミットと台帳にある作者の account/identity を読みます。AppView に索引する書き込みは、現時点の sunaba メンバー宛てに限定します。投稿は返信の親・ルート、引用、メンション、いいねは元投稿と `via` の宛先を確認します。追跡中の相手からのいいね・フォローもこのサービスで扱います。相手の post/repost は既存の Jetstream と URI・CID・リビジョンで重複排除します。これらの通知を理由に相手を追跡に加える処理はありません。
 
-独立レビューと staging 試験が通った revision の `scripts/build-images appview-ingest` を murasa で実行し、配布前後で RootFS を照合します。AppView の固定ソースと Sunaba の frozen lock から共通イメージを作ります。旧イメージ ID と Compose・env を保全し、取り込みワーカーに新イメージを指定します。以下の順序で `ingest` のテーブル作成と healthy を確認し、`jetstream`、ops 用イメージの確認、新しい inbound の順に進めます。
+独立レビューと staging 試験が通った revision の `scripts/build-images appview-ingest` を murasa で実行し、配布前後で RootFS を照合します。AppView の固定ソースと Sunaba の frozen lock から worker イメージを作ります。分離後は `PRODUCTION_APPVIEW_INGEST_IMAGE` を指定します。旧イメージ ID と Compose・env を保全し、取り込みワーカーに新イメージを指定します。以下の順序で `ingest` のテーブル作成と healthy を確認し、`jetstream`、ops 用イメージの確認、新しい inbound の順に進めます。
 
 ```bash
 scripts/production-compose --profile inbound-notifications config --quiet
@@ -531,7 +819,7 @@ scripts/production-compose run --rm -T --no-deps -e SUNABA_INLINE_AGGREGATES=tru
 
 ### 参照取得ワーカーの配置と戻し方
 
-承認済みイメージの RootFS と配布ファイルを照合し、旧イメージ ID、旧 Compose およびイメージ指定を手元の退避先に固定する。新しい `ingest` がテーブルを作成するため、healthy を待ってから `jetstream` を更新する。稼働中の PDS・Web・Ozone には依存先として再作成をかけない。
+承認済み worker イメージの RootFS と配布ファイルを照合し、旧イメージ ID、旧 Compose およびイメージ指定を手元の退避先に固定する。分離後のイメージ指定は `PRODUCTION_APPVIEW_INGEST_IMAGE` を使う。新しい `ingest` がテーブルを作成するため、healthy を待ってから `jetstream` を更新する。稼働中の PDS・Web・Ozone には依存先として再作成をかけない。
 
 ```bash
 cd /srv/compose/sunaba-prod
@@ -552,7 +840,7 @@ cd /srv/compose/sunaba-prod
 docker inspect --format '{{.Image}}' "$(scripts/production-compose ps -q ingest)"
 ```
 
-承認済みイメージを指定した状態で Compose を確認し、`--no-deps` で ingest だけを再作成する。Mira の timer が使う待受アドレス `127.0.0.1`、ポート `3000`、パス `/health` は不変。
+分離後は `PRODUCTION_APPVIEW_INGEST_IMAGE` に承認済みイメージを指定する。Compose を確認し、`--no-deps` で ingest だけを再作成する。Mira の timer が使う待受アドレス `127.0.0.1`、ポート `3000`、パス `/health` は不変。
 
 ```bash
 scripts/production-compose config --quiet
@@ -568,6 +856,8 @@ scripts/production-compose exec -T ingest node -e 'fetch("http://127.0.0.1:3000/
 戻す場合は退避した旧イメージ ID を指定し、同じ `up -d --no-deps --wait ingest` で ingest だけを再作成する。
 
 ### 相手用 Tap からの移行
+
+T20 の移行記録。以下のブロックは共通イメージを使った当時の revision とマニフェスト専用です。分離後の AppView の更新・復帰には第4回の手順を使い、ここにある旧キーからイメージを抽出しません。
 
 独立レビューと適用指示の後、suwako で root として実行する。最初のブロックで相手用 Tap の ACK の進行を確認して停止し、停止後の DB を退避する。未取得の全履歴はここで打ち切り、既存の AppView 履歴は保持する。実行中は PDS・Web・Ozone・AppView API を稼働させたまま、メンバー ingest と Jetstream の再作成中に取り込みが短時間中断する。
 
@@ -863,7 +1153,7 @@ MinIO のバケットは切替後も保持する。削除時期はオーナー�
 
 - 最後の API/CDN 切替から連続 24 時間以上観測します。画像 2 経路と公開 XRPC の合成プローブは 5xx が 0 件、アクセス集計の 5xx は各経路で 0.1% 未満、CDN と `api-cdn` の再起動・OOM は 0 件を基準とします。時間窓全体のデータが欠けている場合は観測を継続します。切替と同じ期間に Cloudflare の設定を変更した場合は変更後から再計測します。
 - 既知画像の `api.sunaba.network/img/` が `cdn-compat-route` から新 CDN の 200・`X-Cache` を返すことを公開 HTTPS で確認します。利用状況の集計には下記の Traefik アクセス集計を使います。通常の XRPC は引き続き CDN URL を返します。停止前に旧 API のイメージ ID・退避 Compose・env を確認し、パッチ済みの `sunaba-prod/appview-cdn-patched:t24` を保管します。
-- 依存先の変更は旧 API を稼働させたまま準備します。Ozone の `depends_on.sunaba-prod-api` を `api-cdn` へ変更し、Ozone を起動する Compose コマンドでは `cdn-api` profile を有効にします。 `ozone-daemon` の `OZONE_APPVIEW_URL` を `http://api-cdn:3000` に移します。 `api` を使う内部利用元が残る場合は、`api-cdn` の default ネットワークに `api` の別名も追加します。入替中は手順 5 と同様に旧 API にルーターを戻してから `api-cdn` を再作成し、DNS 別名・API・blob を確認して新ルーターを再開します。
+- 依存先の変更は旧 API を稼働させたまま準備します。Ozone の `depends_on.sunaba-prod-api` を `api-cdn` へ変更し、Ozone を起動する Compose コマンドでは `cdn-api` profile を有効にします。 `ozone-daemon` の `OZONE_APPVIEW_URL` を `http://api-cdn:3000` に移します。 `api` を使う内部利用元のために、旧 API の停止に合わせて `api` 別名を旧 API から `api-cdn` の default ネットワークへ移します。分離後は第4回の一時ルートを使って `api-cdn` を再作成し、DNS 別名・API・blob を確認します。
 - `CDN_BLOB_HOST=api-cdn` を指定し、`cdn-blob` の再作成が必要なため画像の監視を行います。新 API を使った画像 MISS→HIT、互換 URL、Ozone daemon の同期を確認します。`sunaba.network` と `*.sunaba.network` の TLS 宣言が relay/Ozone の稼働中ルーターに残ることと、CDN・API の証明書を確認します。
 - 上記がそろったら `scripts/production-compose stop sunaba-prod-api` で旧 API だけを停止し、公開 XRPC・両画像 URL・Ozone のヘルスと同期を再確認します。旧コンテナとイメージは保全期間中保持します。失敗時は `scripts/production-compose start --wait sunaba-prod-api` で旧 API を起動して健康を確認し、新 API ルーターを停止します。内部利用元・別名・`CDN_BLOB_HOST` は必要に応じて停止前の設定へ戻します。
 
