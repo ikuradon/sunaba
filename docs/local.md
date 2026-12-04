@@ -59,6 +59,12 @@ test -z "$(docker volume ls -q --filter "label=com.docker.compose.project=$COMPO
 
    隔離内ブラウザから `https://app.sunaba.test`、Ozone UI の `https://mod.oauth-local.sunaba.network` を開きます。Ozone API と PLC に記録するサービス URL は `https://mod.sunaba.test` です。隔離内のブラウザの信頼ストアには `certs/ca.pem` を追加してください。Ozone の管理ユーザーは `moderator.pds.sunaba.test`、パスワードは `env/local.env` の `OZONE_ACCOUNT_PASSWORD` です。ホストブラウザへの公開用プロファイルは未提供です。
 
+## AppView の依存とビルド
+
+`scripts/build-images appview` は `sunaba-appview` と `sunaba-appview-ingest` の既存タグに同じイメージを付けます。`appview-ingest` は同じビルド手順で、`appview-cdn` は同一内容に CDN 用タグを付けます。
+
+`images/appview.Dockerfile` は、固定 atproto ソースの `indexing.patch` 適用後に、上流の frozen lock とコード生成手順で runtime 用パッケージを作ります。Sunaba の private package は `appview/pnpm-lock.yaml` を frozen でインストールし、`@atproto/bsky` を含むローカル tarball の SHA-512 と registry 依存のバージョンを固定します。固定ソースやパッチを更新する際は、同 Dockerfile の `atproto-packages` ステージから tarball を生成し、Sunaba の `vendor/` として使って lock を更新します。推移依存と最終ファイルの差をレビューしてください。
+
 ## 検証とログ
 
 ```bash

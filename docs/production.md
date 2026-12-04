@@ -9,7 +9,7 @@
 murasa で以下を実行する。両 UI は各ビルドに約 8 GiB を見込み、順番にビルドする。
 
 ```bash
-# 固定された relay・Tap・AppView のベースが無ければ先に scripts/build-images core
+# 固定された relay・Tap のイメージが無ければ先に scripts/build-images core
 # Tap だけを更新する場合は scripts/build-images tap
 scripts/build-images appview-ingest
 scripts/build-images production-ozone
@@ -260,7 +260,7 @@ scripts/production-compose exec -T jetstream unlink /tmp/sunaba-reference-paused
 
 `jetstream-inbound` を有効にすると、公式 Jetstream を DID で絞らず、post・like・repost・follow のコミットと台帳にある作者の account/identity を読みます。AppView に索引する書き込みは、現時点の sunaba メンバー宛てに限定します。投稿は返信の親・ルート、引用、メンション、いいねは元投稿と `via` の宛先を確認します。追跡中の相手からのいいね・フォローもこのサービスで扱います。相手の post/repost は既存の Jetstream と URI・CID・リビジョンで重複排除します。これらの通知を理由に相手を追跡に加える処理はありません。
 
-独立レビューと staging 試験が通った revision の `scripts/build-images appview-ingest` を murasa で実行し、配布前後で RootFS を照合します。既存の AppView ベースを使います。旧イメージ ID と Compose・env を保全し、取り込みワーカーに新イメージを指定します。以下の順序で `ingest` のテーブル作成と healthy を確認し、`jetstream`、ops 用イメージの確認、新しい inbound の順に進めます。
+独立レビューと staging 試験が通った revision の `scripts/build-images appview-ingest` を murasa で実行し、配布前後で RootFS を照合します。AppView の固定ソースと Sunaba の frozen lock から共通イメージを作ります。旧イメージ ID と Compose・env を保全し、取り込みワーカーに新イメージを指定します。以下の順序で `ingest` のテーブル作成と healthy を確認し、`jetstream`、ops 用イメージの確認、新しい inbound の順に進めます。
 
 ```bash
 scripts/production-compose --profile inbound-notifications config --quiet
@@ -643,7 +643,7 @@ MinIO のバケットは切替後も保持する。削除時期はオーナー�
 2. `env/production.env` に `CDN_TRUSTED_PROXY=traefik` を設定します。NGINX の起動時に `traefik_network` 上の Traefik の DNS 別名を解決します。未設定、別名の誤記、DNS 解決失敗では起動を停止します。Traefik が未信頼の外部 `X-Forwarded-For` を破棄する設定を確認します。`scripts/production-compose --profile cdn --profile cdn-api --profile cdn-routes config --quiet` と `scripts/production-compose up -d --wait cdn-blob imgproxy cdn` を実行し、`scripts/production-compose exec -T cdn wget -S -O /dev/null http://127.0.0.1:8080/img/feed_thumbnail/plain/<did>/<cid>` で既知画像の 200 を確認します。Cloudflare の切替対象キャッシュはこの時点で bypass にしておきます。
 3. `scripts/production-compose up -d cdn-route` で CDN ルーターを有効にします。公開 HTTPS で画像の内容・ヘッダと MISS→HIT を確認します。次に `scripts/production-compose up -d cdn-compat-route` を実行し、旧 `api.sunaba.network/img/` が新 CDN に届くことを確認します。両ルーターは Traefik の既存 backend を参照するため、NGINX はそのまま稼働します。ここまで API 本体は旧レプリカが担当します。
 4. `scripts/production-compose up -d --wait --no-deps api-cdn` で新 API レプリカを立ち上げます。公開 URL、サービス DID、署名鍵、dataplane、bsync は旧 API と共通です。新 API には `BSKY_CDN_URL=https://cdn.sunaba.network/img` を設定済みです。内部から `/xrpc/_health` と既知の投稿応答を確認してから、`scripts/production-compose up -d api-cdn-route` で新 API の優先度の高いルーターを有効にします。公開 XRPC と social-app の表示・保存・OG・favicon を確認します。
-5. `scripts/build-images appview` の標準ビルドをパッチなしで作成します。`appview-cdn` は同じ内容に別タグを付ける配布用ターゲットです。murasa と suwako で `docker image inspect --platform linux/amd64 --format '{{json .RootFS.Layers}}' <tag>` の順序付きレイヤーを照合します。`api-cdn-route` を止めて旧 API が応答することを確認してから、`CDN_APPVIEW_IMAGE` に配布タグを指定し `api-cdn` だけを再作成します。内部確認後にルーターを戻します。画像のサムネイル・保存の契約は `tests/test_cdn.py` で検証します。
+5. `scripts/build-images appview` の標準ビルドで作成します。現行の `indexing.patch` は取り込み用の変更です。`appview-cdn` は同じ内容に別タグを付ける配布用ターゲットです。murasa と suwako で `docker image inspect --platform linux/amd64 --format '{{json .RootFS.Layers}}' <tag>` の順序付きレイヤーを照合します。`api-cdn-route` を止めて旧 API が応答することを確認してから、`CDN_APPVIEW_IMAGE` に配布タグを指定し `api-cdn` だけを再作成します。内部確認後にルーターを戻します。画像のサムネイル・保存の契約は `tests/test_cdn.py` で検証します。
 
 旧 API の稼働中は、`scripts/production-compose --profile cdn-routes stop api-cdn-route` で API 本体を旧レプリカへ戻せます。画像にも問題がある場合は、続けて `cdn-compat-route cdn-route` を停止します。旧画像実装の形式と `download` の動作は異なるため、公開済みの URL を完全に維持する切戻しでは、直前の CDN 設定とイメージを復元します。表現を変更した後は下記の purge を行います。
 
