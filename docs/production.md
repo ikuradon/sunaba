@@ -11,7 +11,7 @@ murasa で以下を実行する。両 UI は各ビルドに約 8 GiB を見込�
 ```bash
 # 固定された relay・Tap のイメージが無ければ先に scripts/build-images core
 # Tap だけを更新する場合は scripts/build-images tap
-scripts/build-images appview-ingest
+scripts/build-images appview
 scripts/build-images production-ozone
 scripts/build-images production-social-app
 scripts/production-images prepare core > production-core.env
@@ -211,6 +211,8 @@ printf '%s' "$layers" | sha256sum
 
 ## AppView 共通イメージの更新と切り戻し（T29 第3回）
 
+API と writer のイメージが分かれた版には [第4回の手順](#appview-分離イメージの切替と切り戻しt29-第4回) を使う。
+
 独立レビューと適用指示の後に実行する。第3回は AppView の組み立て方の変更で、DB スキーマは旧版と同じ。稼働中の Compose、公開設定、DNS、Traefik とボリュームを引き継ぐ。writer と API の再作成は各サービス1回ずつ行う。
 
 第3回の出荷元は、staging で検証済みで murasa に保持している `sunaba-staging/appview:t29r3-8d15ac5`。この成果物をタグ付けして転送し、事前配置や他の更新手順にある AppView の再ビルドは行わない。pnpm の `.modules.yaml` の `prunedAt` などで、同じ入力でも順序付き RootFS のハッシュは変わる。出荷元が消失した場合や照合に失敗した場合は切替を保留し、別成果物の tarball SHA-512・最終ファイルシステムと staging を再検証して承認値を確定する。
@@ -347,9 +349,10 @@ appview_health() {
 ```
 
 - **順序**は `ingest → jetstream → jetstream-inbound → labels → dataplane → sunaba-prod-api → api-cdn`。`restart_appview_service <service> "$T29_APPVIEW_ID"` を1サービスずつ実行し、出力を表に追記する。対象を省略した `up` は使わない。各 writer の停止直前と healthy 後に `appview_progress` と `appview_health <service>` を保存する。
-- **Tap ACK** は `ingest /health` の `tapOutbox` と `tapResync` が非負の整数であることを確認する。Tap の ACK 済み outbox 削除間隔をまたいで再取得し、保留がある場合は outbox 件数の減少、または最古 ID の前進を確認する。空の場合は、次の通常イベントが取り込まれて outbox が滞留しないことを確認する。
+- **Tap ACK** は `appview_progress` が Tap DB の `outbox_buffers` から取得する実測で判定する。ACK 済み行の削除間隔をまたいで次の通常イベントを観測し、件数が 0 に戻るか、最古 ID の前進または件数の減少を確認する。`ingest /health` の `tapOutbox` と `tapResync` は接続と非負の整数を確認するために使う。`tapOutbox` には最大 30 秒前の値が含まれる。
 - **cursor** は、相手用 `counterparts` と `inbound` の `time_us`、ラベル発行元ごとの `seq` が停止前を下回らず、新しい対象イベントがあれば前進したことを確認する。アイドル時は値が同じでもよい。対応する `/health`、購読の接続、対象イベントの索引またはラベル反映を合わせて見る。滞留、後退、切断の繰り返し、再起動・OOM、公開 5xx が続く場合は次のサービスを止めず、切り戻しへ進む。
 - **公開経路**は旧 `api-cdn` 経由を保ったまま `sunaba-prod-api` を検査する。 `api-cdn-route` がもともと稼働していた場合は、旧側の API が healthy になってからそのルーターだけを `stop` し、公開 XRPC が代替側で応答することを確認する。`api-cdn` を再作成した後、内部で既知の投稿を読み、`up -d --no-deps --wait api-cdn-route` で元の公開経路を復元する。公開 XRPC、CDN の画像と API 側の互換 URL、`scripts/verify-production` を確認する。
+- **認証付きの読み取り**は [第4回の個別計測](#認証付き読み取りの個別計測) に従い、同じ試験アカウントと投稿で切替前後を比較する。
 - 確認後、`env/production-core.env` の `PRODUCTION_APPVIEW_IMAGE` と `# APPVIEW_ROOTFS_SHA256`、`env/production.env` の `CDN_APPVIEW_IMAGE` に候補を保存する。これら以外の行とファイルの権限を保持する。シェルの両変数を unset してから Compose の実効イメージと表の新 ID を再照合する。この状態で `scripts/production-images verify core env/production-core.env` を実行すると、core の既定タグと異なる AppView のタグ行と、ハッシュが異なる場合はその行で差分が出る。稼働中の AppView は上記の RootFS と ID で直接照合し、他の行の差分は調査する。
 
 次回の全体配布で `prepare core` を使うときは、生成したマニフェストを稼働用 `env/production-core.env` と別の配布ファイルに出し、ロード後の `verify core` にはその配布ファイルを渡す。全体配布で AppView も更新する場合は、同じ配布ファイルの検証済み AppView タグとハッシュを切替時に反映し、`CDN_APPVIEW_IMAGE` も同じタグに揃える。AppView を継続使用する場合は、稼働用の固有タグとハッシュを保持する。
@@ -372,6 +375,51 @@ compose=(scripts/production-compose -f "$backup/rollback-images.yaml"
 ```
 
 上と同じ順で、元々稼働中で切り替えたサービスに `restart_appview_service <service> <表の旧ID>` を実行する。元の API ルート状態に戻し、各 writer の ACK と cursor が再び進むこと、公開 API・画像、`verify-production` を確認する。既存 DB のカーソルを初期化したりデータを復元したりせず、それぞれの最新の保存位置から再開する。旧 ID の個別指定を保持するため、復帰後に対象サービスや `ops` を再作成するときも `-f "$backup/rollback-images.yaml"` を指定する。
+
+## AppView 分離イメージの切替と切り戻し（T29 第4回）
+
+独立レビューと本番適用指示の後に実行する。`api-cdn` と一時 API は API イメージを使い、`dataplane`、`ingest`、`jetstream`、`jetstream-inbound`、`labels`、`ops` は writer イメージを使う。一時 dataplane は同じ DB のマイグレーション履歴を照合してから RPC を受け付ける。定常 dataplane だけが Bsync を購読する。この切替では同じ DB スキーマを引き継ぐ。
+
+### 退避と配布
+
+1. 第3回と同様に `/srv/backup/sunaba/` の root 専用ディレクトリに Compose、env、検査スクリプト、AppView DB の dump、cursor と Tap DB の outbox 実測を保全する。`api-cdn-route`、CDN のルーターと `cdn-blob` の稼働状態も保存する。`sunaba-prod-api` と各定常サービスについて、コンテナ ID、実際のイメージ ID、退避タグ、切替後のイメージ ID を表に記録する。常駐しない `ops` は実効設定上のイメージを記録する。配布タグを付ける前に旧イメージの各 ID へ固有の退避タグを付け、表と照合する。
+2. staging で検証した API と writer の両方について、承認済みの完全 ID と ordered `RootFS.Layers` の SHA-256 を照合する。その成果物に固有の本番タグを付けて `docker image save --platform linux/amd64` と `docker image load` で転送し、suwako でも RootFS を照合してホスト上の完全 ID を表に記す。`production-images prepare` は作業用マニフェストに出力する。固定タグを採用する場合はそのタグとハッシュを個別に照合してから、`env/production-core.env` の `PRODUCTION_APPVIEW_API_IMAGE`、`PRODUCTION_APPVIEW_INGEST_IMAGE` とそれぞれの `ROOTFS_SHA256` 行を更新する。切替が済むまでシェルの export で候補を指定する。`CDN_APPVIEW_IMAGE` が設定されている場合は API 候補に揃える。
+3. 旧 API の停止判定（12/05 予定）は分離の切替と別に扱う。稼働中なら `PRODUCTION_LEGACY_APPVIEW_IMAGE` に旧 API の退避タグを指定し、この作業で再作成・停止しない。承認済みの停止が済んでいる場合は起動しない。旧 API が担う `api` 別名や直接の画像取得元は停止手順で引き継ぎを確認する。切替前に `api-cdn-route` が公開 XRPC に応答し、CDN の `/img/` ルートが別に有効であることを確認する。
+
+### 認証付き読み取りの個別計測
+
+旧版が稼働している時点で、試験アカウントから公開済みの既知の投稿 URI を指定して基準値を採取する。本番の `appview/production-test-account.mjs` と `scripts/verify-production` は同じ revision を配置する。既存の `env/test-account.json` は mode 0600 で保持する。読み取りは PDS `sunaba.io` の AppView プロキシ経由で、`getTimeline`、`getPosts`、`listNotifications` を個別に計測する。各 API が 15 秒以内に HTTP 200 と期待する形の応答を返すことを確認する。切替後は同じ URI で、各 API が 15 秒と同一 API の旧版値の 1.5 倍の両方を満たす。応答本文や認証情報は記録せず、メソッド・ステータス・所要時間を保存する。
+
+```bash
+umask 077
+scripts/verify-production --auth-read "$fixture_uri" > "$backup/auth.before.json"
+# 切替と通常ルートの確認後に同じ fixture_uri で実行する。
+scripts/verify-production --auth-read "$fixture_uri" "$backup/auth.before.json" > "$backup/auth.after.json"
+```
+
+### 公開経路を維持した更新
+
+1. 切替前から公開 `getProfile`・`getPosts` と代表画像を連続取得し、HTTP 状態、所要時間、一時ルートの応答ヘッダーを記録する。既知の投稿を使い、200 の応答内容も照合する。本番の標準 Compose に次のオーバーレイを重ね、実効設定と既存サービスの稼働状態を確認する。
+
+   ```bash
+   export SUNABA_HANDOFF_COMPOSE=compose.production.yaml SUNABA_HANDOFF_NAME=sunaba-prod
+   export SUNABA_HANDOFF_HOST=api.sunaba.network SUNABA_HANDOFF_PUBLIC=true
+   compose=(scripts/production-compose -f compose.appview-handoff.yaml
+     --profile appview-handoff --profile inbound-notifications --profile cdn --profile cdn-api --profile cdn-routes --profile ops)
+   "${compose[@]}" config --quiet
+   "${compose[@]}" up -d --no-deps --wait --wait-timeout 120 dataplane-handoff api-handoff
+   ```
+
+2. `api-handoff` のコンテナ内から `127.0.0.1:3000/xrpc/` の `app.bsky.actor.getProfile` と `app.bsky.feed.getPosts` を確認する。`BSKY_DATAPLANE_URLS` が `http://dataplane-handoff:3000` であることを確認する。`up -d --no-deps --wait api-handoff-route` で優先度 150 の経路を有効にし、公開プローブで `X-Sunaba-AppView-Handoff: true` と応答内容の一致を確認する。`/img/` のルート優先度は 200 のまま。
+3. キャッシュにない画像は `cdn-blob` の AppView 接続先も必要とする。切替前に `CDN_BLOB_HOST=api-handoff` を指定し `up -d --no-deps --wait cdn-blob` で接続先を準備する。画像の CDN と互換 URL で応答を確認し、新しい表現の MISS まで確認してから dataplane を止める。この `cdn-blob` の再作成自体は別の作業窓で観測する。既定接続先のままでは、dataplane の停止中にキャッシュ MISS が影響を受け得る。旧 `api` 別名を直接使う内部クライアントがある場合は、事前に有効な接続先を確認する。公開 XRPC の一時ルートが内部 DNS 名を切り替えることはない。
+4. 稼働していた `ingest → jetstream → jetstream-inbound → labels` を順に停止する。primary `dataplane` の停止直前と再起動完了の時刻を記録し、`stop -t 45 dataplane`、`up -d --no-deps --wait --wait-timeout 120 dataplane` の順で writer イメージへ更新する。公開プローブが一時ルートで応答を続け、候補 dataplane が healthy になったことを確認する。続いて同じ `up` のオプションで `api-cdn` を再作成し、コンテナ内部で実際のプロフィールと投稿を読む。元々稼働していた writer を停止時と同じ順で更新し、各 healthy、イメージ ID、Tap ACK と cursor を確認する。`ops` は `run --rm -T --no-deps ops node --check verify.mjs` で確認する。
+5. `stop api-handoff-route` の後、公開ヘッダーから一時ルートの印が消え、通常の XRPC、CDN と互換画像に応答があることを確認する。`cdn-blob` を退避した接続先に戻して冷たい画像を再確認する。旧 API が退役済みなら、停止手順で確定した `api-cdn` への接続を使う。`stop api-handoff dataplane-handoff` で一時サービスを停止する。通常ルートで認証付き個別計測、`scripts/verify-production`、承認済みの投稿・通知・ラベルの試験と後片付けを実施する。同居サービスとメモリを切替前と比較し、env 保存後に実効設定と表を再照合する。
+
+公開 XRPC の 5xx、健康確認の失敗、取り込み停止や対象イベントで cursor が前進しない場合は次の停止を行わず、切り戻す。Tap ACK は第3回の訂正後の基準に従って Tap DB の件数と最古 ID で判定する。公開経路を一時 API に切り替えられない場合は本番作業を中断し、許容停止時間を別途承認する。
+
+### 切り戻し
+
+退避タグと表の旧 ID を照合し、一時 API と dataplane が healthy なら手順 2 と同じ経路を先に有効にする。一時サービスの候補タグは退避した旧タグへ付け替えず、そのまま使う。CDN の MISS の経路を手順 3 と同様に確認する。定常 writer を順に止め、退避したサービス別イメージ override を Compose に重ねて、定常 dataplane、`api-cdn`、元々稼働していた writer の順に `--no-deps --wait` で戻す。実イメージの旧 ID、内部 XRPC、Tap DB の進捗、cursor を照合してから一時ルートを外す。通常経路で公開 API・CDN・認証付き読み取りと `verify-production` を再確認し、旧 Compose と env を復元する。旧 API の稼働状態は切替前のままにする。AppView の DB と保存済み cursor は引き継ぐ。
 
 ## 取り込み範囲と relay の管理
 
@@ -807,7 +855,7 @@ MinIO のバケットは切替後も保持する。削除時期はオーナー�
 2. `env/production.env` に `CDN_TRUSTED_PROXY=traefik` を設定します。NGINX の起動時に `traefik_network` 上の Traefik の DNS 別名を解決します。未設定、別名の誤記、DNS 解決失敗では起動を停止します。Traefik が未信頼の外部 `X-Forwarded-For` を破棄する設定を確認します。`scripts/production-compose --profile cdn --profile cdn-api --profile cdn-routes config --quiet` と `scripts/production-compose up -d --wait cdn-blob imgproxy cdn` を実行し、`scripts/production-compose exec -T cdn wget -S -O /dev/null http://127.0.0.1:8080/img/feed_thumbnail/plain/<did>/<cid>` で既知画像の 200 を確認します。Cloudflare の切替対象キャッシュはこの時点で bypass にしておきます。
 3. `scripts/production-compose up -d cdn-route` で CDN ルーターを有効にします。公開 HTTPS で画像の内容・ヘッダと MISS→HIT を確認します。次に `scripts/production-compose up -d cdn-compat-route` を実行し、旧 `api.sunaba.network/img/` が新 CDN に届くことを確認します。両ルーターは Traefik の既存 backend を参照するため、NGINX はそのまま稼働します。ここまで API 本体は旧レプリカが担当します。
 4. `scripts/production-compose up -d --wait --no-deps api-cdn` で新 API レプリカを立ち上げます。公開 URL、サービス DID、署名鍵、dataplane、bsync は旧 API と共通です。新 API には `BSKY_CDN_URL=https://cdn.sunaba.network/img` を設定済みです。内部から `/xrpc/_health` と既知の投稿応答を確認してから、`scripts/production-compose up -d api-cdn-route` で新 API の優先度の高いルーターを有効にします。公開 XRPC と social-app の表示・保存・OG・favicon を確認します。
-5. `scripts/build-images appview` の標準ビルドで作成します。現行の `indexing.patch` は取り込み用の変更です。`appview-cdn` は同じ内容に別タグを付ける配布用ターゲットです。murasa と suwako で `docker image inspect --platform linux/amd64 --format '{{json .RootFS.Layers}}' <tag>` の順序付きレイヤーを照合します。`api-cdn-route` を止めて旧 API が応答することを確認してから、`CDN_APPVIEW_IMAGE` に配布タグを指定し `api-cdn` だけを再作成します。内部確認後にルーターを戻します。画像のサムネイル・保存の契約は `tests/test_cdn.py` で検証します。
+5. `scripts/build-images appview-cdn` は標準の API ターゲットに CDN 用の配布タグを付けます。murasa と suwako で `docker image inspect --platform linux/amd64 --format '{{json .RootFS.Layers}}' <tag>` の順序付きレイヤーを照合します。`CDN_APPVIEW_IMAGE` で `api-cdn` のイメージを指定できます。dataplane と同時に更新する場合や、旧 API の停止後は [AppView 分離イメージの切替](#appview-分離イメージの切替と切り戻しt29-第4回) の一時ルートを使います。画像のサムネイル・保存の契約は `tests/test_cdn.py` で検証します。
 
 旧 API の稼働中は、`scripts/production-compose --profile cdn-routes stop api-cdn-route` で API 本体を旧レプリカへ戻せます。画像にも問題がある場合は、続けて `cdn-compat-route cdn-route` を停止します。旧画像実装の形式と `download` の動作は異なるため、公開済みの URL を完全に維持する切戻しでは、直前の CDN 設定とイメージを復元します。表現を変更した後は下記の purge を行います。
 

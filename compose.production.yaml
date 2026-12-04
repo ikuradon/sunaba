@@ -244,6 +244,7 @@ services:
       traefik.http.routers.sunaba-prod-cdn.tls.domains[0].sans: "*.sunaba.network"
     mem_limit: 1g
     <<: *appview-api
+    image: ${PRODUCTION_LEGACY_APPVIEW_IMAGE:-${PRODUCTION_APPVIEW_API_IMAGE:-${PRODUCTION_APPVIEW_IMAGE:?load env/production-core.env}}}
     command: [node, api.mjs]
     depends_on:
       dataplane: {condition: service_healthy}

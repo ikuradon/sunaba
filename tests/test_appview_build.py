@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -99,3 +100,48 @@ class AppViewBuildTest(unittest.TestCase):
         self.assertIn('ENTRYPOINT ["dumb-init", "--"]', dockerfile)
         self.assertIn("WORKDIR /app/services/sunaba-appview", dockerfile)
         self.assertIn("\nUSER node\n", dockerfile)
+
+    def test_api_and_worker_compose_images(self):
+        def render(filename, images, handoff=False):
+            required = re.findall(r"(?<!\$)\$\{([A-Z_][A-Z0-9_]*):\?", (ROOT / filename).read_text())
+            env = {key: value for key, value in os.environ.items()
+                   if not key.startswith(("COMPOSE_", "STAGING_APPVIEW_", "PRODUCTION_APPVIEW_", "SUNABA_HANDOFF_"))
+                   and key not in ("CDN_APPVIEW_IMAGE", "PRODUCTION_LEGACY_APPVIEW_IMAGE")}
+            env.update(dict.fromkeys(required, "fixture"))
+            env.update(images)
+            command = ["docker", "compose", "--env-file", "/dev/null", "-f", filename, "--profile", "*"]
+            if handoff:
+                env.update(SUNABA_HANDOFF_COMPOSE=filename, SUNABA_HANDOFF_HOST="fixture.example",
+                           SUNABA_HANDOFF_NAME="fixture")
+                command.extend(["-f", "compose.appview-handoff.yaml"])
+            config = subprocess.run(command + ["config", "--format", "json"], cwd=ROOT, env=env,
+                                    check=True, capture_output=True, text=True)
+            return json.loads(config.stdout)["services"]
+
+        local = render("compose.yaml", {})
+        self.assertTrue(local["api"]["image"].endswith("-api"))
+        self.assertTrue(local["dataplane"]["image"].endswith("-worker"))
+        for service in ("ingest", "labels", "ops"):
+            self.assertEqual(local[service]["image"], local["dataplane"]["image"])
+
+        for environment, api in (("staging", "staging-api"), ("production", "sunaba-prod-api")):
+            with self.subTest(environment=environment):
+                filename = f"compose.{environment}.yaml"
+                key = f"{environment.upper()}_APPVIEW"
+                old = render(filename, {f"{key}_IMAGE": "fixture:combined"})
+                self.assertEqual({old[svc]["image"] for svc in (api, "api-cdn", "dataplane", "ingest", "ops")},
+                                 {"fixture:combined"})
+                images = {f"{key}_API_IMAGE": "fixture:api", f"{key}_INGEST_IMAGE": "fixture:worker",
+                          "CDN_APPVIEW_IMAGE": "fixture:cdn"}
+                new = render(filename, images, handoff=True)
+                self.assertEqual(new[api]["image"], "fixture:api")
+                self.assertEqual(new["api-cdn"]["image"], "fixture:cdn")
+                self.assertEqual(new["api-handoff"]["image"], "fixture:cdn")
+                workers = ("dataplane", "ingest", "jetstream", "labels", "ops", "dataplane-handoff")
+                self.assertEqual({new[svc]["image"] for svc in workers}, {"fixture:worker"})
+                self.assertEqual(new["api-handoff"]["environment"]["BSKY_DATAPLANE_URLS"],
+                                 "http://dataplane-handoff:3000")
+                self.assertEqual(new["dataplane-handoff"]["environment"]["SUNABA_DATAPLANE_HANDOFF"], "true")
+                if environment == "production":
+                    images["PRODUCTION_LEGACY_APPVIEW_IMAGE"] = "fixture:legacy"
+                    self.assertEqual(render(filename, images)[api]["image"], "fixture:legacy")

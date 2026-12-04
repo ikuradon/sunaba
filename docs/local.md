@@ -61,7 +61,7 @@ test -z "$(docker volume ls -q --filter "label=com.docker.compose.project=$COMPO
 
 ## AppView の依存とビルド
 
-`scripts/build-images appview` は `sunaba-appview` と `sunaba-appview-ingest` の既存タグに同じイメージを付けます。`appview-ingest` は同じビルド手順で、`appview-cdn` は同一内容に CDN 用タグを付けます。
+`scripts/build-images appview` は同じパッチ済みソースと frozen lock から `sunaba-appview:<SHA>-api`（HTTP API）と `sunaba-appview-ingest:<SHA>-worker`（dataplane・取り込み・ops）を作ります。片方だけを作る場合は `appview-api` または `appview-ingest` を指定します。`appview-cdn` は API ターゲットを CDN 用タグで出力します。
 
 `images/appview.Dockerfile` は、固定 atproto ソースの `indexing.patch` 適用後に、上流の frozen lock とコード生成手順で runtime 用パッケージを作ります。Sunaba の private package は `appview/pnpm-lock.yaml` を frozen でインストールし、`@atproto/bsky` を含むローカル tarball の SHA-512 と registry 依存のバージョンを固定します。固定ソースやパッチを更新するときは、対象版を `scripts/build-images`、`appview/package.json`、`appview/pnpm-workspace.yaml` に揃えます。ビルドキャッシュ内の atproto リポジトリに固定 SHA がある状態で、リポジトリのルートから実行します。
 
@@ -124,7 +124,7 @@ scripts/verify-social-ui
 
 C4 の監査は `scripts/build-images` の `social_rev` と同じコミットの fork で行います。ソースは `scripts/sunaba-audit.sh`、local Web 成果物は `--env local --ozone-did "$OZONE_DID" --bundle DIR` を付けて監査します。ビルドステージから監査対象を取り出す手順は fork の文書を参照してください。[fork のビルド・監査手順](https://github.com/ikuradon/sunaba-social-app/blob/7c307aa12cbd71003a5ec25093f75861f1159f23/docs/sunaba-build.md#audit)
 
-AppView は同一コミットの workspace 依存を `pnpm deploy` で同梱します。API は上流と同じ `BskyAppView.create()` と署名鍵を使い、受け付けるラベラー DID だけを絞ります。dataplane の JSON RPC でヘルスを確認し、Tap レコードと集計は同じ DB トランザクションで確定します。Tap ingest は `processAll()` を待ってから ack し、再送は CID と既存インデックスで処理します。不正なレコードや status、DID が存在しないという確定応答は、イベント ID・DID・レコード URI・理由をログに残して ack します。Postgres のデータ例外（SQLSTATE 22）と行の必須項目・CHECK 違反（23502・23514）も同様です。did:web の通信失敗は 1 回の処理で最大 3 回まで再試行し、解決できなければログを残して ack します。DB 障害、PLC への通信障害、解釈できない例外は未 ack のまま再試行します。ingest の `/health` は起動後の本文パース拒否の累計と連続件数を返し、連続 20 件ごとに error ログを出します。有効なイベント ID を取得できないフレームも再試行扱いです。購読 worker の進捗は `scripts/compose logs ingest labels` で確認できます。ラベルは同じ発行元・URI・CID・値の最新状態を保存し、seq とラベルを一緒にコミットします。
+AppView の API と worker は同じ固定ソースから組み立てた tarball と frozen lock の依存を同梱します。API は上流と同じ `BskyAppView.create()` と署名鍵を使い、受け付けるラベラー DID だけを絞ります。dataplane の JSON RPC でヘルスを確認し、Tap レコードと集計は同じ DB トランザクションで確定します。Tap ingest は `processAll()` を待ってから ack し、再送は CID と既存インデックスで処理します。不正なレコードや status、DID が存在しないという確定応答は、イベント ID・DID・レコード URI・理由をログに残して ack します。Postgres のデータ例外（SQLSTATE 22）と行の必須項目・CHECK 違反（23502・23514）も同様です。did:web の通信失敗は 1 回の処理で最大 3 回まで再試行し、解決できなければログを残して ack します。DB 障害、PLC への通信障害、解釈できない例外は未 ack のまま再試行します。ingest の `/health` は起動後の本文パース拒否の累計と連続件数を返し、連続 20 件ごとに error ログを出します。有効なイベント ID を取得できないフレームも再試行扱いです。購読 worker の進捗は `scripts/compose logs ingest labels` で確認できます。ラベルは同じ発行元・URI・CID・値の最新状態を保存し、seq とラベルを一緒にコミットします。
 
 Ozone UI の starter pack 表示は公式 OG カードの画像を生成せず、ローカル social-app にリンクします。OAuth、ハンドル解決、PLC、アプリへのリンク、パスワード画面の初期 PDS URL にローカル設定を使います。
 

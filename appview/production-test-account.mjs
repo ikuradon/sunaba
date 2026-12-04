@@ -9,8 +9,8 @@ const api = 'https://api.sunaba.network'
 const ozone = 'https://mod.sunaba.network'
 const issuer = 'did:plc:hjhlwomi2kwyrss5w5i5l7xq'
 const handle = 'sunaba-test.sunaba.io'
-const [mode] = process.argv.slice(2)
-assert(['create-account', 'configure-account', 'verify'].includes(mode), 'Invalid production test mode')
+const [mode, samplePost, baselinePath] = process.argv.slice(2)
+assert(['create-account', 'configure-account', 'verify', 'read'].includes(mode), 'Invalid production test mode')
 let credentials
 try {
   credentials = JSON.parse(await readFile('/run/sunaba-test-account.json', 'utf8'))
@@ -34,7 +34,7 @@ async function createAccount() {
 const session = mode === 'create-account' ? await createAccount() :
   await xrpc(pds, 'com.atproto.server.createSession', null, { body: { identifier: handle, password } })
 assert(session.handle === handle && session.active !== false, 'Unexpected test account')
-if (mode !== 'verify') {
+if (mode === 'create-account' || mode === 'configure-account') {
   const collection = 'app.bsky.actor.profile'
   await xrpc(pds, 'com.atproto.repo.putRecord', null, {
     auth: bearer(session.accessJwt),
@@ -57,6 +57,47 @@ const collection = 'app.bsky.actor.profile'
 const profileRecord = await xrpc(pds, 'com.atproto.repo.getRecord', { repo: session.did, collection, rkey: 'self' })
 assert(profileRecord.value.labels?.values?.some(label => label.val === '!no-unauthenticated'),
   'The permanent test profile must carry its self-label')
+
+if (mode === 'read') {
+  assert(/^at:\/\/[^/]+\/app\.bsky\.feed\.post\/[^/]+$/.test(samplePost), 'Pass a known public post URI')
+  const baseline = baselinePath && JSON.parse(await readFile(baselinePath, 'utf8'))
+  const previous = new Map(baseline ? baseline.map(row => [row.method, row]) : [])
+  const timeoutMs = 15_000
+  const checks = [
+    ['app.bsky.feed.getTimeline', { limit: 30 }, 'feed'],
+    ['app.bsky.feed.getPosts', { uris: samplePost }, 'posts'],
+    ['app.bsky.notification.listNotifications', { limit: 5 }, 'notifications'],
+  ]
+  const measured = await Promise.all(checks.map(async ([method, params, key]) => {
+    const old = previous.get(method)
+    if (baseline) {
+      assert(old?.passed && old.status === 200 && Number.isFinite(old.ms) && old.ms > 0,
+        'Missing passing baseline for ' + method)
+    }
+    const limitMs = old ? Math.min(timeoutMs, old.ms * 1.5) : timeoutMs
+    const begin = performance.now()
+    try {
+      const url = pds + '/xrpc/' + method + '?' + new URLSearchParams(params)
+      const response = await fetch(url, {
+        headers: { authorization: auth, ...view.headers },
+        redirect: 'error',
+        signal: AbortSignal.timeout(timeoutMs),
+      })
+      const payload = await response.json()
+      const elapsed = performance.now() - begin
+      const matches = Array.isArray(payload[key]) &&
+        (key !== 'posts' || payload.posts.some(post => post.uri === samplePost))
+      return {
+        method, status: response.status, ms: Math.round(elapsed), limitMs,
+        passed: response.status === 200 && matches && elapsed <= limitMs,
+      }
+    } catch (error) {
+      return { method, error: error.name, ms: Math.round(performance.now() - begin), limitMs, passed: false }
+    }
+  }))
+  console.log(JSON.stringify(measured, null, 2))
+  process.exit(measured.every(row => row.passed) ? 0 : 1)
+}
 
 const started = Date.now()
 const deadline = started + 60_000
