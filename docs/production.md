@@ -213,6 +213,17 @@ printf '%s' "$layers" | sha256sum
 
 独立レビューと適用指示の後に実行する。第3回は AppView の組み立て方の変更で、DB スキーマは旧版と同じ。稼働中の Compose、公開設定、DNS、Traefik とボリュームを引き継ぐ。writer と API の再作成は各サービス1回ずつ行う。
 
+第3回の出荷元は、staging で検証済みで murasa に保持している `sunaba-staging/appview:t29r3-8d15ac5`。この成果物をタグ付けして転送し、事前配置や他の更新手順にある AppView の再ビルドは行わない。pnpm の `.modules.yaml` の `prunedAt` などで、同じ入力でも順序付き RootFS のハッシュは変わる。出荷元が消失した場合や照合に失敗した場合は切替を保留し、別成果物の tarball SHA-512・最終ファイルシステムと staging を再検証して承認値を確定する。
+
+両ホストの作業シェルで次の値を設定する。
+
+```bash
+T29_APPVIEW_SOURCE=sunaba-staging/appview:t29r3-8d15ac5
+T29_APPVIEW_SOURCE_ID=sha256:cda4ee186fb101222098b61f1591451b36bdc7dadd786c4ef2b6d36c40b82e16
+T29_APPVIEW_ROOTFS_SHA256=4c38ad66a83fabfb515c96c55dd22cdf2d5e9df5d6c8def78cad052f03a061b8
+T29_APPVIEW_TAG=sunaba-prod/appview:t29r3-$T29_APPVIEW_ROOTFS_SHA256
+```
+
 ### 旧イメージの保全と候補の配布
 
 `scripts/production-images prepare core` は `sunaba-prod/appview:675396f3…` を新しいイメージに付け替える。レビュー時、murasa で旧 ID `f9e870aa82d3` を指すタグはこれ1つだった。suwako でも同名タグの load は付け替えになる。どちらのホストでも prepare や load の前に、旧 ID から `sunaba-rollback/appview:pre-t29r3-<ID先頭12桁>` を作り、タグが旧 ID を指すことを照合する。この更新では `prepare core` を使わず、承認済み AppView だけを新しいタグで転送する。
@@ -270,15 +281,30 @@ done
 printf '%s\n' "$backup"
 ```
 
-3. **murasa** で `df -h /` と承認済み候補の RootFS を確認する。現行の `sunaba-prod/appview:675396f3…` と、表の旧 ID のうち murasa にあるものを、同じ命名規則で ID から退避する。本番監視が通常の進捗に戻るまで、suwako の退避タグと復帰表を保持し、未使用イメージの prune を避ける。新しい配布タグは候補 RootFS SHA-256 を接尾辞に使う（例 `sunaba-prod/appview:t29r3-<承認済みRootFS SHA-256>`）。タグが既に存在する場合は、承認済み RootFS と一致するものだけを使う。
-4. murasa で `set -o pipefail` を有効にし、候補に新しいタグを付けて `docker image save --platform linux/amd64 "$T29_APPVIEW_TAG" | ssh root@suwako docker image load` で転送する。承認済みハッシュを `T29_APPVIEW_ROOTFS_SHA256` に設定して両ホストで照合し、suwako の完全 ID を `T29_APPVIEW_ID` として記録する。次のブロックの後半を suwako のみで実行し、表に照合済み新 ID を記録する。タグの内容も切替直前に照合する。
+3. **murasa** で `df -h /` を確認し、現行の `sunaba-prod/appview:675396f3…` と表の旧 ID のうち murasa にあるものを、同じ命名規則で ID から退避する。本番監視が通常の進捗に戻るまで、suwako の退避タグと復帰表を保持し、未使用イメージの prune を避ける。
+4. murasa で staging 検証済みタグの完全 ID と linux/amd64 の ordered RootFS を照合する。両方が一致したら、その ID から本番配布タグを付けて転送する。既に配布タグがある場合は同じ ID であることを確認する。
 
 ```bash
-: "${T29_APPVIEW_ROOTFS_SHA256:?}"
+set -euo pipefail
+[[ $(docker image inspect --format '{{.Id}}' "$T29_APPVIEW_SOURCE") == "$T29_APPVIEW_SOURCE_ID" ]]
+layers=$(docker image inspect --platform linux/amd64 --format '{{json .RootFS.Layers}}' "$T29_APPVIEW_SOURCE")
+checksum=$(printf '%s' "$layers" | sha256sum)
+[[ ${checksum%% *} == "$T29_APPVIEW_ROOTFS_SHA256" ]]
+if existing=$(docker image inspect --format '{{.Id}}' "$T29_APPVIEW_TAG" 2>/dev/null); then
+  [[ $existing == "$T29_APPVIEW_SOURCE_ID" ]]
+else
+  docker image tag "$T29_APPVIEW_SOURCE_ID" "$T29_APPVIEW_TAG"
+fi
+[[ $(docker image inspect --format '{{.Id}}' "$T29_APPVIEW_TAG") == "$T29_APPVIEW_SOURCE_ID" ]]
+docker image save --platform linux/amd64 "$T29_APPVIEW_TAG" | ssh root@suwako docker image load
+```
+
+suwako で受信したイメージの ordered RootFS を同じ承認値と照合してから、そのホストでの完全 ID を記録する。Docker のイメージストアと保存形式により ID の表現が異なるため、転送の同一性は RootFS で、サービスの実イメージは suwako の ID で照合する。
+
+```bash
 layers=$(docker image inspect --platform linux/amd64 --format '{{json .RootFS.Layers}}' "$T29_APPVIEW_TAG")
 checksum=$(printf '%s' "$layers" | sha256sum)
 [[ ${checksum%% *} == "$T29_APPVIEW_ROOTFS_SHA256" ]]
-# ここからは suwako のみ。
 T29_APPVIEW_ID=$(docker image inspect --format '{{.Id}}' "$T29_APPVIEW_TAG")
 awk -F '\t' -v OFS='\t' -v id="$T29_APPVIEW_ID" 'NR > 1 { $7 = id } 1' \
   "$backup/images.tsv" > "$backup/images.verified.tsv"
@@ -324,7 +350,9 @@ appview_health() {
 - **Tap ACK** は `ingest /health` の `tapOutbox` と `tapResync` が非負の整数であることを確認する。Tap の ACK 済み outbox 削除間隔をまたいで再取得し、保留がある場合は outbox 件数の減少、または最古 ID の前進を確認する。空の場合は、次の通常イベントが取り込まれて outbox が滞留しないことを確認する。
 - **cursor** は、相手用 `counterparts` と `inbound` の `time_us`、ラベル発行元ごとの `seq` が停止前を下回らず、新しい対象イベントがあれば前進したことを確認する。アイドル時は値が同じでもよい。対応する `/health`、購読の接続、対象イベントの索引またはラベル反映を合わせて見る。滞留、後退、切断の繰り返し、再起動・OOM、公開 5xx が続く場合は次のサービスを止めず、切り戻しへ進む。
 - **公開経路**は旧 `api-cdn` 経由を保ったまま `sunaba-prod-api` を検査する。 `api-cdn-route` がもともと稼働していた場合は、旧側の API が healthy になってからそのルーターだけを `stop` し、公開 XRPC が代替側で応答することを確認する。`api-cdn` を再作成した後、内部で既知の投稿を読み、`up -d --no-deps --wait api-cdn-route` で元の公開経路を復元する。公開 XRPC、CDN の画像と API 側の互換 URL、`scripts/verify-production` を確認する。
-- 確認後、`env/production-core.env` の `PRODUCTION_APPVIEW_IMAGE` と `# APPVIEW_ROOTFS_SHA256`、`env/production.env` の `CDN_APPVIEW_IMAGE` に候補を保存する。これら以外の行とファイルの権限を保持する。シェルの両変数を unset してから Compose の実効イメージと表の新 ID を再照合する。この固有タグは core の既定タグと異なるため、AppView の配置検査には上記 RootFS と ID の直接照合を使う。
+- 確認後、`env/production-core.env` の `PRODUCTION_APPVIEW_IMAGE` と `# APPVIEW_ROOTFS_SHA256`、`env/production.env` の `CDN_APPVIEW_IMAGE` に候補を保存する。これら以外の行とファイルの権限を保持する。シェルの両変数を unset してから Compose の実効イメージと表の新 ID を再照合する。この状態で `scripts/production-images verify core env/production-core.env` を実行すると、core の既定タグと異なる AppView のタグ行と、ハッシュが異なる場合はその行で差分が出る。稼働中の AppView は上記の RootFS と ID で直接照合し、他の行の差分は調査する。
+
+次回の全体配布で `prepare core` を使うときは、生成したマニフェストを稼働用 `env/production-core.env` と別の配布ファイルに出し、ロード後の `verify core` にはその配布ファイルを渡す。全体配布で AppView も更新する場合は、同じ配布ファイルの検証済み AppView タグとハッシュを切替時に反映し、`CDN_APPVIEW_IMAGE` も同じタグに揃える。AppView を継続使用する場合は、稼働用の固有タグとハッシュを保持する。
 
 ### 切り戻し
 

@@ -82,12 +82,12 @@ docker run --rm --platform linux/amd64 \
   -e COREPACK_HOME=/tmp/corepack -e XDG_CACHE_HOME=/tmp/cache \
   -v "$work/package:/work" -w /work "$node_image" \
   corepack pnpm install --lockfile-only --no-frozen-lockfile
-diff -u appview/pnpm-lock.yaml "$work/package/pnpm-lock.yaml"
+diff -u -B appview/pnpm-lock.yaml "$work/package/pnpm-lock.yaml"
 ```
 
-差分を確認し、固定ソースから生成した tarball の integrity と、変更を承認した依存だけが更新されていることを確かめます。同じ版の tarball を再生成した場合も、lock の `file:vendor/` の SHA-512 と実物を照合します。依存 manifest が同じでローカル tarball の integrity だけが古い場合は、そのファイルの SHA-512（Base64）を `openssl dgst -sha512 -binary <tarball> | openssl base64 -A` で再計算し、該当するローカル解決の `integrity` だけを更新します。依存 manifest が変わった場合は解決結果も照合します。
+`diff -B` は pnpm が追加する空行だけの差を無視します。内容差があれば終了1になるので、固定ソースから生成した tarball の integrity と、変更を承認した依存だけが更新されていることを確かめます。同じ版の tarball を再生成した場合も、lock の `file:vendor/` の SHA-512 と実物を照合します。依存 manifest が同じでローカル tarball の integrity だけが古い場合は、そのファイルの SHA-512（Base64）を `openssl dgst -sha512 -binary <tarball> | openssl base64 -A` で再計算し、該当するローカル解決の `integrity` だけを更新します。依存 manifest が変わった場合は解決結果も照合します。
 
-lock を `appview/pnpm-lock.yaml` に反映し、`python3 -m unittest discover -s tests -p test_appview_build.py` と通常の frozen ビルドで確認します。 `ERR_PNPM_IGNORED_BUILDS` が出た場合は、対象パッケージと版の install script をレビューして `allowBuilds` に個別の可否を記録します。tarball と作業用の `vendor/` は一時ディレクトリに置きます。
+lock を `appview/pnpm-lock.yaml` に反映し、`python3 -m unittest discover -s tests -p test_appview_build.py` と通常の frozen ビルドで確認します。 `ERR_PNPM_IGNORED_BUILDS` が出た場合は、対象パッケージと版の install script をレビューして `allowBuilds` に個別の可否を記録します。tarball と作業用の `vendor/` は一時ディレクトリに置きます。作業後の削除には、コンテナが書いたファイルの所有者に応じて root 権限が必要な場合があります。
 
 ## 検証とログ
 
