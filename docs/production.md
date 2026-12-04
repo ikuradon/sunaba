@@ -191,6 +191,24 @@ T14 では 11 コンテナのヘルス、2 メンバーと 980 相手 DID、事�
    scripts/verify-production
    ```
 
+## social-app Web の単独更新と切り戻し
+
+social-app の Go サーバーは `FEATURE_GATE_BOOTSTRAP=false` と、明示的に空の `GROWTHBOOK_API_HOST` / `GROWTHBOOK_CLIENT_KEY` で起動する。`CORS_ALLOWED_ORIGINS=https://sunaba.network` も Compose で明示する。新しいイメージを起動する前に、設定とイメージをこの順に配布する。
+
+1. murasa で承認済み revision から `scripts/build-images production-social-app` を実行する。ビルドログの Web telemetry 入力検査、`Skipping Sentry source map upload`、静的ファイルとテンプレートの本番監査の成功を保存する。
+2. suwako の `/srv/compose/sunaba-prod` で `env/production-ui.env`、現在の Compose と UI イメージ検査スクリプトを退避する。稼働中の `sunaba-prod-social-app` のタグ、イメージ ID、linux/amd64 の ordered RootFS layer digest を記録し、元のタグがそのイメージを指すことを確認する。旧タグを保持する。
+3. 稼働中の Compose と承認済みの定義を比較し、social-app の4変数と `scripts/verify-social-web` を配置する。旧イメージの設定のまま `scripts/verify-social-web production config` を実行し、4つの実効値を確認してから新イメージを指定する。
+4. `docker image save --platform linux/amd64 "$new_tag" | ssh root@suwako docker image load` で候補の social-app イメージだけを転送する。下記のハッシュを両側で比較する。 `env/production-ui.env` の `PRODUCTION_SOCIAL_APP_IMAGE` と `# SOCIAL_APP_ROOTFS_SHA256` を新タグと一致したハッシュに更新する。Ozone UI の2行は保持する。
+5. `scripts/production-compose up -d --wait --no-deps sunaba-prod-social-app` を実行し、`scripts/verify-social-web production running` でコンテナの実効 env と HTML を検査する。通常表示、主要 JS の `.map` URL が 404、従来許可される origin（`https://sunaba.network`）と許可されない origin の CORS を確認する。アイドル時の外向き通信は Docker ホスト上で `scripts/verify-social-web production observe` を実行して75秒間検査できる。root 権限と `nsenter` / `tcpdump` が必要。通常アクセスの処理が外向き通信を発生させた場合は宛先を確かめ、アイドル時に再計測する。
+
+```bash
+layers=$(docker image inspect --platform linux/amd64 --format '{{json .RootFS.Layers}}' "$new_tag")
+test -n "$layers"
+printf '%s' "$layers" | sha256sum
+```
+
+切り戻す場合は退避した `PRODUCTION_SOCIAL_APP_IMAGE` と `# SOCIAL_APP_ROOTFS_SHA256` の2行を復元し、`scripts/production-compose up -d --wait --no-deps sunaba-prod-social-app` で旧イメージを起動する。Compose の4変数は旧イメージでも同じ意味になるため保持してよい。旧 ID と RootFS ハッシュを切替前の記録に照合し、`scripts/verify-social-web production running` を実行する。`scripts/production-images verify ui` は `scripts/staging-images` の新 fork SHA を参照するので、切り戻し時は旧タグの RootFS を記録と直接照合する。固定 SHA を使った全 UI 検査を再開する際は、稼働中のイメージに対応するイメージ検査スクリプトと UI マニフェストを同じ revision で揃える。
+
 ## 取り込み範囲と relay の管理
 
 登録先の根拠は内部 relay の `/admin/pds/list`。固定 Indigo の relay は登録時に既存の repo を列挙しないため、有効な登録 PDS にだけ HTTPS の `com.atproto.sync.listRepos` をページングして読み、DID 文書の HTTPS PDS endpoint とホストを照合する。非 active または blocked のホストは外す。既定 600 秒ごとに更新し、relay の `#account` と `#identity` は個々の DID を直ちに照合する。移動や削除が確定すればメンバーから外す。一覧取得の失敗、空になった一覧、既知の前回件数の半数未満しか返さない一覧では、前回の集合を維持して警告する。明示的な ban や、DID 文書で確認できた移行は反映する。

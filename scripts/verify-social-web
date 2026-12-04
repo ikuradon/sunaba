@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+environment=${1:-}
+action=${2:-running}
+case "$environment" in
+  local) compose=scripts/compose; service=social-app ;;
+  staging) compose=scripts/staging-compose; service=staging-social-app ;;
+  production) compose=scripts/production-compose; service=sunaba-prod-social-app ;;
+  *) echo 'Usage: scripts/verify-social-web {local|staging|production} [config|running|observe]' >&2; exit 2 ;;
+esac
+case "$action" in config|running|observe) ;; *) exit 2 ;; esac
+
+check_flags() {
+  jq -e '
+    .FEATURE_GATE_BOOTSTRAP == "false" and
+    .GROWTHBOOK_API_HOST == "" and .GROWTHBOOK_CLIENT_KEY == "" and
+    .CORS_ALLOWED_ORIGINS == "https://sunaba.network"
+  ' >/dev/null
+}
+
+config=$("$compose" --profile social-app config --format json "$service" |
+  jq -e --arg service "$service" '.services[$service].environment')
+if ! check_flags <<< "$config"; then
+  echo "$service: unexpected feature gate or CORS configuration in Compose" >&2
+  exit 1
+fi
+printf '%s\n' "$service: Compose bootstrap, GrowthBook and CORS settings verified"
+[[ "$action" != config ]] || exit 0
+
+container=$("$compose" --profile social-app ps --status running -q "$service")
+[[ -n "$container" ]]
+actual=$(docker inspect --format '{{json .Config.Env}}' "$container" |
+  jq 'map(capture("^(?<key>[^=]+)=(?<value>.*)$"; "s")) | from_entries')
+if ! check_flags <<< "$actual"; then
+  echo "$service: running container has unexpected feature gate or CORS settings" >&2
+  exit 1
+fi
+origin=$(jq -er '.APP_ORIGIN' <<< "$config")
+[[ $(jq -er '.APP_ORIGIN' <<< "$actual") == "$origin" ]]
+curl_args=(--fail --silent --show-error --max-time 15)
+if [[ "$environment" == local ]]; then
+  curl_args+=(--cacert certs/ca.pem)
+fi
+html=$(curl "${curl_args[@]}" "$origin/")
+if [[ -z "$html" || "$html" == *bsky-app-config* ]]; then
+  echo "$service: empty HTML or unexpected feature gate payload" >&2
+  exit 1
+fi
+printf '%s\n' "$service: running settings verified and HTML has no gate payload"
+[[ "$action" == observe ]] || exit 0
+
+pid=$(docker inspect --format '{{.State.Pid}}' "$container")
+[[ "$pid" =~ ^[1-9][0-9]*$ ]]
+capture=$(mktemp)
+trap 'rm -f -- "$capture"' EXIT
+status=0
+# Observe an entire refresh interval in the container's network namespace.
+# Exclude inbound HTTP replies and the local health check. Capture traffic
+# on existing connections as well as DNS and new connections.
+timeout --signal=INT 75 nsenter --target "$pid" --net \
+  tcpdump -i any -Q out -nn -tt -l 'udp or (tcp and not (src port 8100 or (dst host 127.0.0.1 and dst port 8100)))' \
+  > "$capture" || status=$?
+if [[ "$status" != 124 || $(docker inspect --format '{{.State.Pid}}' "$container") != "$pid" ]]; then
+  echo "$service: network observation did not complete" >&2
+  exit 1
+fi
+if [[ -s "$capture" ]]; then
+  cat "$capture" >&2
+  echo "$service: outbound traffic observed during the 75-second idle check" >&2
+  exit 1
+fi
+printf '%s\n' "$service: 75-second idle check found no outbound TCP or UDP traffic"
