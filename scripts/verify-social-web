@@ -53,21 +53,23 @@ printf '%s\n' "$service: running settings verified and HTML has no gate payload"
 
 pid=$(docker inspect --format '{{.State.Pid}}' "$container")
 [[ "$pid" =~ ^[1-9][0-9]*$ ]]
-capture=$(mktemp)
-trap 'rm -f -- "$capture"' EXIT
+capture=$(mktemp -d)
+trap 'rm -rf -- "$capture"' EXIT
 status=0
 # Observe an entire refresh interval in the container's network namespace.
 # Exclude inbound HTTP replies and the local health check. Capture traffic
 # on existing connections as well as DNS and new connections.
-timeout --signal=INT 75 nsenter --target "$pid" --net \
+LC_ALL=C timeout --signal=INT 75 nsenter --target "$pid" --net \
   tcpdump -i any -Q out -nn -tt -l 'udp or (tcp and not (src port 8100 or (dst host 127.0.0.1 and dst port 8100)))' \
-  > "$capture" || status=$?
-if [[ "$status" != 124 || $(docker inspect --format '{{.State.Pid}}' "$container") != "$pid" ]]; then
+  > "$capture/packets" 2> "$capture/statistics" || status=$?
+cat "$capture/statistics" >&2
+if [[ "$status" != 124 || $(docker inspect --format '{{.State.Pid}}' "$container") != "$pid" ]] ||
+  ! grep -qx '0 packets dropped by kernel' "$capture/statistics"; then
   echo "$service: network observation did not complete" >&2
   exit 1
 fi
-if [[ -s "$capture" ]]; then
-  cat "$capture" >&2
+if grep -q '[^[:space:]]' "$capture/packets"; then
+  cat "$capture/packets" >&2
   echo "$service: outbound traffic observed during the 75-second idle check" >&2
   exit 1
 fi
