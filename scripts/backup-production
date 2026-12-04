@@ -6,8 +6,53 @@ project=sunaba-prod
 backup_projects=("$project")
 deployment=/srv/compose/sunaba-prod
 stamp=$(date -u +%Y%m%dT%H%M%SZ)
+generation=$backup_root/$stamp-production
+SECONDS=0
+
+write_backup_metrics() (
+  local rc=$1 prom=/var/lib/alloy-textfile/sunaba_backup.prom
+  local success=0 size=0 free verified=0 last_success=0 tmp
+  local duration=$SECONDS
+  local inventory_dir=${work:-}
+  if ((rc == 0)); then
+    success=1
+    last_success=$(date +%s) || return 1
+  elif [[ -r $prom ]]; then
+    last_success=$(awk '$1 == "sunaba_backup_last_success_timestamp_seconds" && $2 ~ /^[0-9]+$/ { print $2; exit }' "$prom") || return 1
+    last_success=${last_success:-0}
+  fi
+  if [[ ${generation_finished:-} == 1 ]]; then
+    inventory_dir=$generation
+    size=$(du -s -B1 -- "$generation" | cut -f1) || size=NaN
+  fi
+  if [[ ${s3_verified:-} == 1 ]]; then
+    verified=$(jq -er 'length' "$inventory_dir/s3-objects.json") || verified=NaN
+  fi
+  free=$(df -B1 --output=avail "$backup_root" | awk 'NR == 2 {print $1}') || free=NaN
+  tmp=$(mktemp "$prom.XXXXXXXX") || return 1
+  trap 'rm -f -- "$tmp"' EXIT
+  {
+    printf 'sunaba_backup_success %s\nsunaba_backup_last_success_timestamp_seconds %s\n' "$success" "$last_success" &&
+      printf 'sunaba_backup_duration_seconds %s\nsunaba_backup_size_bytes %s\nsunaba_backup_s3_verified_objects %s\nsunaba_backup_free_bytes %s\n' \
+        "$duration" "$size" "$verified" "$free"
+  } > "$tmp" && chmod 0644 "$tmp" && mv -fT -- "$tmp" "$prom"
+)
+
+on_backup_exit() {
+  local rc=$?
+  if ((rc)) && [[ -n ${work:-} ]]; then
+    rm -f "$work/.s3-rclone-env" || true
+    printf 'Incomplete backup: %s\n' "$work" >&2
+  fi
+  # A concurrent invocation that did not acquire the lock must not overwrite this run's result.
+  if [[ ${backup_lock_acquired:-} == 1 ]]; then
+    write_backup_metrics "$rc" || printf 'Could not write backup metrics\n' >&2
+  fi
+  exit "$rc"
+}
+
+trap on_backup_exit EXIT
 init_backup
-trap 'rc=$?; if ((rc)); then rm -f "$work/.s3-rclone-env"; printf "Incomplete backup: %s\n" "$work" >&2; fi' EXIT
 resources
 snapshot > "$work/containers.before"
 pds=$(docker ps -q --filter "label=com.docker.compose.project=$project" --filter label=com.docker.compose.service=sunaba-prod-pds)
@@ -43,6 +88,7 @@ checkpoint
 previous=$(find "$backup_root" -maxdepth 1 -type d -name '*-production' | sort | tail -1)
 s3_backup "$work/pds-container.json" "$previous" /etc/sunaba-backup/r2-credentials.json
 finish_backup "$backup_root/$stamp-production"
+generation_finished=1
 
 # Keep one daily generation for each of the latest 14 backup dates and
 # one generation from each of the latest eight ISO weeks.

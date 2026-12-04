@@ -313,6 +313,30 @@ scripts/verify-production
 
 戻す場合は、退避先の Compose、イメージ指定と固定した旧イメージを戻し、同じ順序で `ingest` と `jetstream` を再作成する。作成したテーブルと索引データは保持する。
 
+### ingest の Tap 監視の適用と戻し方
+
+独立レビューとオーナー承認後に適用する。murasa で `df -h /` を確認してから、事前配置と同じ手順で承認済み revision の `appview-ingest` イメージをビルドし、suwako に配布する。適用前に suwako の本番ディレクトリで、稼働中の ingest のイメージ ID と現在のイメージ指定を退避する。イメージ ID は次のコマンドで取得できる。戻すときまでそのイメージを保持する。
+
+```bash
+cd /srv/compose/sunaba-prod
+docker inspect --format '{{.Image}}' "$(scripts/production-compose ps -q ingest)"
+```
+
+承認済みイメージを指定した状態で Compose を確認し、`--no-deps` で ingest だけを再作成する。Mira の timer が使う待受アドレス `127.0.0.1`、ポート `3000`、パス `/health` は不変。
+
+```bash
+scripts/production-compose config --quiet
+scripts/production-compose up -d --no-deps --wait ingest
+scripts/production-compose exec -T ingest node -e 'fetch("http://127.0.0.1:3000/health").then(async response => {
+  if (!response.ok) throw new Error("HTTP " + response.status)
+  console.log(await response.json())
+})'
+```
+
+`tapOutbox` と `tapResync` が非負の整数になっていることを確認する。Tap に接続できない場合、取得できない件数は `null` になるため、監視側では 0 件と区別して欠測として扱う。
+
+戻す場合は退避した旧イメージ ID を指定し、同じ `up -d --no-deps --wait ingest` で ingest だけを再作成する。
+
 ### 相手用 Tap からの移行
 
 独立レビューと適用指示の後、suwako で root として実行する。最初のブロックで相手用 Tap の ACK の進行を確認して停止し、停止後の DB を退避する。未取得の全履歴はここで打ち切り、既存の AppView 履歴は保持する。実行中は PDS・Web・Ozone・AppView API を稼働させたまま、メンバー ingest と Jetstream の再作成中に取り込みが短時間中断する。
