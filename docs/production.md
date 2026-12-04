@@ -497,14 +497,14 @@ scripts/verify-production --auth-read "$fixture_uri" "$backup/auth.before.json" 
 
 2. **利用の少ない時間帯に `cdn-blob` だけを別の作業窓で更新する。** staging では単独の切替・復元で未キャッシュ画像の404がそれぞれ約1.4秒・約1.1秒発生した。本番での受容を事前にオーナーから得て、各再作成前に直近5分の NGINX ログから画像の MISS 件数と毎秒の目安を記録する。
 
-   キャッシュ済みでない実在画像の変換 URL を、異なる DID・CID・プリセット・形式の組で、作業窓ごとに60件以上用意する。`$backup/cdn-to-handoff.urls`、`cdn-dataplane.urls`、`cdn-restore.urls`、`cdn-rollback-handoff.urls`、`cdn-rollback-restore.urls` に1行ずつ保存する。クエリ文字列や `jpg` と `jpeg` の違いで同じキャッシュキーを水増ししない。`switch_blob` は再作成窓に重なる観測を2件以上、完了後の HTTP 200・`X-Cache: MISS` を2件以上要求する。全 HTTP 状態と通信失敗を数え、観測が足りない場合は次の作業を保留する。
+   キャッシュ済みでない実在画像の変換 URL を、異なる DID・CID・プリセット・形式の組で、作業窓ごとに60件以上用意する。本番作業当日、開始前に5リストで重複しない約300 URL を準備する。画像1枚あたり約20組を使う場合、画像は15枚程度が目安。`$backup/cdn-to-handoff.urls`、`cdn-dataplane.urls`、`cdn-restore.urls`、`cdn-rollback-handoff.urls`、`cdn-rollback-restore.urls` に1行ずつ保存する。クエリ文字列や `jpg` と `jpeg` の違いで同じキャッシュキーを水増ししない。`switch_blob` は再作成窓に重なる観測を2件以上、完了後の HTTP 200・`X-Cache: MISS` を2件以上要求する。全 HTTP 状態と通信失敗を数え、観測が足りない場合は次の作業を保留する。
 
    ```bash
    switch_blob api-handoff to-handoff
    recheck_blob_cache to-handoff
    ```
 
-   単独切替・復元の直後に、窓内で404だった URL と未キャッシュで200だった URL を同じパスで再取得する。`recheck_blob_cache` は NGINX 直の GET と Cloudflare 経由の GET を行い、HTTP 状態、`X-Cache`、`CF-Cache-Status`、`Age`、`Cache-Control` を保存する。直後の再取得で両経路とも 200 を確認し、404 がキャッシュに残っていないことを確かめる。エラーを観測した場合は窓内の件数・時間と再取得結果を記録して、定常 dataplane の更新に進む判断を得る。再取得でも以前の404が残る場合は作業を保留する。
+   単独切替・復元の直後に、窓内で404だった URL と未キャッシュで200だった URL を同じパスで再取得する。`recheck_blob_cache` は NGINX 直の GET と Cloudflare 経由の GET を行い、HTTP 状態、`X-Cache`、`CF-Cache-Status`、`Age`、`Cache-Control` を保存する。直後の再取得で両経路とも 200 を確認し、404 がキャッシュに残っていないことを確かめる。エラーを観測した場合は窓内の件数・時間と再取得結果を記録して、定常 dataplane の更新に進む判断を得る。再取得でも以前の404が残る場合は作業を保留し、NGINX のキャッシュ世代変更とオーナーによる Cloudflare purge の [既存手順](#cloudflare-と-takedown) を参照する。
 
 3. 別の未キャッシュ画像を連続取得しながら定常 dataplane と writer を切り替える。停止直前・更新後に Tap DB の outbox 件数・最古 ID と cursor を採る。writer は元々稼働していたものだけを順に停止・再開し、各 healthy と実イメージ ID を確認する。初期化の待ち時間と、試験イベント投入後に Tap ACK・相手と inbound の cursor・labels が進むかを分けて観測する。
 
