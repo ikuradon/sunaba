@@ -72,27 +72,33 @@ case "$target" in
     checkout indigo https://github.com/bluesky-social/indigo.git "$relay_rev"
     build_tap
     ;;
-  appview|appview-ingest|appview-cdn)
+  appview|appview-api|appview-ingest|appview-cdn)
     checkout atproto https://github.com/bluesky-social/atproto.git "$app_rev"
     patch --batch -d "$context/atproto" -p1 < appview/indexing.patch
     mkdir -p "$context/appview/entrypoints"
     install -m 0644 appview/{package.json,pnpm-lock.yaml,pnpm-workspace.yaml} scripts/pack-atproto.mjs "$context/appview/"
-    install -m 0644 appview/*.mjs "$context/appview/entrypoints/"
-
-    dictionary_rev=8a65de4eda28bed1cafcbcf25b0cd46ac6f2148b
-    dictionary="$context/appview/entrypoints/jetstream-zstd.dict"
-    curl --fail --silent --show-error --location --max-time 60 \
-      "https://raw.githubusercontent.com/bluesky-social/jetstream-legacy/$dictionary_rev/pkg/models/zstd_dictionary" \
-      -o "$dictionary"
-    printf '%s  %s\n' b8d77b46933aceecbdd5275a01241efc985c970c78162b8150cf67a26522f70c "$dictionary" \
-      | sha256sum --check --status
-
-    tags=(-t "sunaba-appview:$app_rev" -t "sunaba-appview-ingest:$app_rev")
-    if [[ $target == appview-cdn ]]; then
-      tags=(-t "sunaba-appview:$app_rev-cdn")
+    install -m 0644 appview/api.mjs "$context/appview/entrypoints/"
+    appview_build=(docker build --platform linux/amd64 --build-context "atproto=$context/atproto"
+      -f images/appview.Dockerfile)
+    if [[ $target != appview-ingest ]]; then
+      api_tag="$app_rev-api"
+      if [[ $target == appview-cdn ]]; then api_tag="$api_tag-cdn"; fi
+      "${appview_build[@]}" --target api -t "sunaba-appview:$api_tag" "$context/appview"
     fi
-    docker build --platform linux/amd64 --build-context "atproto=$context/atproto" \
-      -f images/appview.Dockerfile "${tags[@]}" "$context/appview"
+    if [[ $target == appview || $target == appview-ingest ]]; then
+      mkdir "$context/appview/workers"
+      for entrypoint in appview/*.mjs; do
+        if [[ $entrypoint != appview/api.mjs ]]; then install -m 0644 "$entrypoint" "$context/appview/workers/"; fi
+      done
+      dictionary_rev=8a65de4eda28bed1cafcbcf25b0cd46ac6f2148b
+      dictionary="$context/appview/workers/jetstream-zstd.dict"
+      curl --fail --silent --show-error --location --max-time 60 \
+        "https://raw.githubusercontent.com/bluesky-social/jetstream-legacy/$dictionary_rev/pkg/models/zstd_dictionary" \
+        -o "$dictionary"
+      printf '%s  %s\n' b8d77b46933aceecbdd5275a01241efc985c970c78162b8150cf67a26522f70c "$dictionary" \
+        | sha256sum --check --status
+      "${appview_build[@]}" --target ingest -t "sunaba-appview-ingest:$app_rev-worker" "$context/appview"
+    fi
     ;;
   ozone|staging-ozone|production-ozone)
     if [[ $target == ozone ]]; then
@@ -155,5 +161,5 @@ case "$target" in
       --build-arg "EXPO_PUBLIC_DEFAULT_FEEDS_DID=did:web:feeds.$SUNABA_DOMAIN" \
       "$context/social-app"
     ;;
-  *) echo "usage: $0 [core|tap|appview|appview-cdn|appview-ingest|ozone|social-app|staging-ozone DID|staging-social-app DID|production-ozone|production-social-app]" >&2; exit 2 ;;
+  *) echo "usage: $0 [core|tap|appview|appview-api|appview-cdn|appview-ingest|ozone|social-app|staging-ozone DID|staging-social-app DID|production-ozone|production-social-app]" >&2; exit 2 ;;
 esac

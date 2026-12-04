@@ -12,8 +12,13 @@ x-cdn-route: &cdn-route
   networks: [ingress]
 
 x-appview: &appview
-  image: ${STAGING_APPVIEW_IMAGE:?load env/staging-core.env}
   pull_policy: never
+x-appview-api: &appview-api
+  <<: *appview
+  image: ${STAGING_APPVIEW_API_IMAGE:-${STAGING_APPVIEW_IMAGE:?load env/staging-core.env}}
+x-appview-ingest: &appview-ingest
+  <<: *appview
+  image: ${STAGING_APPVIEW_INGEST_IMAGE:-${STAGING_APPVIEW_IMAGE:?load env/staging-core.env}}
 x-bsky-env: &bsky-env
   DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD:?run scripts/init-staging}@postgres/appview
   BSKY_PORT: "3000"
@@ -220,7 +225,7 @@ services:
       test: [CMD, node, -e, "fetch('http://127.0.0.1:3000/_health').then(r=>{if(!r.ok)process.exitCode=1})"]
   dataplane:
     mem_limit: 1g
-    <<: *appview
+    <<: *appview-ingest
     command: [node, dataplane.mjs]
     depends_on:
       bsync: {condition: service_healthy}
@@ -246,7 +251,7 @@ services:
       traefik.http.routers.sunaba-staging-cdn.service: "sunaba-staging-api"
       traefik.http.routers.sunaba-staging-cdn.tls.certresolver: "resolver"
     mem_limit: 1g
-    <<: *appview
+    <<: *appview-api
     command: [node, api.mjs]
     depends_on:
       dataplane: {condition: service_healthy}
@@ -275,8 +280,8 @@ services:
     profiles: [cdn-api]
     restart: unless-stopped
     mem_limit: 1g
-    <<: *appview
-    image: ${CDN_APPVIEW_IMAGE:-${STAGING_APPVIEW_IMAGE}}
+    <<: *appview-api
+    image: ${CDN_APPVIEW_IMAGE:-${STAGING_APPVIEW_API_IMAGE:-${STAGING_APPVIEW_IMAGE:?load env/staging-core.env}}}
     command: [node, api.mjs]
     depends_on:
       dataplane: {condition: service_healthy}
@@ -324,7 +329,7 @@ services:
       traefik.http.routers.sunaba-staging-api-cdn.tls: "true"
   ingest:
     mem_limit: 512m
-    <<: *appview
+    <<: *appview-ingest
     command: [node, ingest.mjs]
     depends_on:
       dataplane: {condition: service_healthy}
@@ -345,7 +350,7 @@ services:
       test: [CMD, node, -e, "fetch('http://127.0.0.1:3000/health').then(r=>{if(!r.ok)process.exitCode=1})"]
   jetstream:
     mem_limit: 256m
-    <<: *appview
+    <<: *appview-ingest
     command: [node, jetstream.mjs]
     restart: on-failure
     depends_on:
@@ -393,7 +398,7 @@ services:
     healthcheck: *node-health
   labels:
     mem_limit: 512m
-    <<: *appview
+    <<: *appview-ingest
     profiles: [moderation]
     command: [node, labels.mjs]
     depends_on:
@@ -475,7 +480,7 @@ services:
       retries: 20
   ops:
     mem_limit: 768m
-    <<: *appview
+    <<: *appview-ingest
     profiles: [ops]
     command: [sleep, infinity]
     volumes:

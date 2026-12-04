@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 environment=${SUNABA_IMAGE_ENV:-staging}
+app_rev=675396f349891c9a153a0046d35c86ec7032bc82
 case "$environment" in
   staging) prefix=sunaba-staging ;;
   production) prefix=sunaba-prod ;;
@@ -18,7 +19,8 @@ groups() {
         'RELAY sunaba-relay:c6fa5eee6ba5edfd8f07f6e99ae9b27f39071a65' \
         'TAP sunaba-tap:c6fa5eee6ba5edfd8f07f6e99ae9b27f39071a65' \
         'BSYNC ghcr.io/bluesky-social/atproto@sha256:c933736218860344154e7bded82e48efdd4782ec8188f27cf8ec3070f7ff4b18' \
-        'APPVIEW sunaba-appview-ingest:675396f349891c9a153a0046d35c86ec7032bc82' \
+        "APPVIEW_API sunaba-appview:${app_rev}-api" \
+        "APPVIEW_INGEST sunaba-appview-ingest:${app_rev}-worker" \
         'OZONE ghcr.io/bluesky-social/atproto@sha256:c03ed61597ac171a98832a9fc24a96728d48fcb310eab6fc74ac6b333863556d'
       ;;
     ui)

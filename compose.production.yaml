@@ -12,8 +12,13 @@ x-cdn-route: &cdn-route
   networks: [ingress]
 
 x-appview: &appview
-  image: ${PRODUCTION_APPVIEW_IMAGE:?load env/production-core.env}
   pull_policy: never
+x-appview-api: &appview-api
+  <<: *appview
+  image: ${PRODUCTION_APPVIEW_API_IMAGE:-${PRODUCTION_APPVIEW_IMAGE:?load env/production-core.env}}
+x-appview-ingest: &appview-ingest
+  <<: *appview
+  image: ${PRODUCTION_APPVIEW_INGEST_IMAGE:-${PRODUCTION_APPVIEW_IMAGE:?load env/production-core.env}}
 x-bsky-env: &bsky-env
   DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD:?run scripts/init-production}@postgres/appview
   BSKY_PORT: "3000"
@@ -206,7 +211,7 @@ services:
   dataplane:
     restart: unless-stopped
     mem_limit: 1g
-    <<: *appview
+    <<: *appview-ingest
     command: [node, dataplane.mjs]
     depends_on:
       bsync: {condition: service_healthy}
@@ -238,7 +243,7 @@ services:
       traefik.http.routers.sunaba-prod-cdn.tls.domains[0].main: "sunaba.network"
       traefik.http.routers.sunaba-prod-cdn.tls.domains[0].sans: "*.sunaba.network"
     mem_limit: 1g
-    <<: *appview
+    <<: *appview-api
     command: [node, api.mjs]
     depends_on:
       dataplane: {condition: service_healthy}
@@ -267,8 +272,8 @@ services:
     profiles: [cdn-api]
     restart: unless-stopped
     mem_limit: 1g
-    <<: *appview
-    image: ${CDN_APPVIEW_IMAGE:-${PRODUCTION_APPVIEW_IMAGE}}
+    <<: *appview-api
+    image: ${CDN_APPVIEW_IMAGE:-${PRODUCTION_APPVIEW_API_IMAGE:-${PRODUCTION_APPVIEW_IMAGE:?load env/production-core.env}}}
     command: [node, api.mjs]
     depends_on:
       dataplane: {condition: service_healthy}
@@ -317,7 +322,7 @@ services:
   ingest:
     restart: unless-stopped
     mem_limit: 512m
-    <<: *appview
+    <<: *appview-ingest
     command: [node, ingest.mjs]
     depends_on:
       dataplane: {condition: service_healthy}
@@ -338,7 +343,7 @@ services:
   jetstream:
     restart: unless-stopped
     mem_limit: 512m
-    <<: *appview
+    <<: *appview-ingest
     command: [node, jetstream.mjs]
     depends_on:
       ingest: {condition: service_healthy}
@@ -354,7 +359,7 @@ services:
     profiles: [inbound-notifications]
     restart: unless-stopped
     mem_limit: 384m
-    <<: *appview
+    <<: *appview-ingest
     command: [node, jetstream.mjs, inbound]
     depends_on:
       ingest: {condition: service_healthy}
@@ -426,7 +431,7 @@ services:
   labels:
     restart: unless-stopped
     mem_limit: 512m
-    <<: *appview
+    <<: *appview-ingest
     command: [node, labels.mjs]
     depends_on:
       sunaba-prod-ozone: {condition: service_healthy}
@@ -509,7 +514,7 @@ services:
       retries: 20
   ops:
     mem_limit: 768m
-    <<: *appview
+    <<: *appview-ingest
     profiles: [ops]
     command: [sleep, infinity]
     environment:

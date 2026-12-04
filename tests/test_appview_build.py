@@ -72,7 +72,7 @@ class AppViewBuildTest(unittest.TestCase):
         script = (ROOT / "scripts/build-images").read_text()
         self.assertRegex(script, r"(?m)^app_rev=[a-f0-9]{40}$")
         self.assertIn('git -C "$cache/$name" archive "$sha" | tar -x -C "$context/$name"', script)
-        appview = script.split("  appview|appview-ingest|appview-cdn)", 1)[1].split(";;", 1)[0]
+        appview = script.split("  appview|appview-api|appview-ingest|appview-cdn)", 1)[1].split(";;", 1)[0]
         steps = (
             'checkout atproto https://github.com/bluesky-social/atproto.git "$app_rev"',
             'patch --batch -d "$context/atproto" -p1 < appview/indexing.patch',
