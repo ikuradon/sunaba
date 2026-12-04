@@ -6,10 +6,10 @@
 
 切替前に T11 の保全セットのチェックサムと復元結果を確認する。**S3 の復旧、完全なコピーと CID 照合、DNS `relay.sunaba.network`、独立レビュー、staging での A5 検証が通るまで切り替えない。** 利用可能メモリが 40 GiB 未満、OOM、同居ルーターや既存証明書の変化、Ozone の移行失敗、予期しない DID 文書変更を検知した場合は停止する。CDN とフォロー外通知を含む全プロファイルの上限は 16,816 MiB（約 16.42 GiB）。CDN と ops を止めたフォロー外通知込みの常駐上限は 13,184 MiB（12.875 GiB）。事前配置時は staging を停止する。
 
-murasa で以下を実行する。両 UI は各ビルドに約 8 GiB を見込み、順番にビルドする。
+murasa で以下を実行する。両 UI は各ビルドに約 8 GiB を見込み、順番にビルドする。既存本番の AppView イメージだけを更新するときは、[AppView 共通イメージの更新と切り戻し](#appview-共通イメージの更新と切り戻しt29-第3回)の手順を使う。
 
 ```bash
-# 固定された relay・Tap・AppView のベースが無ければ先に scripts/build-images core
+# 固定された relay・Tap のイメージが無ければ先に scripts/build-images core
 # Tap だけを更新する場合は scripts/build-images tap
 scripts/build-images appview-ingest
 scripts/build-images production-ozone
@@ -209,6 +209,170 @@ printf '%s' "$layers" | sha256sum
 
 切り戻す場合は退避した `PRODUCTION_SOCIAL_APP_IMAGE` と `# SOCIAL_APP_ROOTFS_SHA256` の2行を復元し、`scripts/production-compose up -d --wait --no-deps sunaba-prod-social-app` で旧イメージを起動する。Compose の4変数は旧イメージでも同じ意味になるため保持してよい。旧 ID と RootFS ハッシュを切替前の記録に照合し、`scripts/verify-social-web production running` を実行する。Compose も4変数が入る前の版に戻す場合、新版の `verify-production` は設定検査で失敗するため、退避した旧版の検査スクリプトを使う。`scripts/production-images verify ui` は `scripts/staging-images` の新 fork SHA を参照するので、切り戻し時は旧タグの RootFS を記録と直接照合する。固定 SHA を使った全 UI 検査を再開する際は、稼働中のイメージに対応するイメージ検査スクリプトと UI マニフェストを同じ revision で揃える。
 
+## AppView 共通イメージの更新と切り戻し（T29 第3回）
+
+独立レビューと適用指示の後に実行する。第3回は AppView の組み立て方の変更で、DB スキーマは旧版と同じ。稼働中の Compose、公開設定、DNS、Traefik とボリュームを引き継ぐ。writer と API の再作成は各サービス1回ずつ行う。
+
+第3回の出荷元は、staging で検証済みで murasa に保持している `sunaba-staging/appview:t29r3-8d15ac5`。この成果物をタグ付けして転送し、事前配置や他の更新手順にある AppView の再ビルドは行わない。pnpm の `.modules.yaml` の `prunedAt` などで、同じ入力でも順序付き RootFS のハッシュは変わる。出荷元が消失した場合や照合に失敗した場合は切替を保留し、別成果物の tarball SHA-512・最終ファイルシステムと staging を再検証して承認値を確定する。
+
+両ホストの作業シェルで次の値を設定する。
+
+```bash
+T29_APPVIEW_SOURCE=sunaba-staging/appview:t29r3-8d15ac5
+T29_APPVIEW_SOURCE_ID=sha256:cda4ee186fb101222098b61f1591451b36bdc7dadd786c4ef2b6d36c40b82e16
+T29_APPVIEW_ROOTFS_SHA256=4c38ad66a83fabfb515c96c55dd22cdf2d5e9df5d6c8def78cad052f03a061b8
+T29_APPVIEW_TAG=sunaba-prod/appview:t29r3-$T29_APPVIEW_ROOTFS_SHA256
+```
+
+### 旧イメージの保全と候補の配布
+
+`scripts/production-images prepare core` は `sunaba-prod/appview:675396f3…` を新しいイメージに付け替える。レビュー時、murasa で旧 ID `f9e870aa82d3` を指すタグはこれ1つだった。suwako でも同名タグの load は付け替えになる。どちらのホストでも prepare や load の前に、旧 ID から `sunaba-rollback/appview:pre-t29r3-<ID先頭12桁>` を作り、タグが旧 ID を指すことを照合する。この更新では `prepare core` を使わず、承認済み AppView だけを新しいタグで転送する。
+
+1. **suwako** の本番ディレクトリで、現在の `compose.production.yaml`、`env/production.env`、`env/production-core.env` を権限ごと退避する。定期・手動の ops が動作中なら完了を待つ。下の例は Bash の同じセッションで実行し、失敗時は次の工程を止める。
+2. 各サービスの旧コンテナ ID、実際のイメージ ID、その退避タグ、新イメージ ID、開始時の稼働状態を表にする。`ops` などコンテナが無い場合は実効 Compose のイメージを `docker image inspect` で解決する。サービスから参照されていない旧標準タグも、存在する場合は旧 ID と退避タグを別に記録する。レビューで見つけたローカルの候補タグから本番の ID を推測しない。API 2系統や writer 間で元の ID が異なる場合は、切り戻しでもその違いを保つ。
+
+```bash
+set -euo pipefail
+umask 077
+cd /srv/compose/sunaba-prod
+backup=$(mktemp -d /srv/backup/sunaba/t29r3.XXXXXXXX)
+cp -a --parents compose.production.yaml env/production.env env/production-core.env "$backup/"
+compose=(scripts/production-compose --profile inbound-notifications --profile cdn-api --profile cdn-routes --profile ops)
+services=(ingest jetstream jetstream-inbound labels dataplane sunaba-prod-api api-cdn ops)
+# murasa で承認済みイメージに付けた配布タグを指定する。
+: "${T29_APPVIEW_TAG:?}"
+configured=$("${compose[@]}" config --format json | jq -ce '.services | map_values(.image)')
+pin_old_appview() {
+  local id=$1 tag existing
+  [[ $id =~ ^sha256:[a-f0-9]{64}$ ]] || return 1
+  tag="sunaba-rollback/appview:pre-t29r3-${id:7:12}"
+  if existing=$(docker image inspect --format '{{.Id}}' "$tag" 2>/dev/null); then
+    [[ $existing == "$id" ]] || return 1
+  else
+    docker image tag "$id" "$tag" || return 1
+  fi
+  [[ $(docker image inspect --format '{{.Id}}' "$tag") == "$id" ]] || return 1
+  printf '%s\n' "$tag"
+}
+canonical="sunaba-prod/appview:$(sed -n 's/^app_rev=//p' scripts/build-images)"
+if old_standard=$(docker image inspect --format '{{.Id}}' "$canonical" 2>/dev/null); then
+  retained=$(pin_old_appview "$old_standard")
+  printf '%s\t%s\t%s\n' "$canonical" "$old_standard" "$retained" > "$backup/standard-image.tsv"
+fi
+printf 'service\told_container\told_image_id\trollback_tag\twas_running\tnew_tag\tnew_image_id\n' > "$backup/images.tsv"
+printf 'services:\n' > "$backup/rollback-images.yaml"
+for service in "${services[@]}"; do
+  cid=$("${compose[@]}" ps --all --quiet "$service")
+  running=false
+  if [[ -n $cid ]]; then
+    [[ $cid =~ ^[a-f0-9]+$ ]]
+    old_id=$(docker inspect --format '{{.Image}}' "$cid")
+    running=$(docker inspect --format '{{.State.Running}}' "$cid")
+  else
+    old_ref=$(jq -er --arg service "$service" '.[$service]' <<<"$configured")
+    old_id=$(docker image inspect --format '{{.Id}}' "$old_ref")
+  fi
+  rollback_tag=$(pin_old_appview "$old_id")
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$service" "${cid:--}" "$old_id" "$rollback_tag" "$running" "$T29_APPVIEW_TAG" pending >> "$backup/images.tsv"
+  printf '  %s:\n    image: %s\n' "$service" "$rollback_tag" >> "$backup/rollback-images.yaml"
+done
+"${compose[@]}" ps --quiet api-cdn-route > "$backup/api-cdn-route.before"
+(cd "$backup" && sha256sum images.tsv rollback-images.yaml compose.production.yaml env/{production,production-core}.env > SHA256SUMS)
+printf '%s\n' "$backup"
+```
+
+3. **murasa** で `df -h /` を確認し、現行の `sunaba-prod/appview:675396f3…` と表の旧 ID のうち murasa にあるものを、同じ命名規則で ID から退避する。本番監視が通常の進捗に戻るまで、suwako の退避タグと復帰表を保持し、未使用イメージの prune を避ける。
+4. murasa で staging 検証済みタグの完全 ID と linux/amd64 の ordered RootFS を照合する。両方が一致したら、その ID から本番配布タグを付けて転送する。既に配布タグがある場合は同じ ID であることを確認する。
+
+```bash
+set -euo pipefail
+[[ $(docker image inspect --format '{{.Id}}' "$T29_APPVIEW_SOURCE") == "$T29_APPVIEW_SOURCE_ID" ]]
+layers=$(docker image inspect --platform linux/amd64 --format '{{json .RootFS.Layers}}' "$T29_APPVIEW_SOURCE")
+checksum=$(printf '%s' "$layers" | sha256sum)
+[[ ${checksum%% *} == "$T29_APPVIEW_ROOTFS_SHA256" ]]
+if existing=$(docker image inspect --format '{{.Id}}' "$T29_APPVIEW_TAG" 2>/dev/null); then
+  [[ $existing == "$T29_APPVIEW_SOURCE_ID" ]]
+else
+  docker image tag "$T29_APPVIEW_SOURCE_ID" "$T29_APPVIEW_TAG"
+fi
+[[ $(docker image inspect --format '{{.Id}}' "$T29_APPVIEW_TAG") == "$T29_APPVIEW_SOURCE_ID" ]]
+docker image save --platform linux/amd64 "$T29_APPVIEW_TAG" | ssh root@suwako docker image load
+```
+
+suwako で受信したイメージの ordered RootFS を同じ承認値と照合してから、そのホストでの完全 ID を記録する。Docker のイメージストアと保存形式により ID の表現が異なるため、転送の同一性は RootFS で、サービスの実イメージは suwako の ID で照合する。
+
+```bash
+layers=$(docker image inspect --platform linux/amd64 --format '{{json .RootFS.Layers}}' "$T29_APPVIEW_TAG")
+checksum=$(printf '%s' "$layers" | sha256sum)
+[[ ${checksum%% *} == "$T29_APPVIEW_ROOTFS_SHA256" ]]
+T29_APPVIEW_ID=$(docker image inspect --format '{{.Id}}' "$T29_APPVIEW_TAG")
+awk -F '\t' -v OFS='\t' -v id="$T29_APPVIEW_ID" 'NR > 1 { $7 = id } 1' \
+  "$backup/images.tsv" > "$backup/images.verified.tsv"
+mv "$backup/images.verified.tsv" "$backup/images.tsv"
+(cd "$backup" && sha256sum images.tsv rollback-images.yaml compose.production.yaml env/{production,production-core}.env > SHA256SUMS)
+```
+
+### writer と API の再作成
+
+suwako で既存の公開設定を保って `PRODUCTION_APPVIEW_IMAGE` と `CDN_APPVIEW_IMAGE` の両方を `T29_APPVIEW_TAG` に設定する。最初はシェルから export し、検査が通ってから env ファイルに保存する。開始時に停止していたプロファイルは停止状態を保つ。各サービスの確認を終えてから次に進む。`ops` は常駐させず、実効イメージと `run --rm -T --no-deps ops node --check verify.mjs` の終了0を確認する。稼働中の常駐 ops がある場合は、その作業を終えてから個別に再作成する。
+
+```bash
+export PRODUCTION_APPVIEW_IMAGE="$T29_APPVIEW_TAG" CDN_APPVIEW_IMAGE="$T29_APPVIEW_TAG"
+[[ $(docker image inspect --format '{{.Id}}' "$T29_APPVIEW_TAG") == "$T29_APPVIEW_ID" ]]
+"${compose[@]}" config --quiet
+restart_appview_service() {
+  local service=$1 expected=$2 cid
+  "${compose[@]}" stop -t 60 "$service"
+  test -z "$("${compose[@]}" ps --quiet "$service")"
+  "${compose[@]}" up -d --no-deps --wait --wait-timeout 120 "$service"
+  cid=$("${compose[@]}" ps --quiet "$service")
+  [[ $cid =~ ^[a-f0-9]+$ ]]
+  [[ $(docker inspect --format '{{.Image}}' "$cid") == "$expected" ]]
+  printf '%s\t%s\t%s\n' "$service" "$cid" "$expected"
+}
+appview_progress() {
+  "${compose[@]}" exec -T postgres psql -XqAt -v ON_ERROR_STOP=1 -U postgres -d tap \
+    -c 'SELECT count(*), coalesce(min(id), 0) FROM outbox_buffers' </dev/null
+  "${compose[@]}" exec -T postgres psql -XqAt -v ON_ERROR_STOP=1 -U postgres -d appview \
+    -c 'SELECT stream, time_us FROM sunaba_jetstream_cursor ORDER BY stream' \
+    -c 'SELECT issuer, seq FROM sunaba_label_cursor ORDER BY issuer' </dev/null
+}
+appview_health() {
+  "${compose[@]}" exec -T "$1" node -e '
+    fetch("http://127.0.0.1:3000/health").then(async response => {
+      console.log(await response.text())
+      if (!response.ok) process.exitCode = 1
+    })'
+}
+```
+
+- **順序**は `ingest → jetstream → jetstream-inbound → labels → dataplane → sunaba-prod-api → api-cdn`。`restart_appview_service <service> "$T29_APPVIEW_ID"` を1サービスずつ実行し、出力を表に追記する。対象を省略した `up` は使わない。各 writer の停止直前と healthy 後に `appview_progress` と `appview_health <service>` を保存する。
+- **Tap ACK** は `ingest /health` の `tapOutbox` と `tapResync` が非負の整数であることを確認する。Tap の ACK 済み outbox 削除間隔をまたいで再取得し、保留がある場合は outbox 件数の減少、または最古 ID の前進を確認する。空の場合は、次の通常イベントが取り込まれて outbox が滞留しないことを確認する。
+- **cursor** は、相手用 `counterparts` と `inbound` の `time_us`、ラベル発行元ごとの `seq` が停止前を下回らず、新しい対象イベントがあれば前進したことを確認する。アイドル時は値が同じでもよい。対応する `/health`、購読の接続、対象イベントの索引またはラベル反映を合わせて見る。滞留、後退、切断の繰り返し、再起動・OOM、公開 5xx が続く場合は次のサービスを止めず、切り戻しへ進む。
+- **公開経路**は旧 `api-cdn` 経由を保ったまま `sunaba-prod-api` を検査する。 `api-cdn-route` がもともと稼働していた場合は、旧側の API が healthy になってからそのルーターだけを `stop` し、公開 XRPC が代替側で応答することを確認する。`api-cdn` を再作成した後、内部で既知の投稿を読み、`up -d --no-deps --wait api-cdn-route` で元の公開経路を復元する。公開 XRPC、CDN の画像と API 側の互換 URL、`scripts/verify-production` を確認する。
+- 確認後、`env/production-core.env` の `PRODUCTION_APPVIEW_IMAGE` と `# APPVIEW_ROOTFS_SHA256`、`env/production.env` の `CDN_APPVIEW_IMAGE` に候補を保存する。これら以外の行とファイルの権限を保持する。シェルの両変数を unset してから Compose の実効イメージと表の新 ID を再照合する。この状態で `scripts/production-images verify core env/production-core.env` を実行すると、core の既定タグと異なる AppView のタグ行と、ハッシュが異なる場合はその行で差分が出る。稼働中の AppView は上記の RootFS と ID で直接照合し、他の行の差分は調査する。
+
+次回の全体配布で `prepare core` を使うときは、生成したマニフェストを稼働用 `env/production-core.env` と別の配布ファイルに出し、ロード後の `verify core` にはその配布ファイルを渡す。全体配布で AppView も更新する場合は、同じ配布ファイルの検証済み AppView タグとハッシュを切替時に反映し、`CDN_APPVIEW_IMAGE` も同じタグに揃える。AppView を継続使用する場合は、稼働用の固有タグとハッシュを保持する。
+
+### 切り戻し
+
+`backup` に切替前の退避ディレクトリを指定し、`sha256sum -c SHA256SUMS` と `images.tsv` の全旧 ID・退避タグを照合する。切替用の2変数を unset し、退避した Compose と env を同じ位置へ権限ごと戻す。共通の env だけではサービスごとの旧 ID の違いを復元できないため、`rollback-images.yaml` を重ねて復帰する。
+
+```bash
+(cd "$backup" && sha256sum -c SHA256SUMS)
+while IFS=$'\t' read -r service old_container old_id rollback_tag was_running new_tag new_id; do
+  [[ $(docker image inspect --format '{{.Id}}' "$rollback_tag") == "$old_id" ]]
+done < <(tail -n +2 "$backup/images.tsv")
+unset PRODUCTION_APPVIEW_IMAGE CDN_APPVIEW_IMAGE
+cp -a "$backup/compose.production.yaml" compose.production.yaml
+cp -a "$backup/env/production.env" "$backup/env/production-core.env" env/
+compose=(scripts/production-compose -f "$backup/rollback-images.yaml"
+  --profile inbound-notifications --profile cdn-api --profile cdn-routes --profile ops)
+"${compose[@]}" config --quiet
+```
+
+上と同じ順で、元々稼働中で切り替えたサービスに `restart_appview_service <service> <表の旧ID>` を実行する。元の API ルート状態に戻し、各 writer の ACK と cursor が再び進むこと、公開 API・画像、`verify-production` を確認する。既存 DB のカーソルを初期化したりデータを復元したりせず、それぞれの最新の保存位置から再開する。旧 ID の個別指定を保持するため、復帰後に対象サービスや `ops` を再作成するときも `-f "$backup/rollback-images.yaml"` を指定する。
+
 ## 取り込み範囲と relay の管理
 
 登録先の根拠は内部 relay の `/admin/pds/list`。固定 Indigo の relay は登録時に既存の repo を列挙しないため、有効な登録 PDS にだけ HTTPS の `com.atproto.sync.listRepos` をページングして読み、DID 文書の HTTPS PDS endpoint とホストを照合する。非 active または blocked のホストは外す。既定 600 秒ごとに更新し、relay の `#account` と `#identity` は個々の DID を直ちに照合する。移動や削除が確定すればメンバーから外す。一覧取得の失敗、空になった一覧、既知の前回件数の半数未満しか返さない一覧では、前回の集合を維持して警告する。明示的な ban や、DID 文書で確認できた移行は反映する。
@@ -260,7 +424,7 @@ scripts/production-compose exec -T jetstream unlink /tmp/sunaba-reference-paused
 
 `jetstream-inbound` を有効にすると、公式 Jetstream を DID で絞らず、post・like・repost・follow のコミットと台帳にある作者の account/identity を読みます。AppView に索引する書き込みは、現時点の sunaba メンバー宛てに限定します。投稿は返信の親・ルート、引用、メンション、いいねは元投稿と `via` の宛先を確認します。追跡中の相手からのいいね・フォローもこのサービスで扱います。相手の post/repost は既存の Jetstream と URI・CID・リビジョンで重複排除します。これらの通知を理由に相手を追跡に加える処理はありません。
 
-独立レビューと staging 試験が通った revision の `scripts/build-images appview-ingest` を murasa で実行し、配布前後で RootFS を照合します。既存の AppView ベースを使います。旧イメージ ID と Compose・env を保全し、取り込みワーカーに新イメージを指定します。以下の順序で `ingest` のテーブル作成と healthy を確認し、`jetstream`、ops 用イメージの確認、新しい inbound の順に進めます。
+独立レビューと staging 試験が通った revision の `scripts/build-images appview-ingest` を murasa で実行し、配布前後で RootFS を照合します。AppView の固定ソースと Sunaba の frozen lock から共通イメージを作ります。旧イメージ ID と Compose・env を保全し、取り込みワーカーに新イメージを指定します。以下の順序で `ingest` のテーブル作成と healthy を確認し、`jetstream`、ops 用イメージの確認、新しい inbound の順に進めます。
 
 ```bash
 scripts/production-compose --profile inbound-notifications config --quiet
@@ -643,7 +807,7 @@ MinIO のバケットは切替後も保持する。削除時期はオーナー�
 2. `env/production.env` に `CDN_TRUSTED_PROXY=traefik` を設定します。NGINX の起動時に `traefik_network` 上の Traefik の DNS 別名を解決します。未設定、別名の誤記、DNS 解決失敗では起動を停止します。Traefik が未信頼の外部 `X-Forwarded-For` を破棄する設定を確認します。`scripts/production-compose --profile cdn --profile cdn-api --profile cdn-routes config --quiet` と `scripts/production-compose up -d --wait cdn-blob imgproxy cdn` を実行し、`scripts/production-compose exec -T cdn wget -S -O /dev/null http://127.0.0.1:8080/img/feed_thumbnail/plain/<did>/<cid>` で既知画像の 200 を確認します。Cloudflare の切替対象キャッシュはこの時点で bypass にしておきます。
 3. `scripts/production-compose up -d cdn-route` で CDN ルーターを有効にします。公開 HTTPS で画像の内容・ヘッダと MISS→HIT を確認します。次に `scripts/production-compose up -d cdn-compat-route` を実行し、旧 `api.sunaba.network/img/` が新 CDN に届くことを確認します。両ルーターは Traefik の既存 backend を参照するため、NGINX はそのまま稼働します。ここまで API 本体は旧レプリカが担当します。
 4. `scripts/production-compose up -d --wait --no-deps api-cdn` で新 API レプリカを立ち上げます。公開 URL、サービス DID、署名鍵、dataplane、bsync は旧 API と共通です。新 API には `BSKY_CDN_URL=https://cdn.sunaba.network/img` を設定済みです。内部から `/xrpc/_health` と既知の投稿応答を確認してから、`scripts/production-compose up -d api-cdn-route` で新 API の優先度の高いルーターを有効にします。公開 XRPC と social-app の表示・保存・OG・favicon を確認します。
-5. `scripts/build-images appview` の標準ビルドをパッチなしで作成します。`appview-cdn` は同じ内容に別タグを付ける配布用ターゲットです。murasa と suwako で `docker image inspect --platform linux/amd64 --format '{{json .RootFS.Layers}}' <tag>` の順序付きレイヤーを照合します。`api-cdn-route` を止めて旧 API が応答することを確認してから、`CDN_APPVIEW_IMAGE` に配布タグを指定し `api-cdn` だけを再作成します。内部確認後にルーターを戻します。画像のサムネイル・保存の契約は `tests/test_cdn.py` で検証します。
+5. `scripts/build-images appview` の標準ビルドで作成します。現行の `indexing.patch` は取り込み用の変更です。`appview-cdn` は同じ内容に別タグを付ける配布用ターゲットです。murasa と suwako で `docker image inspect --platform linux/amd64 --format '{{json .RootFS.Layers}}' <tag>` の順序付きレイヤーを照合します。`api-cdn-route` を止めて旧 API が応答することを確認してから、`CDN_APPVIEW_IMAGE` に配布タグを指定し `api-cdn` だけを再作成します。内部確認後にルーターを戻します。画像のサムネイル・保存の契約は `tests/test_cdn.py` で検証します。
 
 旧 API の稼働中は、`scripts/production-compose --profile cdn-routes stop api-cdn-route` で API 本体を旧レプリカへ戻せます。画像にも問題がある場合は、続けて `cdn-compat-route cdn-route` を停止します。旧画像実装の形式と `download` の動作は異なるため、公開済みの URL を完全に維持する切戻しでは、直前の CDN 設定とイメージを復元します。表現を変更した後は下記の purge を行います。
 

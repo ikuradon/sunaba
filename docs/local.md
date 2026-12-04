@@ -59,6 +59,36 @@ test -z "$(docker volume ls -q --filter "label=com.docker.compose.project=$COMPO
 
    隔離内ブラウザから `https://app.sunaba.test`、Ozone UI の `https://mod.oauth-local.sunaba.network` を開きます。Ozone API と PLC に記録するサービス URL は `https://mod.sunaba.test` です。隔離内のブラウザの信頼ストアには `certs/ca.pem` を追加してください。Ozone の管理ユーザーは `moderator.pds.sunaba.test`、パスワードは `env/local.env` の `OZONE_ACCOUNT_PASSWORD` です。ホストブラウザへの公開用プロファイルは未提供です。
 
+## AppView の依存とビルド
+
+`scripts/build-images appview` は `sunaba-appview` と `sunaba-appview-ingest` の既存タグに同じイメージを付けます。`appview-ingest` は同じビルド手順で、`appview-cdn` は同一内容に CDN 用タグを付けます。
+
+`images/appview.Dockerfile` は、固定 atproto ソースの `indexing.patch` 適用後に、上流の frozen lock とコード生成手順で runtime 用パッケージを作ります。Sunaba の private package は `appview/pnpm-lock.yaml` を frozen でインストールし、`@atproto/bsky` を含むローカル tarball の SHA-512 と registry 依存のバージョンを固定します。固定ソースやパッチを更新するときは、対象版を `scripts/build-images`、`appview/package.json`、`appview/pnpm-workspace.yaml` に揃えます。ビルドキャッシュ内の atproto リポジトリに固定 SHA がある状態で、リポジトリのルートから実行します。
+
+```bash
+set -euo pipefail
+work=$(mktemp -d)
+atproto=${SUNABA_BUILD_CACHE:-$HOME/.cache/sunaba-build}/atproto
+revision=$(sed -n 's/^app_rev=//p' scripts/build-images)
+node_image=$(sed -n 's/^FROM \(node@sha256:[a-f0-9]*\) AS node$/\1/p' images/appview.Dockerfile)
+mkdir "$work/upstream" "$work/package"
+git -C "$atproto" archive "$revision" | tar -xf - -C "$work/upstream"
+patch --batch -d "$work/upstream" -p1 < appview/indexing.patch
+cp appview/{package.json,pnpm-lock.yaml,pnpm-workspace.yaml} scripts/pack-atproto.mjs "$work/package/"
+docker build --platform linux/amd64 --build-context "atproto=$work/upstream" \
+  --target atproto-packages --output "type=local,dest=$work/package/vendor" \
+  -f images/appview.Dockerfile "$work/package"
+docker run --rm --platform linux/amd64 \
+  -e COREPACK_HOME=/tmp/corepack -e XDG_CACHE_HOME=/tmp/cache \
+  -v "$work/package:/work" -w /work "$node_image" \
+  corepack pnpm install --lockfile-only --no-frozen-lockfile
+diff -u -B appview/pnpm-lock.yaml "$work/package/pnpm-lock.yaml"
+```
+
+`diff -B` は pnpm が追加する空行だけの差を無視します。内容差があれば終了1になるので、固定ソースから生成した tarball の integrity と、変更を承認した依存だけが更新されていることを確かめます。同じ版の tarball を再生成した場合も、lock の `file:vendor/` の SHA-512 と実物を照合します。依存 manifest が同じでローカル tarball の integrity だけが古い場合は、そのファイルの SHA-512（Base64）を `openssl dgst -sha512 -binary <tarball> | openssl base64 -A` で再計算し、該当するローカル解決の `integrity` だけを更新します。依存 manifest が変わった場合は解決結果も照合します。
+
+lock を `appview/pnpm-lock.yaml` に反映し、`python3 -m unittest discover -s tests -p test_appview_build.py` と通常の frozen ビルドで確認します。 `ERR_PNPM_IGNORED_BUILDS` が出た場合は、対象パッケージと版の install script をレビューして `allowBuilds` に個別の可否を記録します。tarball と作業用の `vendor/` は一時ディレクトリに置きます。作業後の削除には、コンテナが書いたファイルの所有者に応じて root 権限が必要な場合があります。
+
 ## 検証とログ
 
 ```bash

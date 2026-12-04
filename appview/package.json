@@ -2,21 +2,21 @@
   "name": "sunaba-appview",
   "private": true,
   "type": "module",
-  "files": [
-    "api.ts"
-  ],
+  "packageManager": "pnpm@12.16.1+sha512.091d1dee7927575661b25dab3c2ae31cafc1c54d6b71ed6a6600cf0c1cb10434a447eae14015f1b23e2e6bedeed79df94a932e2164d2832280dce3fb32f656d1",
   "dependencies": {
-    "@atproto-labs/fetch-node": "workspace:^",
-    "@atproto/bsky": "workspace:^",
-    "@atproto/crypto": "workspace:^",
-    "@atproto/identity": "workspace:^",
-    "@atproto/syntax": "workspace:^",
-    "@atproto/tap": "workspace:^",
-    "@atproto/lex-data": "workspace:^",
-    "@atproto/lex-json": "workspace:^",
-    "@atproto/lex-cbor": "workspace:^",
-    "@atproto/repo": "workspace:^",
-    "@atproto/ws-client": "workspace:^",
-    "@atproto/lex-schema": "workspace:^"
+    "@atproto-labs/fetch-node": "0.5.0",
+    "@atproto/bsky": "0.5.27",
+    "@atproto/crypto": "0.5.9",
+    "@atproto/identity": "0.5.28",
+    "@atproto/lex-cbor": "0.1.11",
+    "@atproto/lex-data": "0.1.11",
+    "@atproto/lex-json": "0.1.11",
+    "@atproto/lex-schema": "0.4.0",
+    "@atproto/repo": "0.12.0",
+    "@atproto/syntax": "0.8.0",
+    "@atproto/tap": "0.4.27",
+    "@atproto/ws-client": "0.2.4",
+    "kysely": "0.29.2",
+    "ws": "8.21.1"
   }
 }

@@ -71,7 +71,7 @@ TXT 不一致で更新できない場合は、staging の 2 ルーターに関�
 
 ## デプロイ
 
-1. murasa でレビュー済みの revision を checkout します。コアは local と同じ digest の配布イメージおよび同じ固定ソースで作られた PLC・relay・AppView を使います。手元にない配布イメージは `scripts/staging-images` 記載の digest を `docker pull` し、手元にないベースイメージは `scripts/build-images core` で作ります。Tap は relay と同じ固定 Indigo リビジョンのビルドを使います。旧 staging Tap から更新する場合も既存 DB を保持します。続けて `scripts/build-images appview-ingest` で取り込みワーカーを追加します。Compose は転送した staging 専用タグを使います。`prepare` は linux/amd64 の順序付き `RootFS.Layers` の SHA-256 をタグと一緒に記録し、`verify` がロード後の値と照合します。照合に失敗した場合は起動を保留します。
+1. murasa でレビュー済みの revision を checkout します。コアは local と同じ digest の配布イメージおよび同じ固定ソースで作られた PLC・relay・AppView を使います。手元にない配布イメージは `scripts/staging-images` 記載の digest を `docker pull` し、手元にないベースイメージは `scripts/build-images core` で作ります。Tap は relay と同じ固定 Indigo リビジョンのビルドを使います。旧 staging Tap から更新する場合も既存 DB を保持します。AppView だけを構築する場合は `scripts/build-images appview-ingest` で API と取り込みが共用するイメージを作ります。Compose は転送した staging 専用タグを使います。`prepare` は linux/amd64 の順序付き `RootFS.Layers` の SHA-256 をタグと一緒に記録し、`verify` がロード後の値と照合します。照合に失敗した場合は起動を保留します。
 
    ```bash
    set -euo pipefail
