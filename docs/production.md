@@ -2,6 +2,27 @@
 
 本番は suwako の `/srv/compose/sunaba-prod` に配置する。PostgreSQL の DB は `relay`、メンバー用の `tap`、`appview`、`bsync`、`ozone`。PDS の正本は `data/pds` と既存 S3。relay の `/events` はバックアップ対象外で、PDS から再構築する。Jetstream のカーソル、メンバー、関係と猶予は `appview` DB に保存する。相手の初回取得状態も `appview` に保存する。
 
+## PostgreSQL の共有バッファ変更
+
+`shared_buffers` の既定値は 128 MB。staging で比較した本番試行候補は 512 MB。承認後、最新の DB バックアップの成功、ホストの `MemAvailable`、DB のメモリ使用量を確認し、メンテナンス枠で実施する。対象は共有 PostgreSQL コンテナ 1 台で、再作成中は AppView、relay、Tap、bsync、Ozone の DB 接続が切れる。再接続と取得系の復帰までを作業時間に含める。
+
+1. `/srv/compose/sunaba-prod` の稼働中の Compose と承認済みの差分を照合し、`postgres.command` の変更を反映する。既存の `env/production.env` をモード 0600 のまま退避し、同ファイルの `POSTGRES_SHARED_BUFFERS` に承認済みの値を 1 行で指定する。
+2. 親シェルの環境変数による上書きを避け、Compose のコマンドとメモリ上限を確認してから DB を再作成する。
+
+   ```bash
+   cd /srv/compose/sunaba-prod
+   unset POSTGRES_SHARED_BUFFERS
+   scripts/production-compose config --quiet
+   scripts/production-compose config --format json postgres |
+     jq '.services.postgres | {command, mem_limit}'
+   scripts/production-compose up -d --no-deps --wait --wait-timeout 60 postgres
+   scripts/production-compose exec -T postgres psql -XAt -U postgres -d appview \
+     -c 'SHOW shared_buffers; SHOW work_mem; SHOW effective_cache_size; SHOW track_io_timing;'
+   ```
+
+3. フォロー 0 件・多数のタイムライン、投稿取得、通知、プロフィールを読み取りで確認する。relay の接続、Tap と ingest の取り込み、bsync と Ozone の状態を確認する。カーネルの OOM 記録、DB のメモリ使用量、ホストの `MemAvailable`、取得エラーと遅延を切替前と比較する。
+4. 設定の不一致、復帰しない DB 接続、OOM、または取得の回帰があれば、`env/production.env` の `POSTGRES_SHARED_BUFFERS` を旧値に戻す。旧値が既定値なら設定行を外す。手順 2 と 3 を繰り返し、旧値とサービスの復帰を確認する。
+
 ## 事前配置
 
 切替前に T11 の保全セットのチェックサムと復元結果を確認する。**S3 の復旧、完全なコピーと CID 照合、DNS `relay.sunaba.network`、独立レビュー、staging での A5 検証が通るまで切り替えない。** 利用可能メモリが 40 GiB 未満、OOM、同居ルーターや既存証明書の変化、Ozone の移行失敗、予期しない DID 文書変更を検知した場合は停止する。CDN とフォロー外通知を含む全プロファイルの上限は 16,816 MiB（約 16.42 GiB）。CDN と ops を止めたフォロー外通知込みの常駐上限は 13,184 MiB（12.875 GiB）。事前配置時は staging を停止する。

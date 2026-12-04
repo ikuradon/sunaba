@@ -42,6 +42,7 @@ services:
     mem_limit: 2g
     image: ${PRODUCTION_POSTGRES_IMAGE:?load env/production-core.env}
     pull_policy: never
+    command: [postgres, "-c", "shared_buffers=${POSTGRES_SHARED_BUFFERS:-128MB}"]
     environment:
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?}
