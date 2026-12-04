@@ -382,17 +382,16 @@ compose=(scripts/production-compose -f "$backup/rollback-images.yaml"
 
 ### 旧版の保全と候補の配布
 
-suwako の本番ディレクトリで、候補ファイルの配置前に実行する。`sunaba-prod-api` はイメージと稼働状態を記録し、分離作業中は再作成しない。12/05 の停止判定で退役が承認済みの場合も、その停止状態を引き継ぐ。
+suwako の本番ディレクトリに承認済みの `scripts/production-appview-cutover.sh` を先に配置する。候補 Compose の配置前に以下を実行する。`sunaba-prod-api` はイメージと稼働状態を記録し、分離作業中は再作成しない。12/05 の停止判定で退役が承認済みの場合も、その停止状態を引き継ぐ。
 
 ```bash
 set -euo pipefail
 umask 077
 cd /srv/compose/sunaba-prod
 backup=$(mktemp -d /srv/backup/sunaba/t29r4.XXXXXXXX)
-profiles=(--profile inbound-notifications --profile cdn --profile cdn-api --profile cdn-routes --profile ops)
-pc() { scripts/production-compose "${profiles[@]}" "$@"; }
-writers=(ingest jetstream jetstream-inbound labels)
+source scripts/production-appview-cutover.sh
 services=(dataplane api-cdn "${writers[@]}" ops sunaba-prod-api)
+cp -a scripts/production-appview-cutover.sh "$backup/t29r4-lib.sh"
 cp -a --parents compose.production.yaml env/{production,production-core}.env \
   scripts/{production-compose,verify-production,verify-social-web} appview/production-test-account.mjs "$backup/"
 pc exec -T postgres pg_dump -U postgres -Fc appview </dev/null > "$backup/appview.dump"
@@ -400,17 +399,6 @@ pc exec -T postgres pg_restore -l < "$backup/appview.dump" > "$backup/appview.du
 pc ps -q api-cdn-route cdn-route cdn-compat-route > "$backup/routes.before"
 pc exec -T cdn-blob printenv CDN_BLOB_HOST </dev/null > "$backup/blob-host.before"
 
-image_id() { docker image inspect --format '{{.Id}}' "$1"; }
-pin_old() {
-  local id=$1 tag="sunaba-rollback/appview:pre-t29r4-${1#sha256:}" existing
-  if existing=$(image_id "$tag" 2>/dev/null); then
-    [[ $existing == "$id" ]] || return 1
-  else
-    docker image tag "$id" "$tag"
-  fi
-  [[ $(image_id "$tag") == "$id" ]] || return 1
-  printf '%s\n' "$tag"
-}
 old_config=$(pc config --format json | jq -ce '.services | map_values(.image)')
 printf 'service\trole\twas_running\told_tag\told_id\n' > "$backup/old.tsv"
 printf 'services:\n' > "$backup/rollback-images.yaml"
@@ -429,7 +417,7 @@ for service in "${services[@]}"; do
   printf '  %s:\n    image: %s\n' "$service" "$tag" >> "$backup/rollback-images.yaml"
 done
 (cd "$backup" && sha256sum old.tsv rollback-images.yaml appview.dump compose.production.yaml \
-  env/{production,production-core}.env > SHA256SUMS)
+  env/{production,production-core}.env t29r4-lib.sh > SHA256SUMS)
 printf 'backup=%s\n' "$backup"
 ```
 
@@ -437,33 +425,17 @@ murasa でレビュー済みの API・worker それぞれの staging タグ、�
 
 ```bash
 set -euo pipefail
+source scripts/production-appview-cutover.sh
 : "${api_source:?}" "${api_source_id:?}" "${api_rootfs:?}"
 : "${worker_source:?}" "${worker_source_id:?}" "${worker_rootfs:?}"
 api_tag="sunaba-prod/appview-api:t29r4-$api_rootfs"
 worker_tag="sunaba-prod/appview-ingest:t29r4-$worker_rootfs"
-image_id() { docker image inspect --format '{{.Id}}' "$1"; }
-rootfs() {
-  local layers checksum
-  layers=$(docker image inspect --platform linux/amd64 --format '{{json .RootFS.Layers}}' "$1") || return
-  [[ $layers == '["sha256:'* ]] || return 1
-  checksum=$(printf '%s' "$layers" | sha256sum)
-  printf '%s\n' "${checksum%% *}"
-}
-ship_tag() {
-  local source=$1 approved_id=$2 digest=$3 dest=$4 existing
-  [[ $(image_id "$source") == "$approved_id" && $(rootfs "$source") == "$digest" ]] || return 1
-  if existing=$(image_id "$dest" 2>/dev/null); then
-    [[ $existing == "$approved_id" ]] || return 1
-  else
-    docker image tag "$approved_id" "$dest"
-  fi
-}
 ship_tag "$api_source" "$api_source_id" "$api_rootfs" "$api_tag"
 ship_tag "$worker_source" "$worker_source_id" "$worker_rootfs" "$worker_tag"
 docker image save --platform linux/amd64 "$api_tag" "$worker_tag" | ssh root@suwako docker image load
 ```
 
-suwako の作業シェルで `api_rootfs` と `worker_rootfs` を同じ承認値に設定し、上の `rootfs` 関数を定義する。承認済みの候補 Compose、handoff overlay、`scripts/probe-appview-cutover` と `verify-production`、`verify-social-web`、認証用 `appview/production-{test-account,auth-read}.mjs` を所定の場所へ配置する。秘密を含む既存 env は保全したものを使う。API と worker の RootFS は転送の前後で一致し、サービスの ID は suwako 上の値で照合する。
+suwako の作業シェルで `api_rootfs` と `worker_rootfs` を同じ承認値に設定し、同じ承認済み revision の補助ファイルを source する。承認済みの候補 Compose、handoff overlay、`scripts/probe-appview-cutover` と `verify-production`、`verify-social-web`、認証用 `appview/production-{test-account,auth-read}.mjs` を所定の場所へ配置する。秘密を含む既存 env は保全したものを使う。既知の公開プロフィールの DID を `fixture_did`、投稿 URI を `fixture_uri` に設定する。バックアップ先を控えておけば、関数、候補イメージ、fixture を新しいシェルで読み込める。API と worker の RootFS は転送の前後で一致し、サービスの ID は suwako 上の値で照合する。
 
 ```bash
 api_tag="sunaba-prod/appview-api:t29r4-$api_rootfs"
@@ -471,9 +443,6 @@ worker_tag="sunaba-prod/appview-ingest:t29r4-$worker_rootfs"
 [[ $(rootfs "$api_tag") == "$api_rootfs" && $(rootfs "$worker_tag") == "$worker_rootfs" ]]
 api_id=$(image_id "$api_tag")
 worker_id=$(image_id "$worker_tag")
-legacy_tag=$(awk -F '\t' '$1=="sunaba-prod-api" { print $4 }' "$backup/old.tsv")
-export PRODUCTION_APPVIEW_API_IMAGE="$api_tag" PRODUCTION_APPVIEW_INGEST_IMAGE="$worker_tag"
-export CDN_APPVIEW_IMAGE="$api_tag" PRODUCTION_LEGACY_APPVIEW_IMAGE="$legacy_tag"
 printf 'service\trole\twas_running\told_tag\told_id\tnew_tag\tnew_id\n' > "$backup/images.tsv"
 while IFS=$'\t' read -r service role running old_tag old_id; do
   case "$role" in
@@ -491,30 +460,9 @@ services:
   api-handoff:
     image: $api_tag
 YAML
-(cd "$backup" && sha256sum images.tsv handoff-images.yaml >> SHA256SUMS)
-export SUNABA_HANDOFF_COMPOSE=compose.production.yaml SUNABA_HANDOFF_NAME=sunaba-prod
-export SUNABA_HANDOFF_HOST=api.sunaba.network SUNABA_HANDOFF_PUBLIC=true
-handoff() {
-  pc -f compose.appview-handoff.yaml -f "$backup/handoff-images.yaml" --profile appview-handoff "$@"
-}
-running_before() {
-  awk -F '\t' -v s="$1" '$1==s {ok=($3=="true")} END {exit !ok}' "$backup/images.tsv"
-}
-expected_id() {
-  awk -F '\t' -v s="$1" -v c="$2" '$1==s {print $c; found=1} END {exit !found}' "$backup/images.tsv"
-}
-restart_appview_service() {
-  local service=$1 expected=$2 cid configured
-  shift 2
-  [[ $service != sunaba-prod-api && $expected =~ ^sha256:[a-f0-9]{64}$ ]] || return 1
-  configured=$("$@" config --format json | jq -er --arg s "$service" '.services[$s].image')
-  [[ $(image_id "$configured") == "$expected" ]] || return 1
-  "$@" up -d --no-deps --wait --wait-timeout 120 "$service"
-  cid=$("$@" ps --quiet "$service")
-  [[ $(docker inspect --format '{{.Image}}' "$cid") == "$expected" ]] || return 1
-  printf '%s\t%s\t%s\n' "$service" "$cid" "$expected" | tee -a "$backup/recreated.tsv"
-}
-rollback() { pc -f "$backup/rollback-images.yaml" "$@"; }
+printf '%s\t%s\n' "${fixture_did:?}" "${fixture_uri:?}" > "$backup/fixture.tsv"
+(cd "$backup" && sha256sum images.tsv handoff-images.yaml fixture.tsv >> SHA256SUMS)
+load_appview_cutover "$backup"
 pc config --quiet
 handoff config --quiet
 ```
@@ -541,65 +489,27 @@ scripts/verify-production --auth-read "$fixture_uri" "$backup/auth.before.json" 
    restart_appview_service api-handoff "$api_id" handoff
    [[ $(handoff exec -T dataplane-handoff printenv SUNABA_DATAPLANE_HANDOFF </dev/null) == true ]]
    [[ $(handoff exec -T api-handoff printenv BSKY_DATAPLANE_URLS </dev/null) == http://dataplane-handoff:3000 ]]
-   probe_internal() {
-     "$1" exec -T "$2" node --input-type=module -e '
-       const [did, uri] = process.argv.slice(1)
-       const get = (method, params) => fetch("http://127.0.0.1:3000/xrpc/" + method +
-         "?" + new URLSearchParams(params), { signal: AbortSignal.timeout(5000) }).then(r => {
-           if (!r.ok) throw new Error(method + " HTTP " + r.status)
-           return r.json()
-         })
-       const profile = await get("app.bsky.actor.getProfile", {actor: did})
-       const {posts} = await get("app.bsky.feed.getPosts", {uris: uri})
-       if (profile.did !== did || !posts.some(post => post.uri === uri)) process.exitCode = 1
-     ' "$fixture_did" "$fixture_uri" </dev/null
-   }
    probe_internal handoff api-handoff
    handoff up -d --no-deps --wait api-handoff-route
    ```
 
    公開のプロフィール・投稿の両方が `handoff=true`、`http=200`、`payload_ok=true` になったことを確認する。一時ルートの優先度は150、`/img/` は200。
 
-2. **先に `cdn-blob` だけを別の作業窓で更新する。** 実在するテスト画像の異なる DID・CID・プリセット・形式から、既存キャッシュにない変換 URL を複数作り、`$backup/cdn-to-handoff.urls` に1行ずつ書く。クエリ文字列はキャッシュキーに入らない。同様に復元観測用の別 URL リスト `cdn-restore.urls` と dataplane 更新用の別 URL リスト `cdn-dataplane.urls` を用意する。再作成前・中・後の応答と時刻を記録し、404・5xx・通信失敗を含む全結果を数える。staging では `cdn-blob` 単独の切替と復元で404が発生した。HTTP 200 と `X-Cache: MISS` の復帰を複数確認する。エラーがあれば件数・時間・回復後の応答を記録し、本番で定常 dataplane の更新に進む判断を得る。
+2. **利用の少ない時間帯に `cdn-blob` だけを別の作業窓で更新する。** staging では単独の切替・復元で未キャッシュ画像の404がそれぞれ約1.4秒・約1.1秒発生した。本番での受容を事前にオーナーから得て、各再作成前に直近5分の NGINX ログから画像の MISS 件数と毎秒の目安を記録する。
+
+   キャッシュ済みでない実在画像の変換 URL を、異なる DID・CID・プリセット・形式の組で、作業窓ごとに60件以上用意する。`$backup/cdn-to-handoff.urls`、`cdn-dataplane.urls`、`cdn-restore.urls`、`cdn-rollback-handoff.urls`、`cdn-rollback-restore.urls` に1行ずつ保存する。クエリ文字列や `jpg` と `jpeg` の違いで同じキャッシュキーを水増ししない。`switch_blob` は再作成窓に重なる観測を2件以上、完了後の HTTP 200・`X-Cache: MISS` を2件以上要求する。全 HTTP 状態と通信失敗を数え、観測が足りない場合は次の作業を保留する。
 
    ```bash
-   switch_blob() {
-     local target=$1 run=$2 probe
-     scripts/probe-appview-cutover --cdn-urls "$backup/cdn-$run.urls" > "$backup/cdn-$run.tsv" &
-     probe=$!
-     for _ in {1..40}; do
-       if awk -F '\t' 'NR>1 && $4==200 && $7=="MISS" && $8=="true" {ok=1} END {exit !ok}' "$backup/cdn-$run.tsv"; then break; fi
-       sleep .15
-     done
-     awk -F '\t' 'NR>1 && $4==200 && $7=="MISS" && $8=="true" {ok=1} END {exit !ok}' "$backup/cdn-$run.tsv" || return 1
-     kill -0 "$probe"
-     date +%s%3N > "$backup/cdn-$run.start"
-     CDN_BLOB_HOST="$target" pc up -d --no-deps --wait cdn-blob
-     date +%s%3N > "$backup/cdn-$run.end"
-     [[ $(pc exec -T cdn-blob printenv CDN_BLOB_HOST </dev/null) == "$target" ]]
-     wait "$probe"
-     awk -F '\t' -v end="$(cat "$backup/cdn-$run.end")" '
-       NR>1 {status[$4]++}
-       NR>1 && $1>=end && $4==200 && $7=="MISS" && $8=="true" {after++}
-       END {
-         for (code in status) printf "%s=%d\n", code, status[code]
-         printf "after_200_miss=%d\n", after
-         exit (after<2)
-       }' "$backup/cdn-$run.tsv"
-   }
    switch_blob api-handoff to-handoff
+   recheck_blob_cache to-handoff
    ```
+
+   単独切替・復元の直後に、窓内で404だった URL と未キャッシュで200だった URL を同じパスで再取得する。`recheck_blob_cache` は NGINX 直の GET と Cloudflare 経由の GET を行い、HTTP 状態、`X-Cache`、`CF-Cache-Status`、`Age`、`Cache-Control` を保存する。直後の再取得で両経路とも 200 を確認し、404 がキャッシュに残っていないことを確かめる。エラーを観測した場合は窓内の件数・時間と再取得結果を記録して、定常 dataplane の更新に進む判断を得る。再取得でも以前の404が残る場合は作業を保留する。
 
 3. 別の未キャッシュ画像を連続取得しながら定常 dataplane と writer を切り替える。停止直前・更新後に Tap DB の outbox 件数・最古 ID と cursor を採る。writer は元々稼働していたものだけを順に停止・再開し、各 healthy と実イメージ ID を確認する。初期化の待ち時間と、試験イベント投入後に Tap ACK・相手と inbound の cursor・labels が進むかを分けて観測する。
 
    ```bash
-   progress() {
-     pc exec -T postgres psql -XqAt -v ON_ERROR_STOP=1 -U postgres -d tap \
-       -c 'SELECT count(*),coalesce(min(id),0) FROM outbox_buffers' </dev/null
-     pc exec -T postgres psql -XqAt -v ON_ERROR_STOP=1 -U postgres -d appview \
-       -c 'SELECT stream,time_us FROM sunaba_jetstream_cursor ORDER BY stream' \
-       -c 'SELECT issuer,seq FROM sunaba_label_cursor ORDER BY issuer' </dev/null
-   }
+   require_cdn_probe_urls "$backup/cdn-dataplane.urls"
    progress > "$backup/progress.before"
    for svc in "${writers[@]}"; do
      if running_before "$svc"; then pc stop -t 45 "$svc"; fi
@@ -635,6 +545,7 @@ scripts/verify-production --auth-read "$fixture_uri" "$backup/auth.before.json" 
    handoff stop api-handoff-route
    # xrpc.tsv で normal / 200 / payload_ok=true を確認してから復元する。
    switch_blob "$(cat "$backup/blob-host.before")" restore
+   recheck_blob_cache restore
    scripts/verify-production --auth-read "$fixture_uri" "$backup/auth.before.json" > "$backup/auth.after.json"
    scripts/verify-production
    ```
@@ -642,15 +553,6 @@ scripts/verify-production --auth-read "$fixture_uri" "$backup/auth.before.json" 
 5. 元の env の権限を保って候補を保存する。`PRODUCTION_LEGACY_APPVIEW_IMAGE` は同じ旧タグを永続化する。シェルの値を外し、実効設定と `images.tsv` を照合してから一時コンテナを停止する。
 
    ```bash
-   set_env() {
-     local file=$1 key=$2 value=$3 tmp
-     tmp=$(mktemp "${file}.XXXXXX")
-     awk -v key="$key" 'index($0,key "=")!=1' "$file" > "$tmp"
-     printf '%s=%s\n' "$key" "$value" >> "$tmp"
-     chmod --reference="$file" "$tmp"
-     chown --reference="$file" "$tmp"
-     mv -f "$tmp" "$file"
-   }
    set_env env/production-core.env PRODUCTION_APPVIEW_API_IMAGE "$api_tag"
    set_env env/production-core.env PRODUCTION_APPVIEW_INGEST_IMAGE "$worker_tag"
    set_env env/production-core.env '# APPVIEW_API_ROOTFS_SHA256' "$api_rootfs"
@@ -670,10 +572,18 @@ scripts/verify-production --auth-read "$fixture_uri" "$backup/auth.before.json" 
 
 ### 切り戻し
 
-公開 XRPC の 5xx または本文不一致、healthy 失敗、取り込み停止、対象イベントでの ACK・cursor の停滞で中断する。まず候補 Compose が配置された状態で、候補の worker・API イメージを固定した一時サービスを起動または再開する。**旧 Compose・env を先に復元しない。** 旧イメージの dataplane は handoff フラグに対応せず、二重に Bsync を購読する。切り戻し用の未キャッシュ URL は `cdn-rollback-handoff.urls` と `cdn-rollback-restore.urls` に分けて用意する。
+公開 XRPC の 5xx または本文不一致、healthy 失敗、取り込み停止、対象イベントでの ACK・cursor の停滞で中断する。まず候補 Compose が配置された状態で、候補の worker・API イメージを固定した一時サービスを起動または再開する。**旧 Compose・env を先に復元しない。** 旧イメージの dataplane は handoff フラグに対応せず、二重に Bsync を購読する。切り戻し用の未キャッシュ URL は `cdn-rollback-handoff.urls` と `cdn-rollback-restore.urls` に分けて用意する。新しい Bash で実行できる。実際の退避先を `backup` に指定し、当日の補助ファイルを読み込む。
 
 ```bash
+set -euo pipefail
+umask 077
+cd /srv/compose/sunaba-prod
+: "${backup:?切替前に表示された退避先を指定}"
 (cd "$backup" && sha256sum -c SHA256SUMS)
+source "$backup/t29r4-lib.sh"
+load_appview_cutover "$backup"
+scripts/probe-appview-cutover https://api.sunaba.network "$fixture_did" "$fixture_uri" > "$backup/xrpc-rollback.tsv" &
+rollback_probe=$!
 while IFS=$'\t' read -r _ _ _ tag id; do
   [[ $(image_id "$tag") == "$id" ]]
 done < <(tail -n +2 "$backup/old.tsv")
@@ -684,6 +594,7 @@ probe_internal handoff api-handoff
 handoff up -d --no-deps --wait api-handoff-route
 # 通常ルートが既に壊れている場合も、一時ルートで 200 と DID/URI を確認してから進む。
 switch_blob api-handoff rollback-handoff
+recheck_blob_cache rollback-handoff
 for svc in "${writers[@]}"; do
   if running_before "$svc"; then pc stop -t 45 "$svc"; fi
 done
@@ -698,6 +609,7 @@ progress > "$backup/progress.rollback"
 handoff stop api-handoff-route
 # 通常ルートで 200 と DID/URI を確認してから CDN の元の接続先を復元する。
 switch_blob "$(cat "$backup/blob-host.before")" rollback-restore
+recheck_blob_cache rollback-restore
 scripts/verify-production --auth-read "$fixture_uri" "$backup/auth.before.json" > "$backup/auth.rollback.json"
 scripts/verify-production
 handoff stop api-handoff dataplane-handoff
@@ -705,6 +617,7 @@ unset PRODUCTION_APPVIEW_API_IMAGE PRODUCTION_APPVIEW_INGEST_IMAGE CDN_APPVIEW_I
 cp -a "$backup/compose.production.yaml" compose.production.yaml
 cp -a "$backup/env/"{production,production-core}.env env/
 rollback config --quiet
+kill "$rollback_probe"
 ```
 
 切り戻し後、AppView を個別再作成する際は旧 API/worker をそれぞれ固定した `rollback-images.yaml` を重ねる。後続作業は元の稼働状態・イメージ ID・通常経路を再確認してから始める。AppView DB と保存済み cursor はそのまま引き継ぐ。
