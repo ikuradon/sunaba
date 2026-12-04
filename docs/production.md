@@ -4,7 +4,7 @@
 
 ## 事前配置
 
-切替前に T11 の保全セットのチェックサムと復元結果を確認する。**S3 の復旧、完全なコピーと CID 照合、DNS `relay.sunaba.network`、独立レビュー、staging での A5 検証が通るまで切り替えない。** 利用可能メモリが 40 GiB 未満、OOM、同居ルーターや既存証明書の変化、Ozone の移行失敗、予期しない DID 文書変更を検知した場合は停止する。全プロファイルの上限は 13.25 GiB（常駐 12.5 GiB、ops 768 MiB）。事前配置時は staging を停止する。
+切替前に T11 の保全セットのチェックサムと復元結果を確認する。**S3 の復旧、完全なコピーと CID 照合、DNS `relay.sunaba.network`、独立レビュー、staging での A5 検証が通るまで切り替えない。** 利用可能メモリが 40 GiB 未満、OOM、同居ルーターや既存証明書の変化、Ozone の移行失敗、予期しない DID 文書変更を検知した場合は停止する。CDN とフォロー外通知を含む全プロファイルの上限は 16,816 MiB（約 16.42 GiB）。CDN と ops を止めたフォロー外通知込みの常駐上限は 13,184 MiB（12.875 GiB）。事前配置時は staging を停止する。
 
 murasa で以下を実行する。両 UI は各ビルドに約 8 GiB を見込み、順番にビルドする。
 
@@ -237,6 +237,67 @@ scripts/production-compose exec -T jetstream node backfill-referenced-records.mj
 scripts/production-compose exec -T jetstream touch /tmp/sunaba-reference-paused </dev/null
 scripts/production-compose exec -T jetstream unlink /tmp/sunaba-reference-paused </dev/null
 ```
+
+### フォロー外からの通知
+
+`jetstream-inbound` を有効にすると、公式 Jetstream を DID で絞らず、post・like・repost・follow のコミットと台帳にある作者の account/identity を読みます。AppView に索引する書き込みは、現時点の sunaba メンバー宛てに限定します。投稿は返信の親・ルート、引用、メンション、いいねは元投稿と `via` の宛先を確認します。追跡中の相手からのいいね・フォローもこのサービスで扱います。相手の post/repost は既存の Jetstream と URI・CID・リビジョンで重複排除します。これらの通知を理由に相手を追跡に加える処理はありません。
+
+独立レビューと staging 試験が通った revision の `scripts/build-images appview-ingest` を murasa で実行し、配布前後で RootFS を照合します。既存の AppView ベースを使います。旧イメージ ID と Compose・env を保全し、取り込みワーカーに新イメージを指定します。以下の順序で `ingest` のテーブル作成と healthy を確認し、`jetstream`、ops 用イメージの確認、新しい inbound の順に進めます。
+
+```bash
+scripts/production-compose --profile inbound-notifications config --quiet
+scripts/production-compose up -d --no-deps --wait ingest
+scripts/production-compose up -d --no-deps --wait jetstream
+scripts/production-compose run --rm -T --no-deps ops node prune-inbound.mjs --dry-run
+scripts/production-compose --profile inbound-notifications up -d --no-deps --wait jetstream-inbound
+scripts/production-compose --profile inbound-notifications exec -T jetstream-inbound node -e 'fetch("http://127.0.0.1:3000/health").then(async r=>{console.log(await r.text());if(!r.ok)process.exitCode=1})'
+```
+
+`indexed`・`deleted` はプロセス起動後の取り込み数。`profilePending`・`profileFailed` は待機・上限到達の DB 件数。`capped` は作者の日次枠、`invalid` は入力制限や検証失敗、`poisoned` は 3 回失敗したフレームの件数です。連続 10 件目はカーソルを進めず、再試行中は degraded で 503 を返します。フレーム処理が 120 秒進まない場合も 503 です。`lastFrameAt` は最終処理時刻（接続直後は接続時刻）、`compressedBytes` は WebSocket の圧縮ペイロードの累積バイト数。`cpuMicros.user` と `cpuMicros.system` は Node プロセス起動後の累積 CPU 時間（µs）で、差の合計を測定区間の µs で割ると 1 コアに対する使用率になります。384 MiB を上限とし、作者ごとの新規・更新索引は取り込み時刻の UTC 日あたり 200 件です。削除とアカウント状態は日次枠に含めません。
+
+health が 200 でも `poisoned` の増分を定期監視し、増加や `Poisoned inbound frame skipped` の WARN を通知します。一部のコレクションだけ繰り返し失敗すると、間に成功が入ってブレーカーが作動しない場合があります。
+
+`Inbound poison limit reached` の同じ `timeUs` で停止が続く場合は、まず DB・デプロイ不整合・接続先の障害を直して再試行します。単一フレーム固有の恒久的な失敗と確認でき、同じ時刻のフレームを取り込めないことを了承した場合に限り、inbound を停止して AppView DB と現在のカーソルを保全し、下記を実行します。履歴が残っていることが前提です。Jetstream への再購読位置は保存値から 5,000,000 µs を引くため、保存値を `timeUs + 5,000,001` にして、実際の要求位置を `timeUs + 1` にします。該当時刻のイベントは放棄されます。公式接続先・counterpart のカーソルは変更しません。
+
+```bash
+set -euo pipefail
+: "${POISON_TIME_US:?Inbound poison limit reached ログの timeUs を設定}"
+[[ $POISON_TIME_US =~ ^[0-9]{16}$ ]]
+scripts/production-compose --profile inbound-notifications stop jetstream-inbound
+umask 077
+cursor_backup=$(mktemp /srv/backup/sunaba/inbound-cursor.XXXXXXXX)
+scripts/production-compose exec -T postgres psql -XAt -v ON_ERROR_STOP=1 -U postgres -d appview \
+  -c "SELECT time_us FROM sunaba_jetstream_cursor WHERE stream = 'inbound'" > "$cursor_backup"
+grep -Eq '^[0-9]+$' "$cursor_backup"
+saved=$(cat "$cursor_backup")
+[[ $saved -le $POISON_TIME_US ]]
+scripts/production-compose exec -T postgres psql -X -v ON_ERROR_STOP=1 -U postgres -d appview \
+  -v "saved=$saved" -v "poison_us=$POISON_TIME_US" <<'SQL'
+BEGIN;
+UPDATE sunaba_jetstream_cursor SET time_us = :'poison_us'::bigint + 5000001
+WHERE stream = 'inbound' AND time_us = :'saved'::bigint
+RETURNING time_us AS new_cursor \gset
+COMMIT;
+SQL
+scripts/production-compose --profile inbound-notifications up -d --no-deps --wait jetstream-inbound
+```
+
+起動後は health が 200 になり、カーソルが再び進むことを確認します。復旧しない場合は inbound を止め、障害の原因と保全したカーソルを照合します。
+
+オーナー決定に従い、PDS が報告する停止・削除は既存のメンバーと同様にホスティング状態として反映し、モデレーションのラベルには公式を使いません。台帳の作者は Jetstream の deactivation・suspension・takedown を AppView の upstream status に反映します。deleted は台帳のレコードを削除して作者を非表示にし、後着のコミットはアクティブ化を確認するまで取り込みません。アクティブ化後は以降のイベントを取り込みます。identity でハンドルを再検証し、逆引きが成立しない間は上限付きで再試行します。公式ラベラーを購読せず、外部作者や投稿への処置は sunaba の Ozone で行います。公式アカウントへの書き込みはありません。適用後は sunaba の Ozone から外部の試験作者・投稿に `!hide` 単独を付け、通知・プロフィール・投稿の表示を確認し、取り消して表示が戻ることを確認します。
+
+本番適用後は health が 200 になった時点と 24 時間後の UTC 時刻、`startedAt`、`compressedBytes` を保全します。両方の `startedAt` が一致することを確認し、累積バイト数の差を 10⁹ で割った実測日量（GB/24 時間）をこの節に追記します。正確に 24 時間で採取できなかった場合は観測時間と 24 時間換算を併記します。計測途中でワーカーが再起動しカウンターがリセットされた場合は、連続した 24 時間を測り直します。
+
+一時停止は下記の `stop` だけを実行します。再開時は保存カーソルの 5 秒前から再購読し、Jetstream 側に残っている範囲を再生します。保持期間を越えた不通やエンドポイントの履歴欠落では、通知・削除・アカウント状態の欠けを自動修復できません。カーソルの時刻と停止期間を照合し、履歴を連続して読めなかった場合は放置せず、現状を保全した上で台帳を取り除き、再開時点から受信します。
+
+```bash
+scripts/production-compose --profile inbound-notifications stop jetstream-inbound
+# 恒久停止、または欠損した台帳を再作成する場合のみ。先に AppView DB を保全する。
+scripts/production-compose run --rm -T --no-deps ops node prune-inbound.mjs --dry-run
+scripts/production-compose run --rm -T --no-deps -e SUNABA_INLINE_AGGREGATES=true ops node prune-inbound.mjs --apply
+```
+
+取り除き処理は台帳に記録した URI を索引の削除処理に通し、集計も更新します。現在のメンバー、追跡中の相手の post/repost/profile、参照取得に属するレコードは保持します。処理後、台帳とプロフィールジョブ、inbound のカーソルを消します。前版イメージに戻す場合はこの処理を終えてから戻します。
 
 ### 参照取得ワーカーの配置と戻し方
 

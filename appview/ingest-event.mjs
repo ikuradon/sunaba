@@ -22,9 +22,12 @@ function subjectDid(uri) {
 
 export function relationTargets({ record, collection, did }) {
   const targets = []
+  const seen = new Set()
   const add = (target, reason) => {
-    if (typeof target === 'string' && isValidDid(target) && target !== did &&
-        !targets.some(edge => edge.target === target && edge.reason === reason)) {
+    if (typeof target !== 'string' || target === did || !isValidDid(target)) return
+    const key = target + '/' + reason
+    if (!seen.has(key)) {
+      seen.add(key)
       targets.push({ target, reason })
     }
   }

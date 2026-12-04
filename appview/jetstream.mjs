@@ -13,21 +13,33 @@ import { pacedFetch, referencesPaused } from './reference-fetch-budget.mjs'
 import { referenceBatch } from './referenced-records.mjs'
 import { snapshotBatch } from './counterpart-snapshot.mjs'
 import { healthServer } from './worker-health.mjs'
-import { counterpartCollections, jetstreamEvent, jetstreamOptions, wantedDids } from './jetstream-event.mjs'
+import { inboundFrameHandler, inboundHealthy, inboundStream } from './jetstream-inbound.mjs'
+import { profileQueue } from './jetstream-inbound-profile.mjs'
+import { inboundJetstreamOptions, counterpartCollections, jetstreamEvent, jetstreamOptions, wantedDids } from './jetstream-event.mjs'
 
 // Reuse the transport dependency pinned by the AppView base. The public
 // Jetstream rejects clients offering both zstd and permessage-deflate.
 const require = createRequire(import.meta.resolve('@atproto/ws-client'))
 const { WebSocket } = require('ws')
-const endpoints = (process.env.SUNABA_JETSTREAM_URLS ?? '').split(',').filter(Boolean).map(value => {
+const inbound = process.argv[2] === 'inbound'
+if (inbound && process.env.BSKY_DISABLE_SSRF_PROTECTION === 'true') {
+  throw new Error('Inbound profile fetching requires SSRF protection')
+}
+const urls = inbound ? process.env.SUNABA_JETSTREAM_INBOUND_URLS : process.env.SUNABA_JETSTREAM_URLS
+const endpoints = (urls ?? '').split(',').filter(Boolean).map(value => {
   const url = new URL(value)
   if (url.protocol !== 'wss:' || url.username || url.password || url.search || url.hash) {
     throw new Error('SUNABA_JETSTREAM_URLS must contain wss endpoints without query strings')
   }
   return url
 })
-const stats = { state: endpoints.length ? 'starting' : 'disabled', tracked: 0, snapshotRetrying: 0, snapshotAbsent: 0 }
-const health = healthServer(() => ['disabled', 'idle', 'connected'].includes(stats.state), stats)
+const stats = { state: endpoints.length ? 'starting' : 'disabled', ...(inbound
+  ? { candidates: 0, indexed: 0, deleted: 0, profiles: 0, profilePending: 0, profileFailed: 0, profileRetries: 0,
+      poisoned: 0, consecutivePoisoned: 0, capped: 0, invalid: 0, frames: 0, compressedBytes: 0, startedAt: new Date().toISOString() }
+  : { tracked: 0, snapshotRetrying: 0, snapshotAbsent: 0 }) }
+const frames = inbound ? inboundFrameHandler(stats) : undefined
+const health = healthServer(() => inbound ? inboundHealthy(stats) :
+  ['disabled', 'idle', 'connected'].includes(stats.state), stats)
 const shutdown = new AbortController()
 process.once('SIGTERM', () => shutdown.abort())
 const database = new Database({ url: process.env.DATABASE_URL })
@@ -55,6 +67,9 @@ const receive = orderedIngest(db, handleTapEvent({
 }), 'jetstream', 'counterpart', database, observePostReferences)
 const collections = process.env.SUNABA_LIMIT_COUNTERPART_COLLECTIONS === 'true' ? counterpartCollections : undefined
 const dictionary = endpoints.length ? await readFile(new URL('./jetstream-zstd.dict', import.meta.url)) : null
+let inboundWorker
+let profileTimer
+let profileTask
 let overflow = 0
 async function currentDids() {
   const rows = await db.selectFrom('sunaba_tracking')
@@ -67,12 +82,21 @@ async function currentDids() {
   return wanted.dids
 }
 
-const streamName = 'counterparts'
+const streamName = inbound ? 'inbound' : 'counterparts'
 const rewindUs = 5_000_000
 async function connect(endpoint, initialDids) {
   const saved = await db.selectFrom('sunaba_jetstream_cursor').select('time_us')
     .where('stream', '=', streamName).executeTakeFirst()
   let cursor = Number(saved?.time_us ?? 0)
+  let savedCursor = cursor
+  let lastSave = Date.now()
+  const saveCursor = async () => {
+    if (cursor === savedCursor) return
+    await db.insertInto('sunaba_jetstream_cursor').values({ stream: streamName, time_us: cursor })
+      .onConflict(c => c.column('stream').doUpdateSet({ time_us: cursor })).execute()
+    savedCursor = cursor
+    lastSave = Date.now()
+  }
   const url = new URL(endpoint)
   url.searchParams.set('compress', 'true')
   url.searchParams.set('requireHello', 'true')
@@ -101,7 +125,7 @@ async function connect(endpoint, initialDids) {
     }
   }, 20_000)
   const sendFilter = dids => new Promise((resolve, reject) => {
-    socket.send(jetstreamOptions(dids, collections), error => error ? reject(error) : resolve())
+    socket.send(inbound ? inboundJetstreamOptions() : jetstreamOptions(dids, collections), error => error ? reject(error) : resolve())
   })
   let subscribed = initialDids.join(',')
   let refreshing = false
@@ -110,6 +134,11 @@ async function connect(endpoint, initialDids) {
     if (stats.state !== 'connected' || refreshing) return
     refreshing = true
     refreshTask = (async () => {
+      if (inbound) {
+        // Replay the five-second overlap with the refreshed membership set.
+        if (await inboundWorker.refreshMembers()) connection.abort()
+        return
+      }
       const dids = await currentDids()
       if (!dids.length) connection.abort()
       else if (dids.join(',') !== subscribed) {
@@ -121,19 +150,43 @@ async function connect(endpoint, initialDids) {
   try {
     await once(socket, 'open', { signal })
     await sendFilter(initialDids)
-    stats.state = 'connected'
+    if (stats.state !== 'degraded') stats.state = 'connected'
+    if (inbound) stats.lastFrameAt = Date.now()
     stats.endpoint = url.host
     for await (const [data, binary] of messages) {
-      if (!binary) throw new Error('Expected a compressed Jetstream frame')
-      const frame = JSON.parse(zstdDecompressSync(data, { dictionary, maxOutputLength: 1_048_576 }))
+      let frame
+      let bytes
+      if (inbound) {
+        stats.frames++
+        stats.compressedBytes += data.length
+        if (stats.frames % 256 === 1) stats.cpuMicros = process.cpuUsage()
+      }
+      try {
+        if (!binary) throw new Error('Expected a compressed Jetstream frame')
+        const body = zstdDecompressSync(data, { dictionary, maxOutputLength: 1_048_576 })
+        bytes = body.length
+        frame = JSON.parse(body)
+      } catch (error) {
+        if (!inbound) throw error
+        frames.invalid()
+        continue
+      }
       if (!Number.isSafeInteger(frame?.time_us) || frame.time_us < 0 ||
-          frame.time_us > Date.now() * 1000 + 60_000_000) continue
-      const event = jetstreamEvent(frame, collections)
-      if (event) await receive(event, { ack: async () => {} })
+          frame.time_us > Date.now() * 1000 + 60_000_000) {
+        if (inbound) frames.invalid()
+        continue
+      }
+      if (inbound) {
+        await frames.apply(() => inboundWorker.receive(frame, bytes), frame.time_us, frame)
+        stats.lastFrameAt = Date.now()
+      }
+      else {
+        const event = jetstreamEvent(frame, collections)
+        if (event) await receive(event, { ack: async () => {} })
+      }
       if (frame.time_us <= cursor) continue
       cursor = frame.time_us
-      await db.insertInto('sunaba_jetstream_cursor').values({ stream: streamName, time_us: cursor })
-        .onConflict(c => c.column('stream').doUpdateSet({ time_us: cursor })).execute()
+      if (!inbound || Date.now() - lastSave >= 1000) await saveCursor()
       stats.cursor = cursor
     }
   } finally {
@@ -146,12 +199,13 @@ async function connect(endpoint, initialDids) {
     await messages.return()
     socket.terminate()
     await refreshTask
-    if (!shutdown.signal.aborted) stats.state = 'reconnecting'
+    if (inbound) await saveCursor()
+    if (!shutdown.signal.aborted && stats.state !== 'degraded') stats.state = 'reconnecting'
   }
 }
 let snapshotTask
 const backfillOptions = { db, index: subscription.indexingSvc, resolver: snapshotResolver, stats, fetchRecord: limitedFetch }
-const snapshotTimer = setInterval(() => {
+const snapshotTimer = !inbound && setInterval(() => {
   if (snapshotTask || shutdown.signal.aborted) return
   snapshotTask = (async () => {
     if (endpoints.length) {
@@ -163,18 +217,28 @@ const snapshotTimer = setInterval(() => {
     .finally(() => { snapshotTask = undefined })
 }, 2000)
 try {
+  if (inbound && endpoints.length) {
+    inboundWorker = await inboundStream(database, subscription.indexingSvc, stats)
+    const profiles = profileQueue(database, idResolver, subscription.indexingSvc, stats, shutdown.signal)
+    profileTimer = setInterval(() => {
+      if (profileTask || shutdown.signal.aborted) return
+      profileTask = profiles().catch(error => console.warn('Inbound profile queue failed', { code: error.code }))
+        .finally(() => { profileTask = undefined })
+    }, 5000)
+  }
   let endpoint = 0
   while (!shutdown.signal.aborted) {
     if (endpoints.length) {
-      const dids = await currentDids()
-      if (!dids.length) stats.state = 'idle'
+      const dids = inbound ? [] : await currentDids()
+      if (!inbound && !dids.length) stats.state = 'idle'
       else {
         try {
           await connect(endpoints[endpoint], dids)
         } catch (error) {
-          if (!shutdown.signal.aborted && stats.tracked) console.warn('Jetstream reconnect', error.message)
+          if (!shutdown.signal.aborted && (inbound || stats.tracked)) console.warn('Jetstream reconnect', error.message)
         }
-        endpoint = (endpoint + 1) % endpoints.length
+        // Resume the blocked frame from the same endpoint's history.
+        if (stats.state !== 'degraded') endpoint = (endpoint + 1) % endpoints.length
       }
     }
     await delay(2000, undefined, { signal: shutdown.signal })
@@ -183,7 +247,8 @@ try {
   if (!shutdown.signal.aborted) throw error
 } finally {
   clearInterval(snapshotTimer)
-  await snapshotTask
+  clearInterval(profileTimer)
+  await Promise.all([snapshotTask, profileTask])
   health.close()
   await database.close()
 }

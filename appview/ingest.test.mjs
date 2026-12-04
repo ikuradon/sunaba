@@ -145,6 +145,7 @@ test('backfill and redelivery after lost ack', async t => {
       const newMember = 'did:plc:eeeeeeeeeeeeeeeeeeeeeeee'
       const keep = 'at://' + newMember + '/' + collection + '/member'
       await db.db.schema.createTable('sunaba_member').addColumn('did', 'text', col => col.primaryKey()).execute()
+      await db.db.schema.createTable('sunaba_inbound_record').addColumn('uri', 'text', col => col.primaryKey()).execute()
       await db.db.insertInto('sunaba_member').values({ did: newMember }).execute()
       const subscription = new RepoSubscription(dbOptions)
       const handler = handleTapEvent({ db, subscription, logger })
