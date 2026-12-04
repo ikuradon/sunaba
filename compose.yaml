@@ -4,10 +4,15 @@ x-network: &network
   dns_search: ["."]
 x-appview: &appview
   <<: *network
-  image: sunaba-appview:675396f349891c9a153a0046d35c86ec7032bc82
   pull_policy: never
   volumes:
     - ./certs/ca.pem:/ca.pem:ro
+x-appview-api: &appview-api
+  <<: *appview
+  image: sunaba-appview:675396f349891c9a153a0046d35c86ec7032bc82-api
+x-appview-ingest: &appview-ingest
+  <<: *appview
+  image: sunaba-appview-ingest:675396f349891c9a153a0046d35c86ec7032bc82-worker
 x-bsky-env: &bsky-env
   NODE_EXTRA_CA_CERTS: /ca.pem
   DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD:?run scripts/init-local}@postgres/appview
@@ -184,7 +189,7 @@ services:
       <<: *node-health
       test: [CMD, node, -e, "fetch('http://127.0.0.1:3000/_health').then(r=>{if(!r.ok)process.exitCode=1})"]
   dataplane:
-    <<: *appview
+    <<: *appview-ingest
     command: [node, dataplane.mjs]
     depends_on:
       bsync: {condition: service_healthy}
@@ -193,7 +198,7 @@ services:
       <<: *node-health
       test: [CMD, node, health-dataplane.mjs]
   api:
-    <<: *appview
+    <<: *appview-api
     command: [node, api.mjs]
     depends_on:
       dataplane: {condition: service_healthy}
@@ -217,7 +222,7 @@ services:
     depends_on:
       api: {condition: service_healthy}
   ingest:
-    <<: *appview
+    <<: *appview-ingest
     command: [node, ingest.mjs]
     depends_on:
       dataplane: {condition: service_healthy}
@@ -254,7 +259,7 @@ services:
     volumes: [./certs/ca.pem:/ca.pem:ro]
     healthcheck: *node-health
   labels:
-    <<: *appview
+    <<: *appview-ingest
     profiles: [moderation]
     command: [node, labels.mjs]
     depends_on:
@@ -315,7 +320,7 @@ services:
       timeout: 4s
       retries: 20
   ops:
-    <<: *appview
+    <<: *appview-ingest
     profiles: [ops]
     command: [sleep, infinity]
     volumes:

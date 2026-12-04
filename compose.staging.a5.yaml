@@ -40,7 +40,7 @@ services:
 
   a5-jetstream:
     profiles: [a5]
-    image: ${STAGING_APPVIEW_IMAGE:?}
+    image: ${STAGING_APPVIEW_INGEST_IMAGE:-${STAGING_APPVIEW_IMAGE:?load env/staging-core.env}}
     pull_policy: never
     mem_limit: 256m
     networks:
@@ -64,7 +64,7 @@ services:
 
   jetstream-inbound:
     profiles: [a5]
-    image: ${STAGING_APPVIEW_IMAGE:?}
+    image: ${STAGING_APPVIEW_INGEST_IMAGE:-${STAGING_APPVIEW_IMAGE:?load env/staging-core.env}}
     pull_policy: never
     mem_limit: 384m
     command: [node, jetstream.mjs, inbound]

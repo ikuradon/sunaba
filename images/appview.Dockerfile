@@ -30,7 +30,13 @@ ENV NODE_ENV=production PORT=3000
 WORKDIR /app/services/sunaba-appview
 COPY package.json ./
 COPY --from=dependencies /app/services/sunaba-appview/node_modules/ ./node_modules/
-COPY --chown=node:node entrypoints/ ./
 EXPOSE 3000
 USER node
+
+FROM runtime AS api
+COPY --chown=node:node entrypoints/api.mjs ./
 CMD ["node", "--heapsnapshot-signal=SIGUSR2", "--enable-source-maps", "--import=@atproto/bsky/telemetry", "api.mjs"]
+
+FROM runtime AS ingest
+COPY --chown=node:node workers/ ./
+CMD ["node", "dataplane.mjs"]

@@ -1,0 +1,42 @@
+# Temporary AppView and dataplane replicas for a cutover on a shared schema.
+services:
+  dataplane-handoff:
+    extends:
+      file: ${SUNABA_HANDOFF_COMPOSE:?set the base Compose file}
+      service: dataplane
+    profiles: [appview-handoff]
+    restart: "no"
+    environment:
+      SUNABA_DATAPLANE_HANDOFF: "true"
+  api-handoff:
+    extends:
+      file: ${SUNABA_HANDOFF_COMPOSE:?set the base Compose file}
+      service: api-cdn
+    profiles: !override [appview-handoff]
+    restart: "no"
+    depends_on: !override
+      dataplane-handoff: {condition: service_healthy}
+    environment:
+      BSKY_DATAPLANE_URLS: http://dataplane-handoff:3000
+    labels: !override
+      - traefik.enable=${SUNABA_HANDOFF_PUBLIC:-false}
+      - traefik.docker.network=traefik_network
+      - traefik.http.services.${SUNABA_HANDOFF_NAME:?set the router name prefix}-api-handoff.loadbalancer.server.port=3000
+  api-handoff-route:
+    extends:
+      file: ${SUNABA_HANDOFF_COMPOSE:?set the base Compose file}
+      service: api-cdn-route
+    profiles: !override [appview-handoff]
+    restart: "no"
+    depends_on:
+      api-handoff: {condition: service_healthy}
+    labels: !override
+      - traefik.enable=${SUNABA_HANDOFF_PUBLIC:-false}
+      - traefik.docker.network=traefik_network
+      - traefik.http.routers.${SUNABA_HANDOFF_NAME}-api-handoff.rule=Host(`${SUNABA_HANDOFF_HOST:?set the public AppView host}`)
+      - traefik.http.routers.${SUNABA_HANDOFF_NAME}-api-handoff.priority=150
+      - traefik.http.routers.${SUNABA_HANDOFF_NAME}-api-handoff.entrypoints=websecure
+      - traefik.http.routers.${SUNABA_HANDOFF_NAME}-api-handoff.tls=true
+      - traefik.http.routers.${SUNABA_HANDOFF_NAME}-api-handoff.service=${SUNABA_HANDOFF_NAME}-api-handoff@docker
+      - traefik.http.routers.${SUNABA_HANDOFF_NAME}-api-handoff.middlewares=${SUNABA_HANDOFF_NAME}-api-handoff@docker
+      - traefik.http.middlewares.${SUNABA_HANDOFF_NAME}-api-handoff.headers.customresponseheaders.X-Sunaba-AppView-Handoff=true

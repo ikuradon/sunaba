@@ -3,14 +3,15 @@ import { readFile } from 'node:fs/promises'
 import { randomInt } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
 import { basic, bearer, xrpc } from './local-xrpc.mjs'
+import { measureAuthenticatedReads } from './production-auth-read.mjs'
 
 const pds = 'https://sunaba.io'
 const api = 'https://api.sunaba.network'
 const ozone = 'https://mod.sunaba.network'
 const issuer = 'did:plc:hjhlwomi2kwyrss5w5i5l7xq'
 const handle = 'sunaba-test.sunaba.io'
-const [mode] = process.argv.slice(2)
-assert(['create-account', 'configure-account', 'verify'].includes(mode), 'Invalid production test mode')
+const [mode, samplePost, baselinePath] = process.argv.slice(2)
+assert(['create-account', 'configure-account', 'verify', 'read'].includes(mode), 'Invalid production test mode')
 let credentials
 try {
   credentials = JSON.parse(await readFile('/run/sunaba-test-account.json', 'utf8'))
@@ -34,7 +35,7 @@ async function createAccount() {
 const session = mode === 'create-account' ? await createAccount() :
   await xrpc(pds, 'com.atproto.server.createSession', null, { body: { identifier: handle, password } })
 assert(session.handle === handle && session.active !== false, 'Unexpected test account')
-if (mode !== 'verify') {
+if (mode === 'create-account' || mode === 'configure-account') {
   const collection = 'app.bsky.actor.profile'
   await xrpc(pds, 'com.atproto.repo.putRecord', null, {
     auth: bearer(session.accessJwt),
@@ -57,6 +58,15 @@ const collection = 'app.bsky.actor.profile'
 const profileRecord = await xrpc(pds, 'com.atproto.repo.getRecord', { repo: session.did, collection, rkey: 'self' })
 assert(profileRecord.value.labels?.values?.some(label => label.val === '!no-unauthenticated'),
   'The permanent test profile must carry its self-label')
+
+if (mode === 'read') {
+  assert(/^at:\/\/[^/]+\/app\.bsky\.feed\.post\/[^/]+$/.test(samplePost), 'Pass a known public post URI')
+  const baseline = baselinePath && JSON.parse(await readFile(baselinePath, 'utf8'))
+  const measured = await measureAuthenticatedReads({ origin: pds, headers: { authorization: auth, ...view.headers },
+    samplePost, baseline })
+  console.log(JSON.stringify(measured, null, 2))
+  process.exit(measured.every(row => row.passed) ? 0 : 1)
+}
 
 const started = Date.now()
 const deadline = started + 60_000
