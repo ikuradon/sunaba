@@ -23,6 +23,27 @@ const forbidden = /(?:[a-z0-9-]+\.)*(?:sentry\.io|growthbook\.io|bitdrift\.(?:io
 const problems = new Set()
 let scripts = 0
 
+// Fixed Ozone revision's BlobListLightbox, in the client and server chunks.
+// Match its entire compiled hook body. The configured AppView URLs keep the
+// branch inactive. A changed chunk or any other occurrence is still audited.
+function omitOzoneBlobCdnBranch(code, file) {
+  const client = /^static\/chunks\/6880-[a-f0-9]+\.js$/
+  const server = 'server/chunks/2254.js'
+  if (client.test(file)) {
+    return code.replace(
+      /(\{appview:(\w+)\}=\(0,\w+\.LN\)\(\),\w+=)\(null==\2\?void 0:\2\.endsWith\("\.bsky\.app"\)\)\?"https:\/\/cdn\.bsky\.app":\2(?=;return\(0,\w+\.useCallback\)\(\w+=>\{let\{cid:\w+,isAvatar:\w+,size:\w+="fullsize"\}=\w+;return""\.concat\(\w+,"\/img\/feed_"\)\.concat\(\w+,"\/plain\/"\))/,
+      '$1$2',
+    )
+  }
+  if (file === server) {
+    return code.replace(
+      /(\{appview:(\w+)\}=\(0,\w+\.LN\)\(\),\w+=)\2\?\.endsWith\("\.bsky\.app"\)\?"https:\/\/cdn\.bsky\.app":\2(?=;return\(0,\w+\.useCallback\)\(\(\{cid:\w+,isAvatar:\w+,size:\w+="fullsize"\}\)=>\(\w+,`\$\{\w+\}\/img\/feed_\$\{\w+\}\/plain\/)/,
+      '$1$2',
+    )
+  }
+  return code
+}
+
 function scan(directory, root) {
   for (const entry of readdirSync(directory, { withFileTypes: true })) {
     const path = join(directory, entry.name)
@@ -51,7 +72,7 @@ function scan(directory, root) {
     } else if (app === 'social-app' && /^_expo\/static\/js\/web\/messages-.*\.js$/.test(file)) {
       executable = content.replace(/@jcsalterego\.bsky\.social\b/g, '@example')
     } else if (app === 'ozone-ui') {
-      executable = content
+      executable = omitOzoneBlobCdnBranch(content, file)
         .replace(/(?<=specific to the )bsky\.app(?= program)/g, 'example')
         .replace(/(?<=protocol explained in )https:\/\/docs\.bsky\.app\/blog\/contact-import-rfc(?=\. Requires)/g, 'documentation')
     }

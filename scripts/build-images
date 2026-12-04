@@ -108,9 +108,6 @@ case "$target" in
     if [[ $target == staging-ozone || $target == production-ozone ]]; then
       patch --batch -d "$context/ozone" -p1 < images/ozone-staging.patch
       install -m 0644 scripts/audit-staging-ui.mjs "$context/ozone/"
-      if [[ $target == production-ozone ]]; then
-        sed -i -e s/member.pds.staging.sunaba.network/member.sunaba.io/g -e s/"staging labeler configuration"/"labeler configuration"/g "$context/ozone/components/team/MemberEditor.tsx" "$context/ozone/components/config/Labeler.tsx" "$context/ozone/components/shell/ConfigurationFlow.tsx"
-      fi
       ozone_args+=(--build-arg SUNABA_STAGING_AUDIT=1)
     fi
     docker build -f images/ozone.Dockerfile -t "$ozone_image" \
