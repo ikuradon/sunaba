@@ -1,0 +1,6 @@
+services:
+  sunaba-prod-pds:
+    environment:
+      PDS_BLOBSTORE_S3_FORCE_PATH_STYLE: "true"
+    extra_hosts:
+      - "${SUNABA_BLOB_HOST:?}=${SUNABA_BLOB_HOST_OVERRIDE:?}"

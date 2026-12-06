@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+files=(-f compose.production.yaml)
+env_files=(--env-file env/production.env --env-file env/production-core.env --env-file env/production-ui.env)
+# Read only these two literal switches without sourcing the credential file.
+blob_backend=${SUNABA_BLOB_BACKEND-$(sed -n 's/^SUNABA_BLOB_BACKEND=//p' env/production.env)}
+blob_override=${SUNABA_BLOB_HOST_OVERRIDE-$(sed -n 's/^SUNABA_BLOB_HOST_OVERRIDE=//p' env/production.env)}
+case "${blob_backend:-minio}:$blob_override" in
+  minio:) ;;
+  minio:?*) files+=(-f config/production-blob-override.yaml) ;;
+  r2:)
+    if [[ ! -f env/r2.env || $(stat -c '%a' env/r2.env) != 600 ]]; then
+      printf '%s\n' 'R2 requires env/r2.env with mode 0600' >&2
+      exit 2
+    fi
+    files+=(-f config/production-r2.yaml)
+    env_files+=(--env-file env/r2.env)
+    ;;
+  *)
+    printf '%s\n' 'Select minio or r2. SUNABA_BLOB_HOST_OVERRIDE is available only for MinIO.' >&2
+    exit 2
+    ;;
+esac
+exec docker compose -p sunaba-prod "${files[@]}" "${env_files[@]}" "$@"

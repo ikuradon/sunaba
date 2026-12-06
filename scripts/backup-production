@@ -1,0 +1,122 @@
+#!/usr/bin/env bash
+backup_scripts=$(cd -- "$(dirname -- "$0")" && pwd)
+source "$backup_scripts/backup-common.sh"
+if [[ ${1:-} = --print-config ]]; then sunaba_print_config; exit 0; fi
+
+project=sunaba-prod
+backup_projects=("$project")
+deployment=$SUNABA_DEPLOY_DIR
+stamp=$(date -u +%Y%m%dT%H%M%SZ)
+generation=$backup_root/$stamp-production
+SECONDS=0
+
+write_backup_metrics() (
+  local rc=$1 prom=$SUNABA_BACKUP_METRICS
+  [[ -n $prom ]] || return 0
+  local success=0 size=0 free verified=0 last_success=0 tmp
+  local duration=$SECONDS
+  local inventory_dir=${work:-}
+  if ((rc == 0)); then
+    success=1
+    last_success=$(date +%s) || return 1
+  elif [[ -r $prom ]]; then
+    last_success=$(awk '$1 == "sunaba_backup_last_success_timestamp_seconds" && $2 ~ /^[0-9]+$/ { print $2; exit }' "$prom") || return 1
+    last_success=${last_success:-0}
+  fi
+  if [[ ${generation_finished:-} == 1 ]]; then
+    inventory_dir=$generation
+    size=$(du -s -B1 -- "$generation" | cut -f1) || size=NaN
+  fi
+  if [[ ${s3_verified:-} == 1 ]]; then
+    verified=$(jq -er 'length' "$inventory_dir/s3-objects.json") || verified=NaN
+  fi
+  free=$(df -B1 --output=avail "$backup_root" | awk 'NR == 2 {print $1}') || free=NaN
+  tmp=$(mktemp "$prom.XXXXXXXX") || return 1
+  trap 'rm -f -- "$tmp"' EXIT
+  {
+    printf 'sunaba_backup_success %s\nsunaba_backup_last_success_timestamp_seconds %s\n' "$success" "$last_success" &&
+      printf 'sunaba_backup_duration_seconds %s\nsunaba_backup_size_bytes %s\nsunaba_backup_s3_verified_objects %s\nsunaba_backup_free_bytes %s\n' \
+        "$duration" "$size" "$verified" "$free"
+  } > "$tmp" && chmod 0644 "$tmp" && mv -fT -- "$tmp" "$prom"
+)
+
+on_backup_exit() {
+  local rc=$?
+  if ((rc)) && [[ -n ${work:-} ]]; then
+    rm -f "$work/.s3-rclone-env" || true
+    printf 'Incomplete backup: %s\n' "$work" >&2
+  fi
+  # A concurrent invocation that did not acquire the lock must not overwrite this run's result.
+  if [[ ${backup_lock_acquired:-} == 1 ]]; then
+    write_backup_metrics "$rc" || printf 'Could not write backup metrics\n' >&2
+  fi
+  exit "$rc"
+}
+
+trap on_backup_exit EXIT
+init_backup
+resources
+snapshot > "$work/containers.before"
+pds=$(docker ps -q --filter "label=com.docker.compose.project=$project" --filter label=com.docker.compose.service=sunaba-prod-pds)
+pg=$(docker ps -q --filter "label=com.docker.compose.project=$project" --filter label=com.docker.compose.service=postgres)
+[[ $pds =~ ^[a-f0-9]+$ && $pg =~ ^[a-f0-9]+$ ]] || die 'Expected one running production PDS and PostgreSQL'
+save_inspect "$pds" "$work/pds-container.json"
+jq -e --arg source "$deployment/data/pds" '.[0].Mounts | any(.Type == "bind" and .Source == $source)' \
+  "$work/pds-container.json" > /dev/null || die 'Production PDS bind mount does not match the backup path'
+mkdir "$work/deployment"
+mkdir "$work/deployment/scripts"
+cp "$deployment/scripts/production-compose" "$work/deployment/scripts/"
+cp -R "$deployment/compose.production.yaml" "$deployment/env" "$work/deployment/"
+for entry in .env config; do
+  if [[ -e $deployment/$entry ]]; then cp -R "$deployment/$entry" "$work/deployment/"; fi
+done
+# Resolve the same overlays and env files as the deployed stack.
+"$deployment/scripts/production-compose" --profile '*' config --format json \
+  > "$work/deployment/compose.resolved.json" 2> "$work/deployment/compose.log"
+# Inspect all resolved images and record their immutable local IDs and known registry digests.
+mapfile -t images < <(jq -r '[.services[].image] | unique[]' "$work/deployment/compose.resolved.json")
+(("${#images[@]}")) || die 'No resolved production images'
+for image in "${images[@]}"; do
+  docker image inspect --format '{{json .Id}} {{json .RepoDigests}}' "$image" |
+    jq -sc --arg image "$image" '{reference: $image, id: .[0], repoDigests: .[1]}'
+done > "$work/deployment/resolved-images.jsonl"
+while IFS= read -r container; do
+  docker inspect --format '{{json .Name}} {{json .Config.Image}} {{json .Image}}' "$container" |
+    jq -sc '{container: .[0], reference: .[1], id: .[2]}'
+done < <(docker ps -aq --filter "label=com.docker.compose.project=$project") > "$work/deployment/container-images.jsonl"
+pds_backup "$deployment/data/pds"
+db_backup "$pg" relay tap appview bsync ozone
+checkpoint
+previous=$(find "$backup_root" -maxdepth 1 -type d -name '*-production' | sort | tail -1)
+s3_backup "$work/pds-container.json" "$previous" /etc/sunaba-backup/r2-credentials.json
+finish_backup "$backup_root/$stamp-production"
+generation_finished=1
+
+# Keep one daily generation for each of the latest 14 backup dates and
+# one generation from each of the latest eight ISO weeks.
+python3 - "$backup_root" <<'PY'
+from datetime import datetime
+from pathlib import Path
+import re
+import shutil
+import sys
+
+dates = set()
+weeks = set()
+for path in sorted(Path(sys.argv[1]).glob("*-production"), reverse=True):
+    if path.is_symlink() or not (path / "SHA256SUMS").is_file():
+        continue
+    if not re.fullmatch(r"\d{8}T\d{6}Z-production", path.name):
+        continue
+    date = datetime.strptime(path.name[:8], "%Y%m%d").date()
+    week = date.isocalendar()[:2]
+    daily = date not in dates and len(dates) < 14
+    weekly = week not in weeks and len(weeks) < 8
+    if daily or weekly:
+        dates.add(date)
+        weeks.add(week)
+    else:
+        retired = path.with_name(f".deleting-{path.name}")
+        path.rename(retired)
+        shutil.rmtree(retired)
+PY

@@ -1,0 +1,23 @@
+--- a/components/common/starterpacks/RecordCard.tsx
++++ b/components/common/starterpacks/RecordCard.tsx
+@@ -6 +6 @@
+-import { SOCIAL_APP_URL, STARTER_PACK_OG_CARD_URL } from '@/lib/constants'
++import { SOCIAL_APP_URL } from '@/lib/constants'
+@@ -115,5 +115 @@
+-          <img
+-            className="rounded"
+-            src={`${STARTER_PACK_OG_CARD_URL}/${creator.did}/${rkey}`}
+-            alt="Starter pack OG card"
+-          />
++          Open starter pack
+--- a/components/shell/auth/credential/CredentialSignInForm.tsx
++++ b/components/shell/auth/credential/CredentialSignInForm.tsx
+@@ -6,0 +7 @@
++import { HANDLE_RESOLVER_URL } from '@/lib/constants'
+@@ -30 +31 @@
+-  const [service, setService] = useState('https://bsky.social')
++  const [service, setService] = useState(HANDLE_RESOLVER_URL)
+@@ -110,2 +111 @@
+-            <option value="https://bsky.social" />
+-            <option value="https://staging.bsky.dev" />
++            <option value={HANDLE_RESOLVER_URL} />

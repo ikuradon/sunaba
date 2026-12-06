@@ -1,0 +1,22 @@
+services:
+  sunaba-prod-ozone:
+    networks: !override
+      ozone-rehearsal:
+        aliases: [ozone]
+    environment:
+      OZONE_APPVIEW_PUSH_EVENTS: "false"
+      OZONE_PDS_URL: ""
+      OZONE_PDS_DID: ""
+  ozone-daemon:
+    networks: !override
+      ozone-rehearsal: {}
+    environment:
+      OZONE_APPVIEW_PUSH_EVENTS: "false"
+      OZONE_PDS_URL: ""
+      OZONE_PDS_DID: ""
+  labels:
+    networks: !override
+      ozone-rehearsal: {}
+networks:
+  ozone-rehearsal:
+    internal: true

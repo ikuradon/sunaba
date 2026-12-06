@@ -1,0 +1,12 @@
+/env/*.env
+/env/test-account.json
+/.env
+/data/
+/certs/
+/artifacts/
+*.key
+*.pem
+*.p12
+*.pfx
+
+/env/.staging-ozone.lock

@@ -1,0 +1,30 @@
+--- a/src/lib/constants.ts
++++ b/src/lib/constants.ts
+@@ -138 +138 @@
+-export const TRENDING_HANDLE = 'feeds.sunaba.network'
++export const TRENDING_HANDLE = DEFAULT_FEEDS_DID.replace(/^did:web:/, '')
+--- a/src/lib/demo.ts
++++ b/src/lib/demo.ts
+@@ -21 +21 @@
+-          handle: 'forkedriverband.sunaba.io',
++          handle: 'forkedriverband.example.invalid',
+@@ -103 +103 @@
+-          handle: 'dinh-designs.sunaba.io',
++          handle: 'dinh-designs.example.invalid',
+@@ -173 +173 @@
+-          handle: 'rodyalbuerne.sunaba.io',
++          handle: 'rodyalbuerne.example.invalid',
+--- a/src/screens/Search/components/AdvancedSearchDialog/hooks.tsx
++++ b/src/screens/Search/components/AdvancedSearchDialog/hooks.tsx
+@@ -34 +34 @@
+-      label: 'sunaba.network atproto.com',
++      label: 'app.staging.sunaba.network atproto.com',
+@@ -41 +41 @@
+-      label: 'sunaba.network atproto.com',
++      label: 'app.staging.sunaba.network atproto.com',
+@@ -55 +55 @@
+-      label: 'sunaba.network atproto.com',
++      label: 'app.staging.sunaba.network atproto.com',
+@@ -62 +62 @@
+-      label: 'https://sunaba.network https://atproto.com',
++      label: 'https://app.staging.sunaba.network https://atproto.com',

@@ -1,0 +1,33 @@
+services:
+  cdn:
+    environment:
+      CDN_TRUSTED_PROXY: traefik
+    networks: [default, cdn-transform]
+  imgproxy:
+    networks: [cdn-transform, cdn-source]
+  cdn-blob:
+    networks: [default, cdn-source]
+    environment:
+      CDN_BLOB_HOST: fixture
+      CDN_BLOB_FALLBACK_HOST: ""
+    depends_on: [fixture]
+  fixture:
+    # Expose only the test TCP proxy. The CDN trusts its Docker DNS alias.
+    networks:
+      default:
+        aliases: [traefik]
+    ports: ["127.0.0.1::8080"]
+    image: node:24.14.0-alpine@sha256:7fddd9ddeae8196abf4a3ef2de34e11f7b1a722119f91f28ddf1e99dcafdf114
+    environment:
+      FIXTURES: /fixtures
+    volumes:
+      - ./tests/cdn-fixture.mjs:/fixture.mjs:ro
+      - ${CDN_TEST_FIXTURES:?}:/fixtures:ro
+    command: [node, /fixture.mjs]
+networks:
+  cdn-transform:
+    internal: true
+  cdn-source:
+    internal: true
+volumes:
+  cdn-cache:

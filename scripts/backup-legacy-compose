@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+# Resolve the saved configuration under a temporary project name without Docker mutations.
+set -euo pipefail
+umask 077
+project=$1
+directory=$2
+images=$3
+[[ $project = sunaba-io || $project = sunaba-network ]] || exit 1
+compose=(docker compose --project-directory "$directory" -p "sunaba-rehearsal-$project" -f "$directory/compose.yaml")
+"${compose[@]}" config --format json > "$directory/compose.resolved.json" 2> "$directory/compose.log"
+jq -n --arg project "$project" --slurpfile images "$images" --slurpfile config "$directory/compose.resolved.json" '
+  ($images[0] | map(select(.name == null or (.name | startswith("/" + $project + "-"))))) as $local
+  | {services: ($config[0].services | with_entries(
+      .key as $service | .value.image as $ref
+      | ($local | map(select(.service == $service)) | first)
+        // ($images[0] | map(select(.reference == $ref)) | first)
+        | if . == null then error("No saved image for service: " + $service)
+          else {key: $service, value: {image: .id, pull_policy: "never"}} end
+    ))}
+' > "$directory/images.override.json" 2>> "$directory/compose.log"
+"${compose[@]}" -f "$directory/images.override.json" config --quiet >> "$directory/compose.log" 2>&1

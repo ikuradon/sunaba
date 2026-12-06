@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+set -euo pipefail
+SUNABA_IMAGE_ENV=production exec "$(dirname "$0")/staging-images" "$@"
