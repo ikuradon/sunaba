@@ -7,8 +7,8 @@ import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 
 const audit = fileURLToPath(new URL('../scripts/audit-staging-ui.mjs', import.meta.url))
-const clientFile = 'static/chunks/6880-0123456789abcdef.js'
-const serverFile = 'server/chunks/2254.js'
+const clientFile = 'static/chunks/6388-0123456789abcdef.js'
+const serverFile = 'server/chunks/9717.js'
 const client = 'let{appview:r}=(0,s.LN)(),a=(null==r?void 0:r.endsWith(".bsky.app"))?"https://cdn.bsky.app":r;return(0,o.useCallback)(e=>{let{cid:r,isAvatar:s,size:o="fullsize"}=e;return"".concat(a,"/img/feed_").concat(o,"/plain/")'
 const server = 'let{appview:b}=(0,e.LN)(),c=b?.endsWith(".bsky.app")?"https://cdn.bsky.app":b;return(0,f.useCallback)(({cid:b,isAvatar:d,size:e="fullsize"})=>(d,`${c}/img/feed_${e}/plain/'
 const profiles = [
@@ -42,23 +42,23 @@ for (const { name, did, origins } of profiles) {
       writeFileSync(join(root, clientFile), client + ';fetch("https://api.bsky.app")')
       const otherHost = run()
       assert.equal(otherHost.status, 1)
-      assert.match(otherHost.stderr, /6880-0123456789abcdef\.js: api\.bsky\.app/)
+      assert.match(otherHost.stderr, /6388-0123456789abcdef\.js: api\.bsky\.app/)
 
       writeFileSync(join(root, clientFile), client + ';fetch("https://cdn.bsky.app")')
       const otherUse = run()
       assert.equal(otherUse.status, 1)
-      assert.match(otherUse.stderr, /6880-0123456789abcdef\.js: cdn\.bsky\.app/)
+      assert.match(otherUse.stderr, /6388-0123456789abcdef\.js: cdn\.bsky\.app/)
 
       writeFileSync(join(root, clientFile), client.replace("https://cdn.bsky.app", "https://api.bsky.app"))
       const changedBranch = run()
       assert.equal(changedBranch.status, 1)
-      assert.match(changedBranch.stderr, /6880-0123456789abcdef\.js: api\.bsky\.app/)
+      assert.match(changedBranch.stderr, /6388-0123456789abcdef\.js: api\.bsky\.app/)
 
       writeFileSync(join(root, clientFile), client)
-      writeFileSync(join(root, 'server/chunks/2255.js'), server)
+      writeFileSync(join(root, 'server/chunks/9718.js'), server)
       const otherChunk = run()
       assert.equal(otherChunk.status, 1)
-      assert.match(otherChunk.stderr, /2255\.js: cdn\.bsky\.app/)
+      assert.match(otherChunk.stderr, /9718\.js: cdn\.bsky\.app/)
     } finally {
       rmSync(root, { recursive: true, force: true })
     }
