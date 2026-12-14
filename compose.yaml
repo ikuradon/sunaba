@@ -9,10 +9,10 @@ x-appview: &appview
     - ./certs/ca.pem:/ca.pem:ro
 x-appview-api: &appview-api
   <<: *appview
-  image: sunaba-appview:675396f349891c9a153a0046d35c86ec7032bc82-api
+  image: sunaba-appview:fec4a5d4f60410f4b753ae7cd4692db1239c1056-api
 x-appview-ingest: &appview-ingest
   <<: *appview
-  image: sunaba-appview-ingest:675396f349891c9a153a0046d35c86ec7032bc82-worker
+  image: sunaba-appview-ingest:fec4a5d4f60410f4b753ae7cd4692db1239c1056-worker
 x-bsky-env: &bsky-env
   NODE_EXTRA_CA_CERTS: /ca.pem
   DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD:?run scripts/init-local}@postgres/appview
@@ -178,7 +178,7 @@ services:
       retries: 20
   bsync:
     <<: *network
-    image: ghcr.io/bluesky-social/atproto@sha256:c933736218860344154e7bded82e48efdd4782ec8188f27cf8ec3070f7ff4b18
+    image: ghcr.io/bluesky-social/atproto@sha256:c49abbf03b4ba405f57f929656220b8c2cbc6e9224739ee32eb3983688b1fb86
     depends_on:
       postgres: {condition: service_healthy}
     environment:
@@ -239,7 +239,7 @@ services:
   ozone:
     <<: *network
     profiles: [moderation]
-    image: ghcr.io/bluesky-social/atproto@sha256:c03ed61597ac171a98832a9fc24a96728d48fcb310eab6fc74ac6b333863556d
+    image: ghcr.io/bluesky-social/atproto@sha256:7f999d41d1440e59c63aad8e2a4265504c284eb12f00420855f2c51dcfd9c9b4
     depends_on:
       api: {condition: service_healthy}
     environment:
@@ -276,7 +276,7 @@ services:
   ozone-ui:
     <<: *network
     profiles: [ozone-ui]
-    image: sunaba-ozone:65d152e10eee2341fb76d7731590e57b38d8bed1
+    image: sunaba-ozone:ad5f763c8b44565603468757659f10715032cb46
     pull_policy: never
     environment:
       OZONE_PUBLIC_URL: https://mod.${SUNABA_DOMAIN}

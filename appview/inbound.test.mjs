@@ -131,6 +131,51 @@ test('inbound handles counterparts, member-only recipients, account events, repl
   }
 })
 
+test('inbound post edits keep their history, and rejected edits leave the post unchanged', async () => {
+  const db = new Database({ url: process.env.DATABASE_URL, schema: 'sunaba_inbound_edit_test' })
+  const stats = { indexed: 0, deleted: 0, candidates: 0 }
+  const subscription = new RepoSubscription({ service: '', db, idResolver: new IdResolver({ plcUrl: 'https://plc.sunaba.test' }) })
+  const previousInline = process.env.SUNABA_INLINE_AGGREGATES
+  try {
+    process.env.SUNABA_INLINE_AGGREGATES = 'true'
+    await db.migrateToLatestOrThrow()
+    await createIngestTables(db.db)
+    await db.db.insertInto('sunaba_member').values({ did: local, host: 'local.test' }).execute()
+    await db.db.insertInto('sunaba_tracking').values({ did: local, role: 'member' }).execute()
+    const worker = await inboundStream(db, subscription.indexingSvc, stats)
+    let time = 100
+    const createdAt = new Date().toISOString()
+    const ref = { uri: uri(local), cid: String(await cidForLex({ text: 'parent' })) }
+    async function frame(text, operation) {
+      const record = { $type: 'app.bsky.feed.post', text, createdAt, reply: { root: ref, parent: ref },
+        facets: [{ index: { byteStart: 0, byteEnd: 1 },
+          features: [{ $type: 'app.bsky.richtext.facet#mention', did: local }] }] }
+      return { did: outside, time_us: ++time, kind: 'commit', commit: {
+        collection: 'app.bsky.feed.post', rkey: 'one', operation, record, cid: String(await cidForLex(record)),
+      } }
+    }
+    const reply = uri(outside)
+    const state = async () => ({
+      text: (await db.db.selectFrom('post').select('text').where('uri', '=', reply).executeTakeFirstOrThrow()).text,
+      versions: (await db.db.selectFrom('post_version').selectAll().where('uri', '=', reply).execute()).length,
+      notifications: (await db.db.selectFrom('notification').select('did').where('recordUri', '=', reply).execute())
+        .map(row => row.did),
+    })
+    assert.equal(await worker.receive(await frame('original', 'create')), 'processed')
+    assert.deepEqual(await state(), { text: 'original', versions: 0, notifications: [local] })
+    assert.equal(await worker.receive(await frame('edited once', 'update')), 'processed')
+    assert.deepEqual(await state(), { text: 'edited once', versions: 1, notifications: [local] })
+    assert((await db.db.selectFrom('record').select('editedAt').where('uri', '=', reply).executeTakeFirstOrThrow()).editedAt)
+    assert.equal(await worker.receive(await frame('edited twice', 'update')), 'invalid')
+    assert.deepEqual(await state(), { text: 'edited once', versions: 1, notifications: [local] })
+  } finally {
+    if (previousInline === undefined) delete process.env.SUNABA_INLINE_AGGREGATES
+    else process.env.SUNABA_INLINE_AGGREGATES = previousInline
+    await db.db.schema.dropSchema('sunaba_inbound_edit_test').ifExists().cascade().execute()
+    await db.close()
+  }
+})
+
 test('54000 skips the poisoned like after three attempts and the next like is applied', async () => {
   const stats = { poisoned: 0, capped: 0, invalid: 0 }
   const frames = inboundFrameHandler(stats, { pause: async () => {}, logger: { warn() {} } })

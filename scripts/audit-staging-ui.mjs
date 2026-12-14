@@ -27,8 +27,8 @@ let scripts = 0
 // Match its entire compiled hook body. The configured AppView URLs keep the
 // branch inactive. A changed chunk or any other occurrence is still audited.
 function omitOzoneBlobCdnBranch(code, file) {
-  const client = /^static\/chunks\/6880-[a-f0-9]+\.js$/
-  const server = 'server/chunks/2254.js'
+  const client = /^static\/chunks\/6388-[a-f0-9]+\.js$/
+  const server = 'server/chunks/9717.js'
   if (client.test(file)) {
     return code.replace(
       /(\{appview:(\w+)\}=\(0,\w+\.LN\)\(\),\w+=)\(null==\2\?void 0:\2\.endsWith\("\.bsky\.app"\)\)\?"https:\/\/cdn\.bsky\.app":\2(?=;return\(0,\w+\.useCallback\)\(\w+=>\{let\{cid:\w+,isAvatar:\w+,size:\w+="fullsize"\}=\w+;return""\.concat\(\w+,"\/img\/feed_"\)\.concat\(\w+,"\/plain\/"\))/,

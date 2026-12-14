@@ -4,6 +4,10 @@ import { test } from 'node:test'
 import { Database, RepoSubscription } from '@atproto/bsky'
 import { DidNotFoundError, IdResolver } from '@atproto/identity'
 import { cidForLex } from '@atproto/lex-cbor'
+import { MAX_CBOR_NESTED_LEVELS } from '@atproto/lex-data'
+import { WriteOpAction } from '@atproto/repo'
+import { AtUri } from '@atproto/syntax'
+import { indexFetchedRecord } from './counterpart-records.mjs'
 import { handleTapEvent, handleTapFrame, IngestDidResolver, relatedDids } from './ingest-event.mjs'
 import { pruneCounterpartRecords } from './production-counterpart-maintenance.mjs'
 
@@ -184,6 +188,106 @@ test('backfill and redelivery after lost ack', async t => {
     await db.db.schema.dropSchema('sunaba_ingest_test').ifExists().cascade().execute()
     await db.close()
   }
+})
+
+test('a post edit keeps its history, and rejected edits are acked without changing the post', async () => {
+  const db = new Database({ url: process.env.DATABASE_URL, schema: 'sunaba_edit_test' })
+  const subscription = new RepoSubscription({ service: '', db,
+    idResolver: new IdResolver({ plcUrl: 'https://plc.sunaba.test' }), backgroundConcurrency: 1 })
+  const rejected = []
+  const logger = { info() {}, warn(message, context) { if (message === 'Tap event rejected') rejected.push(context) } }
+  const handler = handleTapEvent({ db, subscription, logger, inlineAggregates: true })
+  const [did, subject] = ['a', 'b'].map(c => 'did:plc:' + c.repeat(24))
+  const collection = 'app.bsky.feed.post'
+  const uriOf = (author, rkey) => `at://${author}/${collection}/${rkey}`
+  const previousInline = process.env.SUNABA_INLINE_AGGREGATES
+  let id = 0
+  async function write(author, rkey, record) {
+    let acked = false
+    await handler({ id: ++id, type: 'record', action: 'create', did: author, collection, rkey, live: true,
+      record, cid: String(await cidForLex(record)) }, { ack: async () => { acked = true } })
+    assert(acked)
+  }
+  const one = (table, column, value) => db.db.selectFrom(table).selectAll().where(column, '=', value).execute()
+  const stored = async rkey => (await one('record', 'uri', uriOf(did, rkey)))[0]
+  try {
+    process.env.SUNABA_INLINE_AGGREGATES = 'true'
+    await db.migrateToLatestOrThrow()
+    const createdAt = new Date().toISOString()
+    const parent = { $type: collection, text: 'parent', createdAt }
+    await write(subject, 'parent', parent)
+    const ref = { uri: uriOf(subject, 'parent'), cid: String(await cidForLex(parent)) }
+    const post = text => ({ $type: collection, text, createdAt, reply: { root: ref, parent: ref },
+      facets: [{ index: { byteStart: 0, byteEnd: 1 },
+        features: [{ $type: 'app.bsky.richtext.facet#mention', did: subject }] }] })
+    for (const rkey of ['edited', 'late', 'invalid']) await write(did, rkey, post('original'))
+    const notifications = () => one('notification', 'recordUri', uriOf(did, 'edited'))
+    const before = (await notifications()).map(row => `${row.did} ${row.reason}`).sort()
+    assert(before.length > 0)
+
+    // Stale aggregates must be recomputed by the edit itself, without the background queue.
+    await db.db.updateTable('profile_agg').set({ postsCount: 99 }).where('did', '=', did).execute()
+    await db.db.updateTable('post_agg').set({ replyCount: 99 }).where('uri', '=', ref.uri).execute()
+    await write(did, 'edited', post('edited once'))
+    const edited = await stored('edited')
+    assert.equal(edited.cid, String(await cidForLex(post('edited once'))))
+    assert(edited.editedAt)
+    const versions = await one('post_version', 'uri', uriOf(did, 'edited'))
+    assert.deepEqual(versions.map(row => [row.cid, row.editedAt]), [[String(await cidForLex(post('original'))), null]])
+    assert.equal((await one('post', 'uri', uriOf(did, 'edited')))[0].text, 'edited once')
+    assert.deepEqual((await notifications()).map(row => `${row.did} ${row.reason}`).sort(), before)
+    assert.equal((await one('profile_agg', 'did', did))[0].postsCount, 3)
+    assert.equal((await one('post_agg', 'uri', ref.uri))[0].replyCount, 3)
+    assert.equal(rejected.length, 0)
+
+    await write(did, 'edited', post('edited twice'))
+    assert.match(rejected.at(-1).reason, /limit/)
+    assert.equal((await stored('edited')).cid, edited.cid)
+    assert.equal((await one('post_version', 'uri', uriOf(did, 'edited'))).length, 1)
+
+    await db.db.updateTable('record').set({ indexedAt: new Date(Date.now() - 10 * 60_000).toISOString() })
+      .where('uri', '=', uriOf(did, 'late')).execute()
+    await write(did, 'late', post('too late'))
+    assert.match(rejected.at(-1).reason, /window/)
+    const late = post('fetched later')
+    assert.equal(await indexFetchedRecord(subscription.indexingSvc, {
+      uri: new AtUri(uriOf(did, 'late')), cid: await cidForLex(late), value: late,
+    }, WriteOpAction.Update, { warn() {} }), false)
+
+    await write(did, 'invalid', { ...post('other time'), createdAt: new Date(Date.now() + 1000).toISOString() })
+    assert.match(rejected.at(-1).reason, /createdAt/)
+
+    for (const rkey of ['late', 'invalid']) {
+      const row = await stored(rkey)
+      assert.equal(row.cid, String(await cidForLex(post('original'))))
+      assert.equal(row.editedAt, null)
+      assert.equal((await one('post_version', 'uri', uriOf(did, rkey))).length, 0)
+    }
+
+    // Deleting an edited post also removes its history.
+    await handler({ id: ++id, type: 'record', action: 'delete', did, collection, rkey: 'edited', live: true },
+      { ack: async () => {} })
+    assert.equal((await one('post_version', 'uri', uriOf(did, 'edited'))).length, 0)
+  } finally {
+    if (previousInline === undefined) delete process.env.SUNABA_INLINE_AGGREGATES
+    else process.env.SUNABA_INLINE_AGGREGATES = previousInline
+    await db.db.schema.dropSchema('sunaba_edit_test').ifExists().cascade().execute()
+    await db.close()
+  }
+})
+
+test('a record at the nesting limit is not rejected because of its Tap envelope', async () => {
+  let nested = 'leaf'
+  for (let depth = 1; depth < MAX_CBOR_NESTED_LEVELS; depth++) nested = [nested]
+  const events = []
+  const loader = handleTapFrame({ onEvent: async event => { events.push(event) },
+    logger: { warn(message, context) { assert.fail(context.reason) } } })
+  await loader(JSON.stringify({ id: 1, type: 'record', record: {
+    did: 'did:plc:aaaaaaaaaaaaaaaaaaaaaaaa', collection: 'com.example.nested', rkey: 'one', rev: '234567abcdefg',
+    action: 'create', live: true, cid: 'bafyreie5sviu7eeu3vf6n3lrlmqef2vdlwmgzd6zpolov56agdxtshdpda',
+    record: { $type: 'com.example.nested', nested },
+  } }), () => {})
+  assert.equal(events.length, 1)
 })
 
 test('unknown status is acked on the wire, but an invalid event ID is not', async () => {

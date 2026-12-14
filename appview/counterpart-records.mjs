@@ -6,7 +6,7 @@ import { LexValidationError } from '@atproto/lex-schema'
 import { WriteOpAction } from '@atproto/repo'
 import { AtUri, isValidRecordKey } from '@atproto/syntax'
 import { identityFetch } from './identity-fetch.mjs'
-import { isInvalidRecordSqlState } from './ingest-event.mjs'
+import { isInvalidRecordSqlState, isRejectedPostEdit } from './ingest-event.mjs'
 import { lockDid } from './ingest-order.mjs'
 
 export const profileCollection = 'app.bsky.actor.profile'
@@ -143,7 +143,7 @@ export async function indexFetchedRecord(index, record, action = WriteOpAction.C
   } catch (error) {
     const invalidRow = isInvalidRecordSqlState(error.code)
     const nestedRecord = error instanceof RangeError && error.message === 'Maximum call stack size exceeded'
-    if (!(invalidRow || error instanceof LexValidationError || nestedRecord)) throw error
+    if (!(invalidRow || isRejectedPostEdit(error) || error instanceof LexValidationError || nestedRecord)) throw error
     logger.warn('Counterpart record indexing rejected', {
       uri, kind: error.name, ...(invalidRow && { sqlState: error.code }),
     })

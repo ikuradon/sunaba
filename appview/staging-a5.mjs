@@ -179,9 +179,12 @@ try {
   })
   const rkey = live.uri.split('/').at(-1)
   const text = 'A5 edited ' + tag
+  // Only the editable fields may differ from the original record, createdAt included.
+  const { value } = await xrpc(b.origin, 'com.atproto.repo.getRecord',
+    { repo: b.did, collection: 'app.bsky.feed.post', rkey })
   await xrpc(b.origin, 'com.atproto.repo.putRecord', null, {
     auth: b.auth, body: { repo: b.did, collection: 'app.bsky.feed.post', rkey,
-      record: { $type: 'app.bsky.feed.post', text, createdAt: new Date().toISOString() } },
+      record: { ...value, text } },
   })
   await until('A2 external live edit', async () => {
     const feed = await xrpc(api, 'app.bsky.feed.getAuthorFeed', { actor: b.did, limit: 30 })

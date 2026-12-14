@@ -57,17 +57,26 @@ async function save({ seq, labels }, receivedAt) {
   console.log('Ozone label cursor persisted', { seq })
 }
 
+// Consecutive connections that did not stay up.
+let failures = 0
+
 try {
   while (!shutdown.signal.aborted) {
     const checkpoint = await db.db.selectFrom('sunaba_label_cursor').select('seq')
       .where('issuer', '=', issuer).executeTakeFirst()
     url.searchParams.set('cursor', String(checkpoint?.seq ?? 0))
+    let openedAt
     try {
       for await (const bytes of websocket(url.toString(), {
         dataMode: 'binary',
         signal: shutdown.signal,
         shouldReconnect: () => false,
-        onConnect: () => { connected = true },
+        // A proxy can hold an upgrade without ever answering while Ozone restarts.
+        handshakeTimeoutMs: 10_000,
+        onConnect: () => {
+          connected = true
+          openedAt = performance.now()
+        },
         onDisconnect: () => { connected = false },
       })) {
         const [header, body] = decodeAll(bytes)
@@ -79,7 +88,8 @@ try {
     } finally {
       connected = false
     }
-    await delay(1000, undefined, { signal: shutdown.signal })
+    if (performance.now() - openedAt >= 5_000) failures = 0
+    await delay(Math.min(1_000 * 2 ** failures++, 10_000), undefined, { signal: shutdown.signal })
       .catch(error => { if (!shutdown.signal.aborted) throw error })
   }
 } finally {

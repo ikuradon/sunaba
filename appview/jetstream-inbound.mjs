@@ -2,7 +2,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { parseCid } from '@atproto/lex-data'
 import { LexValidationError } from '@atproto/lex-schema'
 import { AtUri, isValidDid } from '@atproto/syntax'
-import { isInvalidRecordSqlState, relationTargets } from './ingest-event.mjs'
+import { isInvalidRecordSqlState, isRejectedPostEdit, relationTargets } from './ingest-event.mjs'
 import { lockDid } from './ingest-order.mjs'
 import { observePostReferences } from './reference-queue.mjs'
 import { inboundCollections, jetstreamEvent } from './jetstream-event.mjs'
@@ -259,10 +259,21 @@ export async function inboundStream(database, index, stats, { now = Date.now } =
       if (writes >= dailyInboundWrites) return 'capped'
       let parsedCid
       try { parsedCid = parseCid(cid) } catch { return 'invalid' }
-      // A replacement can change recipients. Remove prior rows so plugins
-      // that only emit notifications on insert can index the new recipients.
-      if (existing) await indexer.deleteRecord(uri, true)
-      await indexer.insertRecord(uri, parsedCid, event.record, timestamp)
+      if (existing && !reference && collection === post && action === 'update') {
+        // The update path applies upstream's edit rules and keeps the previous
+        // version. Replacing the rows would delete the edit history.
+        try {
+          await indexer.updateRecord(uri, parsedCid, event.record, timestamp)
+        } catch (error) {
+          if (!isRejectedPostEdit(error)) throw error
+          return 'invalid'
+        }
+      } else {
+        // A replacement can change recipients. Remove prior rows so plugins
+        // that only emit notifications on insert can index the new recipients.
+        if (existing) await indexer.deleteRecord(uri, true)
+        await indexer.insertRecord(uri, parsedCid, event.record, timestamp)
+      }
       await trx.deleteFrom('notification').where('recordUri', '=', value)
         .where('did', 'not in', trx.selectFrom('sunaba_member').select('did')).execute()
       if (!await trx.selectFrom('record').select('cid').where('uri', '=', value)

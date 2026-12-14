@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 environment=${SUNABA_IMAGE_ENV:-staging}
-app_rev=675396f349891c9a153a0046d35c86ec7032bc82
+app_rev=fec4a5d4f60410f4b753ae7cd4692db1239c1056
 case "$environment" in
   staging) prefix=sunaba-staging ;;
   production) prefix=sunaba-prod ;;
@@ -18,15 +18,15 @@ groups() {
         'PDS ghcr.io/bluesky-social/pds@sha256:56a265473c54e76aa69902f73a6ec6eb44d90b49a40526a725bcf69ec3e22f93' \
         'RELAY sunaba-relay:c6fa5eee6ba5edfd8f07f6e99ae9b27f39071a65' \
         'TAP sunaba-tap:c6fa5eee6ba5edfd8f07f6e99ae9b27f39071a65' \
-        'BSYNC ghcr.io/bluesky-social/atproto@sha256:c933736218860344154e7bded82e48efdd4782ec8188f27cf8ec3070f7ff4b18' \
+        'BSYNC ghcr.io/bluesky-social/atproto@sha256:c49abbf03b4ba405f57f929656220b8c2cbc6e9224739ee32eb3983688b1fb86' \
         "APPVIEW_API sunaba-appview:${app_rev}-api" \
         "APPVIEW_INGEST sunaba-appview-ingest:${app_rev}-worker" \
-        'OZONE ghcr.io/bluesky-social/atproto@sha256:c03ed61597ac171a98832a9fc24a96728d48fcb310eab6fc74ac6b333863556d'
+        'OZONE ghcr.io/bluesky-social/atproto@sha256:7f999d41d1440e59c63aad8e2a4265504c284eb12f00420855f2c51dcfd9c9b4'
       ;;
     ui)
       printf '%s\n' \
-        "OZONE_UI $prefix/ozone-ui:65d152e10eee2341fb76d7731590e57b38d8bed1" \
-        "SOCIAL_APP $prefix/social-app:7c307aa12cbd71003a5ec25093f75861f1159f23"
+        "OZONE_UI $prefix/ozone-ui:ad5f763c8b44565603468757659f10715032cb46" \
+        "SOCIAL_APP $prefix/social-app:ecc165756acdf73cc54cbd5482b8f54c6e29a8b9"
       ;;
     *) return 2 ;;
   esac

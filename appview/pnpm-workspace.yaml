@@ -1,32 +1,32 @@
 # Build the atproto runtime closure from the same pinned source and upstream lock.
 overrides:
-  '@atproto-labs/fetch': file:vendor/atproto-labs-fetch-0.5.0.tgz
-  '@atproto-labs/fetch-node': file:vendor/atproto-labs-fetch-node-0.5.0.tgz
+  '@atproto-labs/fetch': file:vendor/atproto-labs-fetch-0.5.1.tgz
+  '@atproto-labs/fetch-node': file:vendor/atproto-labs-fetch-node-0.6.1.tgz
   '@atproto-labs/opentelemetry-node': file:vendor/atproto-labs-opentelemetry-node-0.7.0.tgz
   '@atproto-labs/pipe': file:vendor/atproto-labs-pipe-0.2.5.tgz
-  '@atproto-labs/xrpc-utils': file:vendor/atproto-labs-xrpc-utils-0.1.41.tgz
-  '@atproto/api': file:vendor/atproto-api-0.32.11.tgz
-  '@atproto/bsky': file:vendor/atproto-bsky-0.5.27.tgz
-  '@atproto/car': file:vendor/atproto-car-0.1.0.tgz
-  '@atproto/common-web': file:vendor/atproto-common-web-0.5.21.tgz
-  '@atproto/common@^0.8.15': file:vendor/atproto-common-0.8.15.tgz
+  '@atproto-labs/xrpc-utils': file:vendor/atproto-labs-xrpc-utils-0.1.44.tgz
+  '@atproto/api': file:vendor/atproto-api-0.34.0.tgz
+  '@atproto/bsky': file:vendor/atproto-bsky-0.5.37.tgz
+  '@atproto/car': file:vendor/atproto-car-0.1.1.tgz
+  '@atproto/common@^0.8.16': file:vendor/atproto-common-0.8.16.tgz
+  '@atproto/common-web': file:vendor/atproto-common-web-0.5.22.tgz
   '@atproto/crypto@^0.5.9': file:vendor/atproto-crypto-0.5.9.tgz
   '@atproto/did': file:vendor/atproto-did-0.5.7.tgz
-  '@atproto/identity': file:vendor/atproto-identity-0.5.28.tgz
-  '@atproto/lex-cbor': file:vendor/atproto-lex-cbor-0.1.11.tgz
-  '@atproto/lex-client': file:vendor/atproto-lex-client-0.7.2.tgz
-  '@atproto/lex-data': file:vendor/atproto-lex-data-0.1.11.tgz
-  '@atproto/lex-json': file:vendor/atproto-lex-json-0.1.11.tgz
-  '@atproto/lex-rpc': file:vendor/atproto-lex-rpc-0.3.2.tgz
-  '@atproto/lex-schema': file:vendor/atproto-lex-schema-0.4.0.tgz
-  '@atproto/lexicon': file:vendor/atproto-lexicon-0.7.23.tgz
-  '@atproto/repo': file:vendor/atproto-repo-0.12.0.tgz
-  '@atproto/sync': file:vendor/atproto-sync-0.4.34.tgz
+  '@atproto/identity': file:vendor/atproto-identity-0.5.31.tgz
+  '@atproto/lex-cbor': file:vendor/atproto-lex-cbor-0.1.12.tgz
+  '@atproto/lex-client': file:vendor/atproto-lex-client-0.7.4.tgz
+  '@atproto/lex-data': file:vendor/atproto-lex-data-0.1.12.tgz
+  '@atproto/lex-json': file:vendor/atproto-lex-json-0.2.0.tgz
+  '@atproto/lex-rpc': file:vendor/atproto-lex-rpc-0.3.4.tgz
+  '@atproto/lex-schema': file:vendor/atproto-lex-schema-0.4.1.tgz
+  '@atproto/lexicon': file:vendor/atproto-lexicon-0.7.24.tgz
+  '@atproto/repo': file:vendor/atproto-repo-0.12.2.tgz
+  '@atproto/sync': file:vendor/atproto-sync-0.4.38.tgz
   '@atproto/syntax': file:vendor/atproto-syntax-0.8.0.tgz
-  '@atproto/tap': file:vendor/atproto-tap-0.4.27.tgz
+  '@atproto/tap': file:vendor/atproto-tap-0.4.28.tgz
   '@atproto/ws-client': file:vendor/atproto-ws-client-0.2.4.tgz
-  '@atproto/xrpc': file:vendor/atproto-xrpc-0.8.22.tgz
-  '@atproto/xrpc-server': file:vendor/atproto-xrpc-server-0.13.20.tgz
+  '@atproto/xrpc': file:vendor/atproto-xrpc-0.9.0.tgz
+  '@atproto/xrpc-server': file:vendor/atproto-xrpc-server-0.13.23.tgz
   body-parser@<1.20.9: ^1.20.9
   body-parser@>=2.0.0 <2.4.0: ^2.4.0
   cookie: ^0.7.2
