@@ -52,6 +52,11 @@ export function isInvalidRecordSqlState(code) {
   return typeof code === 'string' && (/^22[A-Z0-9]{3}$/.test(code) || code === '23502' || code === '23514')
 }
 
+// Upstream rejects a post edit that is late, repeated or changes more than the
+// editable fields. The stored post stays as it was, so replaying cannot help.
+const rejectedPostEdits = new Set(['PostEditWindowError', 'PostEditLimitError', 'InvalidPostEditError'])
+export const isRejectedPostEdit = error => rejectedPostEdits.has(error?.name)
+
 class DidRequestError extends Error {}
 
 const webAttempts = 3
@@ -70,7 +75,11 @@ export function handleTapFrame({ onEvent, logger = console, stats = {} }) {
     const ack = () => sendAck(raw.id)
     let event
     try {
-      event = parseTapEvent(jsonToLex(raw, { strict: true }))
+      // Like @atproto/tap, do not apply the record structure limits to the
+      // envelope that wraps a record.
+      event = parseTapEvent(jsonToLex(raw, {
+        strict: true, maxNestedLevels: Infinity, maxContainerLength: Infinity, maxObjectKeyLen: Infinity,
+      }))
     } catch (error) {
       // The envelope ID is safe to acknowledge even if its body is malformed.
       const { did, collection, rkey } = raw.record ?? raw.identity ?? {}
@@ -217,7 +226,8 @@ export function handleTapEvent({ db, subscription, addRepos, logger = console, i
       // CHECK is row-local. Unique/FK conflicts may clear on replay.
       const code = typeof error?.code === 'string' && error.code
       const invalidRow = isInvalidRecordSqlState(code)
-      if (!(invalidRow || error instanceof RejectedTapEvent || error instanceof LexValidationError ||
+      if (!(invalidRow || isRejectedPostEdit(error) ||
+        error instanceof RejectedTapEvent || error instanceof LexValidationError ||
         error instanceof DidNotFoundError || error instanceof PoorlyFormattedDidDocumentError ||
         error instanceof PoorlyFormattedDidError || error instanceof UnsupportedDidMethodError ||
         error instanceof UnsupportedDidWebPathError)) throw error
