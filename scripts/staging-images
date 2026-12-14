@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 environment=${SUNABA_IMAGE_ENV:-staging}
-app_rev=675396f349891c9a153a0046d35c86ec7032bc82
+app_rev=fec4a5d4f60410f4b753ae7cd4692db1239c1056
 case "$environment" in
   staging) prefix=sunaba-staging ;;
   production) prefix=sunaba-prod ;;

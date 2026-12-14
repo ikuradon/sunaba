@@ -5,7 +5,7 @@ umask 022
 cd "$(dirname "$0")/.."
 root=$PWD
 cache=${SUNABA_BUILD_CACHE:-$HOME/.cache/sunaba-build}
-app_rev=675396f349891c9a153a0046d35c86ec7032bc82
+app_rev=fec4a5d4f60410f4b753ae7cd4692db1239c1056
 relay_rev=c6fa5eee6ba5edfd8f07f6e99ae9b27f39071a65
 plc_rev=9137bfec3c34d5003e35d26cabb7bb172610f2d8
 social_rev=7c307aa12cbd71003a5ec25093f75861f1159f23

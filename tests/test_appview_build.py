@@ -27,6 +27,11 @@ def read_lock():
     return json.loads(rendered.stdout)["x-pnpm"]
 
 
+def without_peers(reference):
+    # pnpm appends the resolved peer dependencies in parentheses.
+    return reference.split("(", 1)[0]
+
+
 class AppViewBuildTest(unittest.TestCase):
     def test_private_package_and_frozen_dependency_graph(self):
         manifest = json.loads((ROOT / "appview/package.json").read_text())
@@ -52,7 +57,8 @@ class AppViewBuildTest(unittest.TestCase):
                 if name.startswith(("@atproto/", "@atproto-labs/")):
                     expected = f"file:vendor/{name[1:].replace('/', '-')}-{version}.tgz"
                     self.assertEqual(overrides.get(name, overrides.get(f"{name}@^{version}")), expected)
-                self.assertEqual(importer[name], {"specifier": expected, "version": expected})
+                self.assertEqual(importer[name]["specifier"], expected)
+                self.assertEqual(without_peers(importer[name]["version"]), expected)
 
         vendor = {key: value["resolution"] for key, value in runtime["packages"].items() if "@file:" in key}
         self.assertCountEqual(
@@ -65,9 +71,10 @@ class AppViewBuildTest(unittest.TestCase):
                 self.assertRegex(resolution["tarball"], r"^file:vendor/[^/]+\.tgz$")
                 self.assertRegex(resolution["integrity"], r"^sha512-[A-Za-z0-9+/]{86}==$")
 
-        bsky = f"@atproto/bsky@{importer['@atproto/bsky']['version']}"
+        bsky = f"@atproto/bsky@{importer['@atproto/bsky']['specifier']}"
         for section in ("packages", "snapshots"):
-            self.assertEqual([key for key in runtime[section] if key.startswith("@atproto/bsky@")], [bsky])
+            keys = [key for key in runtime[section] if key.startswith("@atproto/bsky@")]
+            self.assertEqual([without_peers(key) for key in keys], [bsky])
 
     def test_atproto_source_is_pinned_and_patched_before_build(self):
         script = (ROOT / "scripts/build-images").read_text()
