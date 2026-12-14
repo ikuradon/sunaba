@@ -96,7 +96,7 @@ save_inspect() {
 
 s3_backup() {
   local pds_inspect=$1 previous=${2:-}
-  local image=${SUNABA_RCLONE_IMAGE:-sha256:7b0a418f54905e51c15f0fd2ba2bfeb887a7ec6a9d95ca611f2c416c76ae4576}
+  local image=${SUNABA_RCLONE_IMAGE:-sha256:465f5bf90646eae95c58fe66c933e1c4e478185e1cbd4b57759bc0920740bfb2}
   [[ $image =~ ^sha256:[a-f0-9]{64}$ ]] || die 'SUNABA_RCLONE_IMAGE must be a local image ID'
   local name="sunaba-rehearsal-s3-$$" bucket status
   local -a previous_arg=()

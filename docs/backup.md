@@ -6,7 +6,7 @@
 
 ## 手動実行と保全範囲
 
-root で実行する。Bash、Python 3（SQLite 対応）、jq、GNU coreutils、Docker が必要。S3 の取得にはホストにある固定 rclone イメージ ID を使う。運用時に変更する場合は取得・監査済みのローカル ID を `SUNABA_RCLONE_IMAGE=sha256:…` に指定する。
+root で実行する。Bash、Python 3（SQLite 対応）、jq、GNU coreutils、Docker が必要。S3 の取得にはホストにある固定 rclone イメージ ID を使う。既定値は `rclone/rclone:1.76.1`（index digest `sha256:62dae32d3bf7a5d665b6bdb184ae8a154f94a4ef3481de0172d9f25768166134`、linux/amd64）のイメージ ID。ホストでは `docker pull rclone/rclone@sha256:62dae32d…` でダイジェスト指定で取得し、イメージ ID が既定値と一致することを確かめてからローカルタグを付けて保持する。未使用イメージを定期的に削除するジョブがあるホストでは、このイメージが削除されないようにする（消えるとバックアップは exit 125 で失敗する）。運用時に変更する場合は取得・監査済みのローカル ID を `SUNABA_RCLONE_IMAGE=sha256:…` に指定する。
 
 ```bash
 scripts/backup-production
