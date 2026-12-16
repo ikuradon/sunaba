@@ -12,6 +12,7 @@ import ssl
 import subprocess
 import sys
 import tempfile
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -47,15 +48,20 @@ init_backup() {
   touch "$work/.s3-rclone-env"
 }
 """)
+        self.offsite_conf = root / "offsite-rclone.conf"
         self.script.write_text(preamble + boundary + """case $TEST_BACKUP_MODE in
   failure) exit 7 ;;
-  success)
+  success|offsite-*)
     printf 'fixture' > "$work/data"
     printf '[{}, {}]\n' > "$work/s3-objects.json"
     s3_verified=1
+    mkdir -p "$daily"
     mv "$work" "$generation"
     generation_finished=1
-    ;;
+    local_done=1
+    ;;&
+  offsite-failed) exit 1 ;;
+  offsite-ok) offsite_success=1 ;;
 esac
 """)
 
@@ -63,20 +69,23 @@ esac
         result = subprocess.run(
             ["bash", self.script], capture_output=True, text=True,
             env={**os.environ, "TEST_BACKUP_MODE": mode, "TEST_BACKUP_ROOT": str(self.backup_root),
-                 "TEST_BACKUP_PROM": str(self.prom)},
+                 "TEST_BACKUP_PROM": str(self.prom), "SUNABA_BACKUP_OFFSITE_CONF": str(self.offsite_conf)},
         )
         self.assertEqual(result.returncode, expected_status, result.stderr)
         return result
 
-    def read_metrics(self):
+    def read_metrics(self, offsite=False):
         self.assertEqual(self.prom.stat().st_mode & 0o777, 0o644)
         self.assertEqual(list(self.prom.parent.iterdir()), [self.prom])
         metrics = {key.removeprefix("sunaba_backup_"): int(value)
                    for key, value in (line.split() for line in self.prom.read_text().splitlines())}
-        self.assertEqual(set(metrics), {
+        expected = {
             "success", "last_success_timestamp_seconds", "duration_seconds",
             "size_bytes", "s3_verified_objects", "free_bytes",
-        })
+        }
+        if offsite:
+            expected |= {"offsite_success", "offsite_last_success_timestamp_seconds"}
+        self.assertEqual(set(metrics), expected)
         self.assertGreater(metrics["free_bytes"], 0)
         self.assertGreaterEqual(metrics["duration_seconds"], 0)
         return metrics
@@ -103,6 +112,30 @@ esac
         failed = self.read_metrics()
         self.assertEqual(failed["success"], 0)
         self.assertEqual(failed["last_success_timestamp_seconds"], succeeded["last_success_timestamp_seconds"])
+
+    def test_offsite_metrics_only_when_configured(self):
+        self.run_backup("success", 0)
+        self.assertEqual(len(list(self.backup_root.glob("daily/*-production"))), 1)
+        self.assertEqual(list(self.backup_root.glob("*-production")), [])
+        self.offsite_conf.write_text("")
+        self.run_backup("failure", 7)
+        failed = self.read_metrics(offsite=True)
+        self.assertEqual((failed["offsite_success"], failed["offsite_last_success_timestamp_seconds"]), (0, 0))
+        self.assertGreater(failed["last_success_timestamp_seconds"], 0)
+
+        time.sleep(1.1)
+        self.run_backup("offsite-ok", 0)
+        ok = self.read_metrics(offsite=True)
+        self.assertEqual((ok["success"], ok["offsite_success"]), (1, 1))
+        self.assertGreater(ok["offsite_last_success_timestamp_seconds"], 0)
+
+        # The local generation still counts when only the off-site copy fails.
+        time.sleep(1.1)
+        self.run_backup("offsite-failed", 1)
+        partial = self.read_metrics(offsite=True)
+        self.assertEqual((partial["success"], partial["offsite_success"]), (1, 0))
+        self.assertGreater(partial["last_success_timestamp_seconds"], ok["last_success_timestamp_seconds"])
+        self.assertEqual(partial["offsite_last_success_timestamp_seconds"], ok["offsite_last_success_timestamp_seconds"])
 
     def test_unwritable_textfile_preserves_backup_exit_status(self):
         self.prom.parent.rmdir()

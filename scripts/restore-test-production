@@ -11,9 +11,16 @@ esac
 backup_projects=(sunaba-prod)
 if [[ $mode = pre-cutover* ]]; then backup_projects=(sunaba-io sunaba-network); fi
 init_backup rehearsal
-generation=${1:-$(find "$backup_root" -maxdepth 1 -type d -name "*-$mode" | sort | tail -1)}
-[[ $generation = "$backup_root/"* && ${generation#"$backup_root/"} =~ ^[0-9]{8}T[0-9]{6}Z-$mode$ &&
-   -d $generation && ! -L $generation ]] || die 'No matching backup generation'
+# Production generations live in daily/ (kept 14 dates) or archive/ (kept by hand);
+# the legacy ones stay at the top of the backup root.
+search=$backup_root location=''
+if [[ $mode = production ]]; then search=$backup_root/daily location='(daily|archive)/'; fi
+generation=${1:-}
+if [[ -z $generation && -d $search ]]; then
+  generation=$(find "$search" -mindepth 1 -maxdepth 1 -type d -name "[0-9]*-$mode" | sort | tail -1)
+fi
+[[ $generation = "$backup_root/"* && ${generation#"$backup_root/"} =~ ^$location[0-9]{8}T[0-9]{6}Z-$mode$ &&
+   -d $generation && ! -L $generation && ! -L ${generation%/*} ]] || die 'No matching backup generation'
 # Pick a saved container description by its Compose project and service labels.
 inspect_file() {
   local file match=

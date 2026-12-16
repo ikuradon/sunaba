@@ -7,8 +7,18 @@ project=sunaba-prod
 backup_projects=("$project")
 deployment=$SUNABA_DEPLOY_DIR
 stamp=$(date -u +%Y%m%dT%H%M%SZ)
-generation=$backup_root/$stamp-production
+daily=$backup_root/daily
+generation=$daily/$stamp-production
+# The off-site copy runs only when its rclone config exists (see docs/backup.md).
+offsite_conf=${SUNABA_BACKUP_OFFSITE_CONF:-/etc/sunaba-backup/offsite-rclone.conf}
+offsite_remote=sunaba-offsite
+offsite_configured=0
+if [[ -e $offsite_conf || -L $offsite_conf ]]; then offsite_configured=1; fi
 SECONDS=0
+
+previous_metric() {
+  awk -v name="sunaba_backup_$1" '$1 == name && $2 ~ /^[0-9]+$/ { found = $2; exit } END { print found + 0 }' "$prom"
+}
 
 write_backup_metrics() (
   local rc=$1 prom=$SUNABA_BACKUP_METRICS
@@ -16,12 +26,19 @@ write_backup_metrics() (
   local success=0 size=0 free verified=0 last_success=0 tmp
   local duration=$SECONDS
   local inventory_dir=${work:-}
-  if ((rc == 0)); then
+  local offsite=0 offsite_last=0
+  # A failed off-site copy does not undo the local generation.
+  if ((rc == 0)) || [[ ${local_done:-} == 1 ]]; then
     success=1
     last_success=$(date +%s) || return 1
   elif [[ -r $prom ]]; then
-    last_success=$(awk '$1 == "sunaba_backup_last_success_timestamp_seconds" && $2 ~ /^[0-9]+$/ { print $2; exit }' "$prom") || return 1
-    last_success=${last_success:-0}
+    last_success=$(previous_metric last_success_timestamp_seconds) || return 1
+  fi
+  if [[ ${offsite_success:-} == 1 ]]; then
+    offsite=1
+    offsite_last=$(date +%s) || return 1
+  elif [[ -r $prom ]]; then
+    offsite_last=$(previous_metric offsite_last_success_timestamp_seconds) || return 1
   fi
   if [[ ${generation_finished:-} == 1 ]]; then
     inventory_dir=$generation
@@ -36,13 +53,17 @@ write_backup_metrics() (
   {
     printf 'sunaba_backup_success %s\nsunaba_backup_last_success_timestamp_seconds %s\n' "$success" "$last_success" &&
       printf 'sunaba_backup_duration_seconds %s\nsunaba_backup_size_bytes %s\nsunaba_backup_s3_verified_objects %s\nsunaba_backup_free_bytes %s\n' \
-        "$duration" "$size" "$verified" "$free"
+        "$duration" "$size" "$verified" "$free" &&
+      if [[ $offsite_configured == 1 ]]; then
+        printf 'sunaba_backup_offsite_success %s\nsunaba_backup_offsite_last_success_timestamp_seconds %s\n' \
+          "$offsite" "$offsite_last"
+      fi
   } > "$tmp" && chmod 0644 "$tmp" && mv -fT -- "$tmp" "$prom"
 )
 
 on_backup_exit() {
   local rc=$?
-  if ((rc)) && [[ -n ${work:-} ]]; then
+  if ((rc)) && [[ -n ${work:-} && -d $work ]]; then
     rm -f "$work/.s3-rclone-env" || true
     printf 'Incomplete backup: %s\n' "$work" >&2
   fi
@@ -87,36 +108,20 @@ done < <(docker ps -aq --filter "label=com.docker.compose.project=$project") > "
 pds_backup "$deployment/data/pds"
 db_backup "$pg" relay tap appview bsync ozone
 checkpoint
-previous=$(find "$backup_root" -maxdepth 1 -type d -name '*-production' | sort | tail -1)
+install -d -m 0700 "$daily"
+previous=$(find "$daily" -mindepth 1 -maxdepth 1 -type d -name '*-production' | sort | tail -1)
 s3_backup "$work/pds-container.json" "$previous" /etc/sunaba-backup/r2-credentials.json
-finish_backup "$backup_root/$stamp-production"
+finish_backup "$generation"
 generation_finished=1
+python3 "$backup_scripts/backup-retention.py" local "$daily" "${generation##*/}"
+local_done=1
 
-# Keep one daily generation for each of the latest 14 backup dates and
-# one generation from each of the latest eight ISO weeks.
-python3 - "$backup_root" <<'PY'
-from datetime import datetime
-from pathlib import Path
-import re
-import shutil
-import sys
-
-dates = set()
-weeks = set()
-for path in sorted(Path(sys.argv[1]).glob("*-production"), reverse=True):
-    if path.is_symlink() or not (path / "SHA256SUMS").is_file():
-        continue
-    if not re.fullmatch(r"\d{8}T\d{6}Z-production", path.name):
-        continue
-    date = datetime.strptime(path.name[:8], "%Y%m%d").date()
-    week = date.isocalendar()[:2]
-    daily = date not in dates and len(dates) < 14
-    weekly = week not in weeks and len(weeks) < 8
-    if daily or weekly:
-        dates.add(date)
-        weeks.add(week)
-    else:
-        retired = path.with_name(f".deleting-{path.name}")
-        path.rename(retired)
-        shutil.rmtree(retired)
-PY
+if [[ $offsite_configured == 1 ]]; then
+  # Run in a subshell so errexit stays active inside it and a failure is caught here.
+  set +e
+  (set -e; offsite_backup "$generation")
+  offsite_rc=$?
+  set -e
+  ((offsite_rc == 0)) || die "Off-site copy failed for $generation"
+  offsite_success=1
+fi
