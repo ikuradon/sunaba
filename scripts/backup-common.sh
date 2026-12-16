@@ -24,6 +24,10 @@ init_backup() {
   else
     find "$backup_root" -mindepth 1 -maxdepth 1 -type d \
       \( -name '.partial.????????' -o -name '.deleting-*-production' \) -mmin +1440 -exec rm -r -- {} +
+    if [[ -d $backup_root/daily && ! -L $backup_root/daily ]]; then
+      find "$backup_root/daily" -mindepth 1 -maxdepth 1 -type d -name '.deleting-*-production' -mmin +1440 \
+        -exec rm -r -- {} +
+    fi
     work=$(mktemp -d "$backup_root/.partial.XXXXXXXX")
   fi
 }
@@ -94,10 +98,16 @@ save_inspect() {
   docker inspect "$1" > "$2"
 }
 
-s3_backup() {
-  local pds_inspect=$1 previous=${2:-}
+rclone_image() {
   local image=${SUNABA_RCLONE_IMAGE:-sha256:465f5bf90646eae95c58fe66c933e1c4e478185e1cbd4b57759bc0920740bfb2}
   [[ $image =~ ^sha256:[a-f0-9]{64}$ ]] || die 'SUNABA_RCLONE_IMAGE must be a local image ID'
+  printf '%s\n' "$image"
+}
+
+s3_backup() {
+  local pds_inspect=$1 previous=${2:-}
+  local image
+  image=$(rclone_image)
   local name="sunaba-rehearsal-s3-$$" bucket status
   local -a previous_arg=()
   if [[ -n $previous ]]; then previous_arg+=("$previous"); fi
@@ -152,4 +162,35 @@ finish_backup() {
   mv -T "$work" "$dest"
   sync -f "$backup_root"
   printf '%s\n' "$dest"
+}
+
+# Copy a finished generation to the off-site rclone crypt remote, check it by
+# downloading, then prune the off-site copies with the local retention rule.
+# SHA256SUMS goes last and is removed first, so it marks a complete copy.
+offsite_backup() {
+  local generation=$1 conf=$offsite_conf name=${1##*/} image state old
+  [[ -f $conf && ! -L $conf ]] || die "Off-site rclone config is not a regular file: $conf"
+  [[ $(stat -c '%u %a' -- "$conf") == "$EUID 600" ]] || die 'Off-site rclone config must be owned by the backup user with mode 0600'
+  image=$(rclone_image)
+  local -a run=(docker run --rm --pull=never --memory=512m --label traefik.enable=false
+    --mount "type=bind,src=$conf,dst=/config/rclone.conf,readonly"
+    --mount "type=bind,src=$generation,dst=/backup,readonly"
+    "$image" --config /config/rclone.conf --contimeout 10s --timeout 60s --retries 3 --low-level-retries 10)
+  # Force data encryption on, whatever the config says.
+  local remote="$offsite_remote,no_data_encryption=false:daily"
+  "${run[@]}" listremotes --json |
+    jq -e --arg n "$offsite_remote" 'any(.[]; .name == $n and .type == "crypt")' > /dev/null ||
+    die "Off-site remote $offsite_remote is not an rclone crypt remote"
+  "${run[@]}" copy --transfers 4 --exclude /SHA256SUMS /backup "$remote/$name"
+  "${run[@]}" copyto /backup/SHA256SUMS "$remote/$name/SHA256SUMS"
+  "${run[@]}" check --download /backup "$remote/$name"
+  local listing prune
+  listing=$("${run[@]}" lsf -R --max-depth 2 "$remote")
+  prune=$(python3 "$backup_scripts/backup-retention.py" remote "$name" <<< "$listing")
+  while read -r state old; do
+    [[ -n $old ]] || continue
+    if [[ $state == complete ]]; then "${run[@]}" deletefile "$remote/$old/SHA256SUMS"; fi
+    "${run[@]}" purge "$remote/$old"
+    printf 'Pruned off-site %s\n' "$old"
+  done <<< "$prune"
 }

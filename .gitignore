@@ -10,3 +10,4 @@
 *.pfx
 
 /env/.staging-ozone.lock
+__pycache__/
