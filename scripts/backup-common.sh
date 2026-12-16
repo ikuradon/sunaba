@@ -166,7 +166,8 @@ finish_backup() {
 
 # Copy a finished generation to the off-site rclone crypt remote, check it by
 # downloading, then prune the off-site copies with the local retention rule.
-# SHA256SUMS goes last and is removed first, so it marks a complete copy.
+# SHA256SUMS goes last, only after the data checks out, and is removed first,
+# so it marks a complete, verified copy.
 offsite_backup() {
   local generation=$1 conf=$offsite_conf name=${1##*/} image state old
   [[ -f $conf && ! -L $conf ]] || die "Off-site rclone config is not a regular file: $conf"
@@ -176,14 +177,18 @@ offsite_backup() {
     --mount "type=bind,src=$conf,dst=/config/rclone.conf,readonly"
     --mount "type=bind,src=$generation,dst=/backup,readonly"
     "$image" --config /config/rclone.conf --contimeout 10s --timeout 60s --retries 3 --low-level-retries 10)
-  # Force data encryption on, whatever the config says.
-  local remote="$offsite_remote,no_data_encryption=false:daily"
+  # Force data and name encryption on, whatever the config says.
+  local remote="$offsite_remote,no_data_encryption=false,filename_encryption=standard,directory_name_encryption=true:daily"
   "${run[@]}" listremotes --json |
     jq -e --arg n "$offsite_remote" 'any(.[]; .name == $n and .type == "crypt")' > /dev/null ||
     die "Off-site remote $offsite_remote is not an rclone crypt remote"
   "${run[@]}" copy --transfers 4 --exclude /SHA256SUMS /backup "$remote/$name"
+  "${run[@]}" check --download --exclude /SHA256SUMS /backup "$remote/$name"
   "${run[@]}" copyto /backup/SHA256SUMS "$remote/$name/SHA256SUMS"
-  "${run[@]}" check --download /backup "$remote/$name"
+  if ! "${run[@]}" check --download --include /SHA256SUMS /backup "$remote/$name"; then
+    "${run[@]}" deletefile "$remote/$name/SHA256SUMS" || true
+    die "Off-site SHA256SUMS does not match for $name"
+  fi
   local listing prune
   listing=$("${run[@]}" lsf -R --max-depth 2 "$remote")
   prune=$(python3 "$backup_scripts/backup-retention.py" remote "$name" <<< "$listing")

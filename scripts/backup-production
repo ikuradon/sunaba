@@ -63,7 +63,7 @@ write_backup_metrics() (
 
 on_backup_exit() {
   local rc=$?
-  if ((rc)) && [[ -n ${work:-} ]]; then
+  if ((rc)) && [[ -n ${work:-} && -d $work ]]; then
     rm -f "$work/.s3-rclone-env" || true
     printf 'Incomplete backup: %s\n' "$work" >&2
   fi
@@ -113,7 +113,7 @@ previous=$(find "$daily" -mindepth 1 -maxdepth 1 -type d -name '*-production' | 
 s3_backup "$work/pds-container.json" "$previous" /etc/sunaba-backup/r2-credentials.json
 finish_backup "$generation"
 generation_finished=1
-python3 "$backup_scripts/backup-retention.py" local "$daily"
+python3 "$backup_scripts/backup-retention.py" local "$daily" "${generation##*/}"
 local_done=1
 
 if [[ $offsite_configured == 1 ]]; then

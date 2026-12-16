@@ -96,12 +96,13 @@ python3 /usr/local/libexec/sunaba-backup/backup-s3-inventory.py verify \
 
 ## off-site 複製
 
-`/etc/sunaba-backup/offsite-rclone.conf`（`SUNABA_BACKUP_OFFSITE_CONF` で変更可）があると、`daily/` の整理の後に新しい世代を rclone の crypt remote `sunaba-offsite` の `daily/<世代名>/` へ複製する。ファイルが無ければ複製しない。ファイルは root 所有 0600 の通常ファイルとし、`sunaba-offsite` は種類 `crypt` でなければ失敗する。データの暗号化は設定にかかわらず有効にする。rclone は S3 取得と同じ固定イメージで動かす。
+`/etc/sunaba-backup/offsite-rclone.conf`（`SUNABA_BACKUP_OFFSITE_CONF` で変更可）があると、`daily/` の整理の後に新しい世代を rclone の crypt remote `sunaba-offsite` の `daily/<世代名>/` へ複製する。ファイルが無ければ複製しない。ファイルは root 所有 0600 の通常ファイルとし、`sunaba-offsite` は種類 `crypt` でなければ失敗する。データとファイル名・ディレクトリ名の暗号化は設定にかかわらず有効にする（`filename_encryption = standard`、`directory_name_encryption = true` で読み書きする）。rclone は S3 取得と同じ固定イメージで動かす。
 
 - 複製先は専用のバケット（PDS の blob とは別）にし、資格情報はそのバケットだけに読み書きできるものにする。バケット作成権限は不要なので、下位の S3 remote に `no_check_bucket = true` を指定する。
-- `SHA256SUMS` 以外を送った後に `SHA256SUMS` を送り、完成の印とする。次に `rclone check --download` で全ファイルを取得・復号して元と照合する。
+- `SHA256SUMS` 以外を送り、`rclone check --download` で全ファイルを取得・復号して元と照合する。一致した後に `SHA256SUMS` を送って照合し、完成の印とする。照合に失敗した `SHA256SUMS` は消す。
 - 照合に成功した場合だけ、off-site の世代をローカルと同じ規則（直近 14 のバックアップ日の最新世代）で整理する。消す世代は `SHA256SUMS` を先に消してから全体を消す。`SHA256SUMS` の無い途中の写しは今回の世代以外すべて消す。
 - off-site の失敗はローカル世代を取り消さない。`sunaba_backup_success` は 1 のままで、サービスは失敗として終わる（`OnFailure` が記録する）。
+- 指標は off-site の処理が終わってから書く。`sunaba_backup_duration_seconds` は off-site の送信と照合の時間を含む。
 - crypt のパスワード 2 つ（password・password2）を失うと写しは読めない。設定ファイルとは別の場所に控えを保管する。
 
 設定例（値はホスト上で記入する。`rclone obscure` で変換したパスワードを書く）:
@@ -132,6 +133,20 @@ docker run --rm --pull=never \
   sha256:465f5bf90646eae95c58fe66c933e1c4e478185e1cbd4b57759bc0920740bfb2 --config /config/rclone.conf \
   cat 'sunaba-offsite:daily/<世代名>/SHA256SUMS' | cmp - '<保管先>/daily/<世代名>/SHA256SUMS'
 ```
+
+ホストを失った場合は、別のホストに同じ設定ファイル（資格情報と控えた password・password2）を root 0600 で置き、世代全体を取得してから通常の復元手順に進む。`<復元先>` は空の 0700 ディレクトリ:
+
+```bash
+install -d -m 0700 '<復元先>/daily/<世代名>'
+docker run --rm --pull=never \
+  --mount type=bind,src=/etc/sunaba-backup/offsite-rclone.conf,dst=/config/rclone.conf,readonly \
+  --mount type=bind,src='<復元先>/daily/<世代名>',dst=/restore \
+  sha256:465f5bf90646eae95c58fe66c933e1c4e478185e1cbd4b57759bc0920740bfb2 --config /config/rclone.conf \
+  copy 'sunaba-offsite:daily/<世代名>' /restore
+(cd '<復元先>/daily/<世代名>' && sha256sum --quiet -c SHA256SUMS)
+```
+
+その後、保管先を `<復元先>` にして `restore-test-production '<復元先>/daily/<世代名>'` で隔離復元を確かめる。
 
 ## S3 バケットの設定確認
 

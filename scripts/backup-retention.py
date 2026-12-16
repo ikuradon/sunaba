@@ -4,8 +4,8 @@ Keeps the newest complete generation of each of the latest 14 backup dates (UTC)
 A generation is complete when its SHA256SUMS exists. Only names that look like
 YYYYMMDDTHHMMSSZ-production are considered; anything else is left alone.
 
-  backup-retention.py local <daily-dir>
-      Delete local generations outside the window.
+  backup-retention.py local <daily-dir> <current-generation-name>
+      Delete local generations outside the window, never the current one.
   backup-retention.py remote <current-generation-name>
       Read `rclone lsf -R --max-depth 2` output on stdin and print the remote
       generations to delete as "complete <name>" or "partial <name>" lines.
@@ -30,13 +30,13 @@ def kept(complete):
     return keep
 
 
-def prune_local(daily):
+def prune_local(daily, current):
     complete = [
         path.name for path in daily.iterdir()
         if GENERATION.fullmatch(path.name) and not path.is_symlink() and path.is_dir()
         and (path / "SHA256SUMS").is_file()
     ]
-    for name in sorted(set(complete) - kept(complete)):
+    for name in sorted(set(complete) - kept(complete) - {current}):
         retired = daily / f".deleting-{name}"
         (daily / name).rename(retired)
         shutil.rmtree(retired)
@@ -63,13 +63,13 @@ def select_remote(current, lines):
 
 
 def main(argv):
-    if len(argv) == 3 and argv[1] == "local":
-        prune_local(Path(argv[2]))
+    if len(argv) == 4 and argv[1] == "local" and GENERATION.fullmatch(argv[3]):
+        prune_local(Path(argv[2]), argv[3])
     elif len(argv) == 3 and argv[1] == "remote" and GENERATION.fullmatch(argv[2]):
         for state, name in select_remote(argv[2], sys.stdin):
             print(state, name)
     else:
-        sys.exit("Usage: backup-retention.py local <daily-dir> | remote <current-generation>")
+        sys.exit("Usage: backup-retention.py local <daily-dir> <current-generation> | remote <current-generation>")
 
 
 if __name__ == "__main__":

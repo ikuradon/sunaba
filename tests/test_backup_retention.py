@@ -36,13 +36,15 @@ while args[i] in ("--config", "--contimeout", "--timeout", "--retries", "--low-l
 command, rest = args[i], args[i + 1:]
 with open(os.environ["FAKE_LOG"], "a") as log:
     log.write(json.dumps([command] + rest) + "\n")
-if command == os.environ.get("FAKE_FAIL"):
+failing = os.environ.get("FAKE_FAIL", "")
+if command == failing or (command == "check" and failing == "check-marker" and "--include" in rest):
     sys.exit(1)
 
 def resolve(path):
     if ":" in path:
         remote, sub = path.split(":", 1)
-        assert remote == "sunaba-offsite,no_data_encryption=false", remote
+        assert remote == ("sunaba-offsite,no_data_encryption=false,filename_encryption=standard,"
+                          "directory_name_encryption=true"), remote
         return Path(os.environ["FAKE_REMOTE"]) / sub
     for dst, src in mounts.items():
         if path == dst or path.startswith(dst + "/"):
@@ -50,6 +52,8 @@ def resolve(path):
     raise SystemExit(f"unmapped path {path}")
 
 positional = [a for a in rest if not a.startswith("-") and a not in ("4", "2", "/SHA256SUMS")]
+only_marker = "--include" in rest
+no_marker = "--exclude" in rest
 if command == "listremotes":
     print(os.environ.get("FAKE_REMOTES", '[{"name": "sunaba-offsite", "type": "crypt"}]'))
 elif command == "copy":
@@ -62,7 +66,10 @@ elif command == "copyto":
 elif command == "check":
     src, dst = map(resolve, positional)
     def tree(root):
-        return sorted(str(p.relative_to(root)) for p in root.rglob("*") if p.is_file())
+        names = sorted(str(p.relative_to(root)) for p in root.rglob("*") if p.is_file())
+        if only_marker:
+            return [n for n in names if n == "SHA256SUMS"]
+        return [n for n in names if n != "SHA256SUMS"] if no_marker else names
     same = tree(src) == tree(dst) and all(filecmp.cmp(src / n, dst / n, shallow=False) for n in tree(src))
     sys.exit(0 if same else 1)
 elif command == "lsf":
@@ -100,7 +107,8 @@ class RetentionTest(unittest.TestCase):
             (daily / generation_name(1, 3)).mkdir()  # incomplete: never counted or deleted
             (daily / "cutover-notes").mkdir()
             (daily / generation_name(17)).symlink_to(daily / generation_name(16))
-            subprocess.run([sys.executable, SCRIPTS / "backup-retention.py", "local", daily], check=True,
+            subprocess.run([sys.executable, SCRIPTS / "backup-retention.py", "local", daily, generation_name(16)],
+                           check=True,
                            capture_output=True)
             self.assertEqual(sorted(p.name for p in daily.iterdir()), sorted(
                 [generation_name(day) for day in range(3, 17)]
@@ -171,10 +179,11 @@ offsite_backup {self.generation}
         self.assertEqual((uploaded / "SHA256SUMS").read_text(), "sums\n")
         self.assertEqual((uploaded / "pds" / "account.sqlite").read_bytes(), b"db")
         order = [command[0] for command in self.commands()]
-        self.assertEqual(order[:5], ["listremotes", "copy", "copyto", "check", "lsf"])
-        self.assertIn("--download", self.commands()[3])
+        self.assertEqual(order[:6], ["listremotes", "copy", "check", "copyto", "check", "lsf"])
+        self.assertIn("--download", self.commands()[2])
+        self.assertIn("--download", self.commands()[4])
         # Complete copies lose their marker before the purge; the partial copy is purged directly.
-        self.assertEqual(order[5:], ["deletefile", "purge"] * 2 + ["purge"])
+        self.assertEqual(order[6:], ["deletefile", "purge"] * 2 + ["purge"])
 
     def test_refuses_remote_that_is_not_crypt(self):
         result = self.run_offsite(FAKE_REMOTES='[{"name": "sunaba-offsite", "type": "s3"}]')
@@ -187,8 +196,29 @@ offsite_backup {self.generation}
         self.old_copy(generation_name(1))
         result = self.run_offsite(FAKE_FAIL="check")
         self.assertNotEqual(result.returncode, 0)
-        self.assertEqual([command[0] for command in self.commands()], ["listremotes", "copy", "copyto", "check"])
+        self.assertEqual([command[0] for command in self.commands()], ["listremotes", "copy", "check"])
         self.assertTrue((self.remote / "daily" / generation_name(1) / "SHA256SUMS").exists())
+        # The unverified copy never gets its completion marker.
+        self.assertFalse((self.remote / "daily" / generation_name(17) / "SHA256SUMS").exists())
+
+    def test_failed_marker_check_removes_marker(self):
+        result = self.run_offsite(FAKE_FAIL="check-marker")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual([command[0] for command in self.commands()],
+                         ["listremotes", "copy", "check", "copyto", "check", "deletefile"])
+        self.assertFalse((self.remote / "daily" / generation_name(17) / "SHA256SUMS").exists())
+
+    def test_local_prune_keeps_current_generation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            daily = Path(directory)
+            names = [generation_name(day) for day in range(2, 16)] + [generation_name(1, 3)]
+            for name in names:
+                (daily / name).mkdir()
+                (daily / name / "SHA256SUMS").write_text("")
+            # The clock went back: the current generation is older than 14 other dates.
+            subprocess.run([sys.executable, SCRIPTS / "backup-retention.py", "local", daily, generation_name(1, 3)],
+                           check=True, capture_output=True)
+            self.assertEqual(sorted(p.name for p in daily.iterdir()), sorted(names))
 
     def test_rejects_config_readable_by_others(self):
         self.conf.chmod(0o644)
