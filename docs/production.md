@@ -66,7 +66,7 @@ MinIO の DNS を補助 Compose の `extra_hosts` で上書きするときだけ
 
 更新するときは、稼働中のイメージ ID と、現在の Compose・env を退避してから、変更するサービスだけを `up -d --no-deps --wait <サービス>` で再作成する。依存先として PDS・Web・Ozone を巻き込んで再作成しない。戻すときは退避したイメージとファイルを復元し、同じ順序で再作成する。AppView の worker（`dataplane`・`ingest`・`jetstream`・`labels`・`ops`）は `PRODUCTION_APPVIEW_INGEST_IMAGE`、API は `PRODUCTION_APPVIEW_IMAGE` でイメージを指定する。`ingest` が取り込み用テーブルを作るため、`ingest` の healthy を待ってから `jetstream` を更新する。
 
-R2 などの S3 互換ストレージを使う場合は `SUNABA_BLOB_BACKEND=r2` を設定し、`env/r2.env`（0600）に `SUNABA_R2_BUCKET`、`SUNABA_R2_ENDPOINT`、`SUNABA_R2_ACCESS_KEY_ID`、`SUNABA_R2_SECRET_ACCESS_KEY` を置く（リージョンは `auto`）。`scripts/production-compose` は `r2.env` が無い、またはモードが 0600 でなければ起動しない。
+R2 などの S3 互換ストレージを使う場合は `SUNABA_BLOB_BACKEND=r2` を設定し、`env/r2.env`（0600）に `SUNABA_R2_BUCKET`、`SUNABA_R2_ENDPOINT`、`SUNABA_R2_ACCESS_KEY_ID`、`SUNABA_R2_SECRET_ACCESS_KEY` を置く（リージョンは `auto`）。このとき `env/production.env` の `PDS_BLOBSTORE_S3_*` は使わないので書かない（MinIO 用の値は `config/production-minio.yaml` だけが読む）。`scripts/production-compose` は `r2.env` が無い、またはモードが 0600 でなければ起動しない。
 
 PostgreSQL を再作成すると、Ozone API の `LISTEN label_channel` 専用接続が失われ、ヘルスが正常でも新規ラベルが配信されないことがある。DB が healthy に戻ったら `scripts/production-compose restart --no-deps sunaba-prod-ozone` で Ozone API だけを再起動し、「Ozone ラベル配信の監視」の `listen_connected` が `true` に戻ることと、試験ラベルの付与・反映・解除を確認する。
 
