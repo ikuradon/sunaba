@@ -25,11 +25,11 @@ Compose project `sunaba-prod` の構成と、誰の環境でも使える運用�
 
 MinIO の DNS を補助 Compose の `extra_hosts` で上書きするときだけ使う `SUNABA_BLOB_HOST` と `SUNABA_BLOB_HOST_OVERRIDE` は、ホスト env ファイルではなく `env/production.env` に書く（`scripts/production-compose` がそこから読む）。`SUNABA_BLOB_BACKEND=r2` では使わない。
 
-アプリの秘密（`POSTGRES_PASSWORD`、`PDS_JWT_SECRET`、`OZONE_SIGNING_KEY_HEX` など）は `env/production.env`（0600）に置く。初回に `scripts/init-production` が一度だけ作る。値を端末やログに出さず、Compose の `config` を確認するときは `--quiet` か、必要な判定だけを出力する。
+アプリの秘密（`POSTGRES_PASSWORD`、`PDS_JWT_SECRET`、`OZONE_SIGNING_KEY_HEX` など）は `env/production.env`（0600）に置く。値を端末やログに出さず、Compose の `config` を確認するときは `--quiet` か、必要な判定だけを出力する。
 
 ## 初回の構築と更新
 
-0. 前提: 秘密の移行元として、旧構成の 2 project の env が必要になる。`scripts/init-production` は `$SUNABA_COMPOSE_ROOT` 配下の `sunaba-io/env/pds`、`sunaba-network/env/bsky`、`sunaba-network/env/ozone` から PDS・AppView・Ozone の値（`PDS_JWT_SECRET`、`BSKY_SERVICE_SIGNING_KEY`、`OZONE_SIGNING_KEY_HEX` など）を読み、`$SUNABA_DEPLOY_DIR/env/production.env` に書き出す（PostgreSQL・relay・Tap・bsync の認証情報は新規に生成する）。旧 env を持たない新規の環境では、`env/production.env.example` を `env/production.env` にコピーして 0600 にし、空欄の値を自分で用意して埋める（`init-production` は不要）。秘密はコードとして実行せず、端末やログに出さない。
+0. 前提: `env/production.env.example` を `env/production.env` にコピーして 0600 にし、空欄の値を自分で用意して埋める。秘密はコードとして実行せず、端末やログに出さない。
 1. ビルド用ホストで承認済み revision のイメージを作る。配布前後で linux/amd64 の順序付き RootFS の SHA-256 を照合する。
 
    ```bash
@@ -50,7 +50,6 @@ MinIO の DNS を補助 Compose の `extra_hosts` で上書きするときだけ
    docker image load -i sunaba-prod-ui.tar
    scripts/production-images verify core env/production-core.env
    scripts/production-images verify ui env/production-ui.env
-   scripts/init-production
    scripts/production-compose config --quiet
    scripts/production-compose config --format json | jq -e '
      .name == "sunaba-prod" and

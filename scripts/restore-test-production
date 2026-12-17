@@ -2,47 +2,24 @@
 backup_scripts=$(cd -- "$(dirname -- "$0")" && pwd)
 source "$backup_scripts/backup-common.sh"
 
-mode=production
-case ${1:-} in
-  --legacy) mode=pre-cutover; shift ;;
-  --legacy-local) mode=pre-cutover-local; shift ;;
-esac
-(( $# <= 1 )) || die 'Usage: restore-test-production [--legacy|--legacy-local] [generation]'
+(( $# <= 1 )) || die 'Usage: restore-test-production [generation]'
 backup_projects=(sunaba-prod)
-if [[ $mode = pre-cutover* ]]; then backup_projects=(sunaba-io sunaba-network); fi
 init_backup rehearsal
-# Production generations live in daily/ (kept 14 dates) or archive/ (kept by hand);
-# the legacy ones stay at the top of the backup root.
-search=$backup_root location=''
-if [[ $mode = production ]]; then search=$backup_root/daily location='(daily|archive)/'; fi
+# Generations live in daily/ (kept 14 dates) or archive/ (kept by hand).
 generation=${1:-}
-if [[ -z $generation && -d $search ]]; then
-  generation=$(find "$search" -mindepth 1 -maxdepth 1 -type d -name "[0-9]*-$mode" | sort | tail -1)
+if [[ -z $generation && -d $backup_root/daily ]]; then
+  generation=$(find "$backup_root/daily" -mindepth 1 -maxdepth 1 -type d -name '[0-9]*-production' | sort | tail -1)
 fi
-[[ $generation = "$backup_root/"* && ${generation#"$backup_root/"} =~ ^$location[0-9]{8}T[0-9]{6}Z-$mode$ &&
+[[ $generation = "$backup_root/"* && ${generation#"$backup_root/"} =~ ^(daily|archive)/[0-9]{8}T[0-9]{6}Z-production$ &&
    -d $generation && ! -L $generation && ! -L ${generation%/*} ]] || die 'No matching backup generation'
-# Pick a saved container description by its Compose project and service labels.
-inspect_file() {
-  local file match=
-  for file in "$generation"/inspect/*.json; do
-    if jq -e --arg p "$1" --arg s "$2" '.[0].Config.Labels as $l |
-        $l["com.docker.compose.project"] == $p and $l["com.docker.compose.service"] == $s' "$file" >/dev/null; then
-      [[ -z $match ]] || die "More than one $2 inspect file for $1"
-      match=$file
-    fi
-  done
-  [[ -n $match ]] || die "No $2 inspect file for $1"
-  printf '%s\n' "$match"
-}
 prefix=sunaba-rehearsal-$$
 pg=$prefix-pg
 pds=$prefix-pds
-ozone=$prefix-ozone
 network=$prefix-net
 cleanup() {
   local rc=$? name
   set +e
-  for name in "$ozone" "$pds" "$pg"; do
+  for name in "$pds" "$pg"; do
     if docker container inspect "$name" >/dev/null 2>&1; then
       docker logs "$name" > "$work/$name.log" 2>&1
       docker rm -fv "$name" >/dev/null || rc=1
@@ -80,29 +57,16 @@ for ((i=0; i<60; i++)); do
 done
 (( i < 60 )) || die 'Rehearsal PostgreSQL did not start'
 
-dbs=(relay tap appview bsync ozone)
-if [[ $mode = pre-cutover* ]]; then dbs=(moderation sync appview bgs carstore search); fi
-for db in "${dbs[@]}"; do
+for db in relay tap appview bsync ozone; do
   docker exec "$pg" createdb -U postgres "$db"
   docker exec -i "$pg" pg_restore -U postgres --exit-on-error --no-owner --no-privileges -d "$db" \
     < "$generation/postgres/$db.dump" > "$work/$db.restore.log" 2>&1
   python3 "$backup_scripts/backup-postgres.py" counts "$pg" "$db" > "$work/$db.counts"
-  if [[ -f $generation/postgres/$db.counts ]]; then
-    cmp -s "$generation/postgres/$db.counts" "$work/$db.counts" || die "Restored row counts differ for $db"
-  elif [[ $mode != pre-cutover-local ]]; then
-    die "Source row counts missing for $db"
-  fi
+  [[ -f $generation/postgres/$db.counts ]] || die "Source row counts missing for $db"
+  cmp -s "$generation/postgres/$db.counts" "$work/$db.counts" || die "Restored row counts differ for $db"
   printf 'pg_restore %s: OK\n' "$db"
 done
 checkpoint
-
-counts() {
-  docker exec -i "$pg" psql -XqAt -v ON_ERROR_STOP=1 -U postgres -d moderation <<'SQL'
-SELECT format('SELECT %L, count(*) FROM %I.%I', tablename, schemaname, tablename)
-FROM pg_tables WHERE schemaname = 'public' AND tablename NOT LIKE '%migration%' ORDER BY tablename
-\gexec
-SQL
-}
 
 wait_http() {
   local name=$1 port=$2
@@ -118,26 +82,7 @@ wait_http() {
   die "$name did not reach health"
 }
 
-if [[ $mode = pre-cutover* ]]; then
-  counts > "$work/moderation.before"
-  jq -r '.[0].Config.Env[] | select(test("^OZONE_(SERVER_DID|PUBLIC_URL|ADMIN_DIDS|ADMIN_PASSWORD|SIGNING_KEY_HEX|APPVIEW_URL|APPVIEW_DID)="))' \
-    "$(inspect_file sunaba-network moderation)" > "$work/ozone.env"
-  printf 'OZONE_DB_POSTGRES_URL=postgres://postgres:%s@%s/moderation\n' "$password" "$pg" >> "$work/ozone.env"
-  docker run -d --name "$ozone" "${docker_args[@]}" --memory=1g --env-file "$work/ozone.env" \
-    -e OZONE_PORT=3000 -e OZONE_DB_MIGRATE=1 -e OZONE_DID_PLC_URL=http://127.0.0.1:1 \
-    sunaba-staging/ozone:c03ed61597ac171a98832a9fc24a96728d48fcb310eab6fc74ac6b333863556d > /dev/null
-  wait_http "$ozone" 3000
-  echo 'Ozone migration and health: OK'
-  counts > "$work/moderation.after"
-  # New tables are expected. Report any old tables with changed row counts.
-  awk -F'|' 'NR==FNR {old[$1]=$2; next} $1 in old {if (old[$1]!=$2) print $1,old[$1],$2; delete old[$1]} END {for (t in old) print t, old[t], "missing"}' \
-    "$work/moderation.before" "$work/moderation.after" > "$work/moderation.diff"
-  [[ ! -s $work/moderation.diff ]] || die 'Ozone table counts changed; inspect moderation.diff'
-fi
-checkpoint
-
 pds_inspect=$generation/pds-container.json
-if [[ $mode = pre-cutover* ]]; then pds_inspect=$(inspect_file sunaba-io pds); fi
 pds_image=$(jq -r '.[0].Image' "$pds_inspect")
 jq -r '.[0].Config.Env[] | select(test("^PDS_(HOSTNAME|JWT_SECRET|ADMIN_PASSWORD|PLC_ROTATION_KEY_K256_PRIVATE_KEY_HEX|SERVICE_HANDLE_DOMAINS)="))' \
   "$pds_inspect" > "$work/pds.env"
@@ -152,13 +97,9 @@ pds_rehearse() {
   for db in "${sql_dbs[@]}"; do cp "$generation/pds/$db.sqlite" "$work/pds-data/"; done
   python3 "$backup_scripts/backup-pds.py" inspect "$work/pds-data" "$work/accounts.json" \
     "$work/$run-blobs.json" "$work/$run-missing-blobs.json"
-  if [[ -f $generation/pds-blob-references.json ]]; then
-    cmp -s "$generation/pds-blob-references.json" "$work/$run-blobs.json" || die "Restored actor blob references differ"
-  fi
-  if [[ -f $generation/pds-missing-blob-references.json ]]; then
-    cmp -s "$generation/pds-missing-blob-references.json" "$work/$run-missing-blobs.json" ||
-      die "Restored missing actor blob references differ"
-  fi
+  cmp -s "$generation/pds-blob-references.json" "$work/$run-blobs.json" || die "Restored actor blob references differ"
+  cmp -s "$generation/pds-missing-blob-references.json" "$work/$run-missing-blobs.json" ||
+    die "Restored missing actor blob references differ"
   # The rehearsal PDS has no network, so DID documents come only from the restored did_cache.
   # Accept cached entries of any age; the default maximum (one day) fails describeRepo for
   # accounts whose entry was last refreshed more than a day before the backup.
@@ -178,11 +119,5 @@ pds_rehearse() {
 }
 pds_rehearse "$pds_image" saved
 checkpoint
-if [[ $mode = pre-cutover* ]]; then
-  pds_rehearse sunaba-staging/pds:56a265473c54e76aa69902f73a6ec6eb44d90b49a40526a725bcf69ec3e22f93 next
-  cmp -s "$work/saved-api.json" "$work/next-api.json" || die 'Repo or blob API summary changed on the new PDS'
-fi
-if [[ $mode != pre-cutover-local ]]; then
-  python3 "$backup_scripts/backup-s3-inventory.py" verify "$generation" "$work/saved-blobs.json"
-fi
+python3 "$backup_scripts/backup-s3-inventory.py" verify "$generation" "$work/saved-blobs.json"
 checkpoint
