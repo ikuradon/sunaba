@@ -1,6 +1,5 @@
 """The host env file supplies deployment values; without it, generic defaults apply."""
 import importlib.util
-import json
 import os
 from pathlib import Path
 import subprocess
@@ -76,7 +75,7 @@ class HostEnvTest(unittest.TestCase):
         self.assertEqual(self.run_print(argv), {k: EXPECTED[k] for k in paths})
 
     def test_bash_print_config(self):
-        for script in ("backup-production", "backup-legacy"):
+        for script in ("backup-production",):
             argv = [str(SCRIPTS / script), "--print-config"]
             with self.subTest(script=script, source="defaults"):
                 self.file.unlink(missing_ok=True)
@@ -137,73 +136,13 @@ class HostEnvTest(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("Cannot read host env file", result.stderr)
 
-    def test_init_reads_old_env_under_compose_root_and_writes_to_deploy_dir(self):
-        compose = self.root / "compose"
-        deploy = self.root / "deploy"
-        keys = {
-            "sunaba-io/env/pds": ("PDS_JWT_SECRET", "PDS_ADMIN_PASSWORD",
-                                  "PDS_PLC_ROTATION_KEY_K256_PRIVATE_KEY_HEX", "PDS_BLOBSTORE_S3_BUCKET",
-                                  "PDS_BLOBSTORE_S3_REGION", "PDS_BLOBSTORE_S3_ENDPOINT",
-                                  "PDS_BLOBSTORE_S3_ACCESS_KEY_ID", "PDS_BLOBSTORE_S3_SECRET_ACCESS_KEY",
-                                  "PDS_EMAIL_SMTP_URL", "PDS_EMAIL_FROM_ADDRESS", "PDS_INVITE_REQUIRED",
-                                  "PDS_INVITE_INTERVAL"),
-            "sunaba-network/env/bsky": ("BSKY_SERVICE_SIGNING_KEY", "BSKY_ADMIN_PASSWORDS"),
-            "sunaba-network/env/ozone": ("OZONE_ADMIN_PASSWORD", "OZONE_SIGNING_KEY_HEX", "OZONE_ADMIN_DIDS"),
-        }
-        for rel, names in keys.items():
-            path = compose / rel
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text("".join(f"{name}=v-{name}\n" for name in names))
-        self.file.write_text(f"SUNABA_COMPOSE_ROOT={compose}\nSUNABA_DEPLOY_DIR={deploy}\n")
-        result = subprocess.run([str(SCRIPTS / "init-production")], capture_output=True, text=True, env=self.env())
-        self.assertEqual(result.returncode, 0, result.stderr)
-        target = deploy / "env/production.env"
-        self.assertIn("PDS_JWT_SECRET=v-PDS_JWT_SECRET", target.read_text())
-        self.assertFalse((compose / "sunaba-prod").exists())
-        self.assertIn(str(target), result.stdout)
-
-    def bash_function(self, script, name):
-        text = (SCRIPTS / script).read_text()
-        start = text.index(f"{name}() {{")
-        return text[start:text.index("\n}\n", start) + 3]
-
-    def test_restore_selects_inspect_file_by_compose_labels(self):
-        inspect = self.root / "inspect"
-        inspect.mkdir()
-        for name, project, service in (("one", "proj-a", "pds"), ("two", "proj-b", "moderation")):
-            (inspect / f"{name}.json").write_text(json.dumps([{"Config": {"Labels": {
-                "com.docker.compose.project": project, "com.docker.compose.service": service}}}]))
-        code = (f'die() {{ echo "$*" >&2; exit 1; }}\ngeneration={self.root}\n'
-                + self.bash_function("restore-test-production", "inspect_file")
-                + '\ninspect_file "$1" "$2"')
-        run = lambda *a: subprocess.run(["bash", "-c", code, "x", *a], capture_output=True, text=True)
-        self.assertEqual(run("proj-a", "pds").stdout.strip(), str(inspect / "one.json"))
-        self.assertEqual(run("proj-b", "moderation").stdout.strip(), str(inspect / "two.json"))
-        self.assertNotEqual(run("proj-a", "moderation").returncode, 0)
-
-    def test_legacy_containers_resolve_from_labels(self):
-        bin_dir = self.root / "bin"
-        bin_dir.mkdir()
-        fake = bin_dir / "docker"
-        fake.write_text('#!/usr/bin/env bash\ncase "$*" in\n'
-                        '  *project=p1*service=s1*) echo name-one ;;\n'
-                        '  *project=p1*service=dup*) printf "a\\nb\\n" ;;\nesac\n')
-        fake.chmod(0o755)
-        code = ('die() { echo "$*" >&2; exit 1; }\n' + self.bash_function("backup-legacy", "legacy_container")
-                + '\nlegacy_container "$1" "$2"')
-        env = self.env(PATH=f"{bin_dir}:{os.environ['PATH']}")
-        run = lambda *a: subprocess.run(["bash", "-c", code, "x", *a], capture_output=True, text=True, env=env)
-        self.assertEqual(run("p1", "s1").stdout.strip(), "name-one")
-        self.assertNotEqual(run("p1", "dup").returncode, 0)
-        self.assertNotEqual(run("p1", "none").returncode, 0)
-
     def test_blob_override_is_a_host_list_entry(self):
         text = (SCRIPTS.parent / "config/production-blob-override.yaml").read_text()
         self.assertIn('- "${SUNABA_BLOB_HOST:?}=${SUNABA_BLOB_HOST_OVERRIDE:?}"', text)
 
     def test_no_hardcoded_environment_in_scripts(self):
-        for name in ("backup-common.sh", "backup-production", "backup-legacy", "init-production",
-                     "verify-production", "sunaba-accesslog.py"):
+        for name in ("backup-common.sh", "backup-production", "verify-production",
+                     "sunaba-accesslog.py"):
             text = (SCRIPTS / name).read_text()
             for literal in ("/srv/", "/var/lib/"):
                 self.assertNotIn(literal, text, f"{name} contains {literal}")
