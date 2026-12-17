@@ -140,6 +140,15 @@ class HostEnvTest(unittest.TestCase):
         text = (SCRIPTS.parent / "config/production-blob-override.yaml").read_text()
         self.assertIn('- "${SUNABA_BLOB_HOST:?}=${SUNABA_BLOB_HOST_OVERRIDE:?}"', text)
 
+    def test_minio_blob_keys_are_only_required_for_minio(self):
+        root = SCRIPTS.parent
+        self.assertNotIn("PDS_BLOBSTORE_S3_", (root / "compose.production.yaml").read_text())
+        self.assertIn("${PDS_BLOBSTORE_S3_BUCKET:?}", (root / "config/production-minio.yaml").read_text())
+        wrapper = (SCRIPTS / "production-compose").read_text()
+        self.assertIn("minio:) files+=(-f config/production-minio.yaml)", wrapper)
+        self.assertIn("minio:?*) files+=(-f config/production-minio.yaml -f config/production-blob-override.yaml)",
+                      wrapper)
+
     def test_no_hardcoded_environment_in_scripts(self):
         for name in ("backup-common.sh", "backup-production", "verify-production",
                      "sunaba-accesslog.py"):
