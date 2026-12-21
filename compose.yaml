@@ -9,10 +9,10 @@ x-appview: &appview
     - ./certs/ca.pem:/ca.pem:ro
 x-appview-api: &appview-api
   <<: *appview
-  image: sunaba-appview:fec4a5d4f60410f4b753ae7cd4692db1239c1056-api
+  image: sunaba-appview:c359beb45a1565b88ccae524c5ba6215e45d2bff-api
 x-appview-ingest: &appview-ingest
   <<: *appview
-  image: sunaba-appview-ingest:fec4a5d4f60410f4b753ae7cd4692db1239c1056-worker
+  image: sunaba-appview-ingest:c359beb45a1565b88ccae524c5ba6215e45d2bff-worker
 x-bsky-env: &bsky-env
   NODE_EXTRA_CA_CERTS: /ca.pem
   DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD:?run scripts/init-local}@postgres/appview
