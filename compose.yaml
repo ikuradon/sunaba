@@ -102,7 +102,7 @@ services:
       test: [CMD, node, -e, "fetch('http://127.0.0.1:3000/_health').then(r=>{if(!r.ok)process.exitCode=1})"]
   pds:
     <<: *network
-    image: ghcr.io/bluesky-social/pds@sha256:56a265473c54e76aa69902f73a6ec6eb44d90b49a40526a725bcf69ec3e22f93
+    image: ghcr.io/bluesky-social/pds@sha256:3d8625e1294ccd4642fdc9a1e23eb6f502847e582f9599262761beaac57dbdfa
     depends_on:
       coredns: {condition: service_healthy}
       plc: {condition: service_healthy}
