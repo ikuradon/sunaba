@@ -177,7 +177,7 @@ services:
       retries: 20
   bsync:
     <<: *network
-    image: ghcr.io/bluesky-social/atproto@sha256:c49abbf03b4ba405f57f929656220b8c2cbc6e9224739ee32eb3983688b1fb86
+    image: ghcr.io/bluesky-social/atproto@sha256:298ee2739e263517c0a63f15a53d81ee044a6df4feffe07590e2ab7bc1f1b496
     depends_on:
       postgres: {condition: service_healthy}
     environment:
@@ -238,7 +238,7 @@ services:
   ozone:
     <<: *network
     profiles: [moderation]
-    image: ghcr.io/bluesky-social/atproto@sha256:7f999d41d1440e59c63aad8e2a4265504c284eb12f00420855f2c51dcfd9c9b4
+    image: ghcr.io/bluesky-social/atproto@sha256:5a8a12a58fecf2286b89622ad657fffe66caee89ed5af1b4d9b47eb16aab82c9
     depends_on:
       api: {condition: service_healthy}
     environment:

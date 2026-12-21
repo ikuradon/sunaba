@@ -18,10 +18,10 @@ groups() {
         'PDS ghcr.io/bluesky-social/pds@sha256:56a265473c54e76aa69902f73a6ec6eb44d90b49a40526a725bcf69ec3e22f93' \
         'RELAY sunaba-relay:c6fa5eee6ba5edfd8f07f6e99ae9b27f39071a65' \
         'TAP sunaba-tap:c6fa5eee6ba5edfd8f07f6e99ae9b27f39071a65' \
-        'BSYNC ghcr.io/bluesky-social/atproto@sha256:c49abbf03b4ba405f57f929656220b8c2cbc6e9224739ee32eb3983688b1fb86' \
+        'BSYNC ghcr.io/bluesky-social/atproto@sha256:298ee2739e263517c0a63f15a53d81ee044a6df4feffe07590e2ab7bc1f1b496' \
         "APPVIEW_API sunaba-appview:${app_rev}-api" \
         "APPVIEW_INGEST sunaba-appview-ingest:${app_rev}-worker" \
-        'OZONE ghcr.io/bluesky-social/atproto@sha256:7f999d41d1440e59c63aad8e2a4265504c284eb12f00420855f2c51dcfd9c9b4'
+        'OZONE ghcr.io/bluesky-social/atproto@sha256:5a8a12a58fecf2286b89622ad657fffe66caee89ed5af1b4d9b47eb16aab82c9'
       ;;
     ui)
       printf '%s\n' \
