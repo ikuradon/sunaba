@@ -133,7 +133,7 @@ services:
     healthcheck: *node-health
   relay:
     <<: *network
-    image: sunaba-relay:c6fa5eee6ba5edfd8f07f6e99ae9b27f39071a65
+    image: sunaba-relay:1d18feb3822471dc3d2185a29e79d88bc8d4ae92
     pull_policy: never
     depends_on:
       postgres: {condition: service_healthy}
@@ -154,7 +154,7 @@ services:
       retries: 20
   tap:
     <<: *network
-    image: sunaba-tap:c6fa5eee6ba5edfd8f07f6e99ae9b27f39071a65
+    image: sunaba-tap:1d18feb3822471dc3d2185a29e79d88bc8d4ae92
     depends_on:
       relay: {condition: service_healthy}
       traefik: {condition: service_healthy}

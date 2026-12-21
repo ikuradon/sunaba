@@ -6,7 +6,7 @@ cd "$(dirname "$0")/.."
 root=$PWD
 cache=${SUNABA_BUILD_CACHE:-$HOME/.cache/sunaba-build}
 app_rev=c359beb45a1565b88ccae524c5ba6215e45d2bff
-relay_rev=c6fa5eee6ba5edfd8f07f6e99ae9b27f39071a65
+relay_rev=1d18feb3822471dc3d2185a29e79d88bc8d4ae92
 plc_rev=9137bfec3c34d5003e35d26cabb7bb172610f2d8
 social_rev=ecc165756acdf73cc54cbd5482b8f54c6e29a8b9
 ozone_rev=c8d2d9e767135afb7b1a5a97f7b012d2892aa5d1
@@ -53,6 +53,10 @@ checkout() {
   git -C "$cache/$name" archive "$sha" | tar -x -C "$context/$name"
 }
 
+build_relay() {
+  docker build -f images/relay.Dockerfile -t "sunaba-relay:$relay_rev" "$context/indigo"
+}
+
 build_tap() {
   docker build -f images/tap.Dockerfile --label "org.opencontainers.image.revision=$relay_rev" \
     -t "sunaba-tap:$relay_rev" "$context/indigo"
@@ -64,13 +68,13 @@ case "$target" in
     checkout plc https://github.com/did-method-plc/did-method-plc.git "$plc_rev"
     docker build -f images/plc.Dockerfile -t "sunaba-plc:$plc_rev" "$context/plc"
     checkout indigo https://github.com/bluesky-social/indigo.git "$relay_rev"
-    docker build -f images/relay.Dockerfile -t "sunaba-relay:$relay_rev" "$context/indigo"
+    build_relay
     build_tap
     "$root/scripts/build-images" appview
     ;;
-  tap)
+  relay|tap)
     checkout indigo https://github.com/bluesky-social/indigo.git "$relay_rev"
-    build_tap
+    build_$target
     ;;
   appview|appview-api|appview-ingest|appview-cdn)
     checkout atproto https://github.com/bluesky-social/atproto.git "$app_rev"
@@ -161,5 +165,5 @@ case "$target" in
       --build-arg "EXPO_PUBLIC_DEFAULT_FEEDS_DID=did:web:feeds.$SUNABA_DOMAIN" \
       "$context/social-app"
     ;;
-  *) echo "usage: $0 [core|tap|appview|appview-api|appview-cdn|appview-ingest|ozone|social-app|staging-ozone DID|staging-social-app DID|production-ozone|production-social-app]" >&2; exit 2 ;;
+  *) echo "usage: $0 [core|relay|tap|appview|appview-api|appview-cdn|appview-ingest|ozone|social-app|staging-ozone DID|staging-social-app DID|production-ozone|production-social-app]" >&2; exit 2 ;;
 esac

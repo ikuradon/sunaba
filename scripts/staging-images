@@ -16,8 +16,8 @@ groups() {
       printf '%s\n' \
         'POSTGRES postgres@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d' \
         'PDS ghcr.io/bluesky-social/pds@sha256:3d8625e1294ccd4642fdc9a1e23eb6f502847e582f9599262761beaac57dbdfa' \
-        'RELAY sunaba-relay:c6fa5eee6ba5edfd8f07f6e99ae9b27f39071a65' \
-        'TAP sunaba-tap:c6fa5eee6ba5edfd8f07f6e99ae9b27f39071a65' \
+        'RELAY sunaba-relay:1d18feb3822471dc3d2185a29e79d88bc8d4ae92' \
+        'TAP sunaba-tap:1d18feb3822471dc3d2185a29e79d88bc8d4ae92' \
         'BSYNC ghcr.io/bluesky-social/atproto@sha256:298ee2739e263517c0a63f15a53d81ee044a6df4feffe07590e2ab7bc1f1b496' \
         "APPVIEW_API sunaba-appview:${app_rev}-api" \
         "APPVIEW_INGEST sunaba-appview-ingest:${app_rev}-worker" \
