@@ -6,7 +6,7 @@ scripts/staging-compose --profile moderation ps --format json --status running |
   python3 -c '
 import json
 import sys
-expected = set("postgres plc-postgres staging-plc staging-pds staging-relay tap bsync dataplane staging-api ingest staging-ozone labels".split())
+expected = set("postgres plc-postgres staging-plc staging-pds staging-relay tap bsync dataplane staging-api ingest staging-ozone staging-ozone-daemon labels".split())
 healthy = {entry["Service"] for entry in map(json.loads, sys.stdin) if entry["Health"] == "healthy"}
 missing = expected - healthy
 if missing:

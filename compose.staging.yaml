@@ -406,7 +406,7 @@ services:
     pull_policy: never
     depends_on:
       staging-api: {condition: service_healthy}
-    environment:
+    environment: &staging-ozone-env
       OZONE_PORT: "3000"
       OZONE_PUBLIC_URL: https://mod.staging.sunaba.network
       OZONE_SERVER_DID: ${OZONE_DID:-}
@@ -415,10 +415,28 @@ services:
       OZONE_SIGNING_KEY_HEX: ${OZONE_SIGNING_KEY_HEX}
       OZONE_DID_PLC_URL: https://plc.staging.sunaba.network
       OZONE_APPVIEW_URL: https://api.staging.sunaba.network
+      OZONE_APPVIEW_PUSH_EVENTS: "true"
       OZONE_APPVIEW_DID: did:web:api.staging.sunaba.network
       OZONE_DB_POSTGRES_URL: postgres://postgres:${POSTGRES_PASSWORD:?}@postgres/ozone
       OZONE_DB_MIGRATE: "1"
     healthcheck: *node-health
+  staging-ozone-daemon:
+    mem_limit: 512m
+    profiles: [moderation]
+    image: ${STAGING_OZONE_IMAGE:?load env/staging-core.env}
+    pull_policy: never
+    command: [node, --enable-source-maps, --import=./tracer.ts, daemon.ts]
+    depends_on:
+      staging-ozone: {condition: service_healthy}
+      staging-pds: {condition: service_healthy}
+    environment:
+      <<: *staging-ozone-env
+      OZONE_APPVIEW_URL: http://staging-api:3000
+      OZONE_DB_MIGRATE: "0"
+      OZONE_DAEMON_METRICS_PORT: "3900"
+    healthcheck:
+      <<: *node-health
+      test: [CMD, node, -e, "fetch('http://127.0.0.1:3900/readyz').then(r=>{if(!r.ok)process.exitCode=1})"]
   labels:
     mem_limit: 512m
     <<: *appview-ingest

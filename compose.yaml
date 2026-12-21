@@ -241,7 +241,7 @@ services:
     image: ghcr.io/bluesky-social/atproto@sha256:5a8a12a58fecf2286b89622ad657fffe66caee89ed5af1b4d9b47eb16aab82c9
     depends_on:
       api: {condition: service_healthy}
-    environment:
+    environment: &ozone-env
       NODE_EXTRA_CA_CERTS: /ca.pem
       OZONE_DEV_MODE: ${OZONE_DEV_MODE:-false}
       OZONE_PORT: "3000"
@@ -252,11 +252,29 @@ services:
       OZONE_SIGNING_KEY_HEX: ${OZONE_SIGNING_KEY_HEX}
       OZONE_DID_PLC_URL: https://plc.${SUNABA_DOMAIN}
       OZONE_APPVIEW_URL: https://api.${SUNABA_DOMAIN}
+      OZONE_APPVIEW_PUSH_EVENTS: "true"
       OZONE_APPVIEW_DID: did:web:api.${SUNABA_DOMAIN}
       OZONE_DB_POSTGRES_URL: postgres://postgres:${POSTGRES_PASSWORD}@postgres/ozone
       OZONE_DB_MIGRATE: "1"
     volumes: [./certs/ca.pem:/ca.pem:ro]
     healthcheck: *node-health
+  ozone-daemon:
+    <<: *network
+    profiles: [moderation]
+    image: ghcr.io/bluesky-social/atproto@sha256:5a8a12a58fecf2286b89622ad657fffe66caee89ed5af1b4d9b47eb16aab82c9
+    command: [node, --enable-source-maps, --import=./tracer.ts, daemon.ts]
+    depends_on:
+      ozone: {condition: service_healthy}
+      pds: {condition: service_healthy}
+    environment:
+      <<: *ozone-env
+      OZONE_APPVIEW_URL: http://api:3000
+      OZONE_DB_MIGRATE: "0"
+      OZONE_DAEMON_METRICS_PORT: "3900"
+    volumes: [./certs/ca.pem:/ca.pem:ro]
+    healthcheck:
+      <<: *node-health
+      test: [CMD, node, -e, "fetch('http://127.0.0.1:3900/readyz').then(r=>{if(!r.ok)process.exitCode=1})"]
   labels:
     <<: *appview-ingest
     profiles: [moderation]

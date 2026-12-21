@@ -48,6 +48,8 @@ test -z "$(docker volume ls -q --filter "label=com.docker.compose.project=$COMPO
    scripts/compose --profile moderation up -d --wait
    ```
 
+   `moderation` プロファイルは Ozone の API に加えて `ozone-daemon` を起動します。daemon はテイクダウンを AppView の `com.atproto.admin.updateSubjectStatus` へ押し出します（`OZONE_APPVIEW_PUSH_EVENTS`）。
+
 4. ローカル Ozone DID が確定した後に Ozone UI と social-app のイメージをビルドします。Ozone と social-app は同じ設定でビルドをやり直せます。`scripts/build-images social-app` は fork の固定コミットを取得し、`env/local.env` に保存された Ozone DID を含む公開ビルド引数で `sunaba-social-app:local` を作ります。Web listener は 8100 番です。social-app の Web バンドル生成には約 8 GB のメモリを使います。
 
    ```bash
