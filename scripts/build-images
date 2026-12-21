@@ -8,7 +8,7 @@ cache=${SUNABA_BUILD_CACHE:-$HOME/.cache/sunaba-build}
 app_rev=c359beb45a1565b88ccae524c5ba6215e45d2bff
 relay_rev=1d18feb3822471dc3d2185a29e79d88bc8d4ae92
 plc_rev=9137bfec3c34d5003e35d26cabb7bb172610f2d8
-social_rev=ecc165756acdf73cc54cbd5482b8f54c6e29a8b9
+social_rev=390780a04afdabed3f913ab12afd9f4924ae676c
 ozone_rev=c8d2d9e767135afb7b1a5a97f7b012d2892aa5d1
 target=${1:-core}
 if [[ $target == production-* ]]; then

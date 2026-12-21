@@ -26,7 +26,7 @@ groups() {
     ui)
       printf '%s\n' \
         "OZONE_UI $prefix/ozone-ui:c8d2d9e767135afb7b1a5a97f7b012d2892aa5d1" \
-        "SOCIAL_APP $prefix/social-app:ecc165756acdf73cc54cbd5482b8f54c6e29a8b9"
+        "SOCIAL_APP $prefix/social-app:390780a04afdabed3f913ab12afd9f4924ae676c"
       ;;
     *) return 2 ;;
   esac
