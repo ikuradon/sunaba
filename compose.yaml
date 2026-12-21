@@ -275,7 +275,7 @@ services:
   ozone-ui:
     <<: *network
     profiles: [ozone-ui]
-    image: sunaba-ozone:ad5f763c8b44565603468757659f10715032cb46
+    image: sunaba-ozone:c8d2d9e767135afb7b1a5a97f7b012d2892aa5d1
     pull_policy: never
     environment:
       OZONE_PUBLIC_URL: https://mod.${SUNABA_DOMAIN}
