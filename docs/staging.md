@@ -113,6 +113,8 @@ TXT 不一致で更新できない場合は、staging の 2 ルーターに関�
    scripts/verify-staging-api
    ```
 
+   `moderation` プロファイルは Ozone の API に加えて `staging-ozone-daemon` を起動します。daemon は Ozone の署名鍵（`#atproto_labeler`）で AppView の `com.atproto.admin.updateSubjectStatus` を呼び、テイクダウンを AppView へ押し出します（`OZONE_APPVIEW_PUSH_EVENTS`）。押し出しは PDS には届けません（Ozone に PDS を設定していないため）。
+
    TLS 発行待ちの場合は、ホストとコンテナ内の両方で公開 CA とホスト名の検証が成功するまで再確認します。Ozone セットアップは moderator の DID 文書とラベラー record を staging に登録し、公開 DID を env に保存します。検証は relay/PDS の active、Tap、PLC 文書とハンドルの HTTPS 解決、AppView の投稿・フォロー・返信・いいね・通知、Ozone の付与・取り消し・別発行者の除外を確認します。試験アカウントと投稿は staging DB に残り、証拠 JSON は `artifacts/` に保存します。
 
 3. 上で表示された**公開の** staging Ozone DID を ビルド用ホストに持っていき、同じ revision から UI を再ビルドしてから転送します。両ビルドは `scripts/audit-staging-ui.mjs` を実行し、配布する social-app の静的アセットとテンプレート、Ozone UI の Next.js バンドルで staging URL と DID の存在、本番／公式の接続先がないことを検査します。固定版に含まれるパッケージ名、翻訳の代替テキスト、Lexicon の説明文は文字列の文脈を限定して除外します。監査失敗時はイメージを転送しません。コアや UI を更新する際も、イメージと対応する env ファイルをセットで配布します。

@@ -9,10 +9,10 @@ x-appview: &appview
     - ./certs/ca.pem:/ca.pem:ro
 x-appview-api: &appview-api
   <<: *appview
-  image: sunaba-appview:fec4a5d4f60410f4b753ae7cd4692db1239c1056-api
+  image: sunaba-appview:c359beb45a1565b88ccae524c5ba6215e45d2bff-api
 x-appview-ingest: &appview-ingest
   <<: *appview
-  image: sunaba-appview-ingest:fec4a5d4f60410f4b753ae7cd4692db1239c1056-worker
+  image: sunaba-appview-ingest:c359beb45a1565b88ccae524c5ba6215e45d2bff-worker
 x-bsky-env: &bsky-env
   NODE_EXTRA_CA_CERTS: /ca.pem
   DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD:?run scripts/init-local}@postgres/appview
@@ -26,7 +26,6 @@ x-bsky-env: &bsky-env
   BSKY_BSYNC_HTTP_VERSION: "1.1"
   BSKY_BSYNC_API_KEY: ${BSYNC_API_KEY:?}
   BSKY_SERVICE_SIGNING_KEY: ${BSKY_SERVICE_SIGNING_KEY:?}
-  BSKY_ADMIN_PASSWORD: ${BSKY_ADMIN_PASSWORD:?}
   BSKY_DISABLE_SSRF_PROTECTION: ${BSKY_DISABLE_SSRF_PROTECTION:-false}
   BSKY_LABELS_FROM_ISSUER_DIDS: ${OZONE_DID:-}
   MOD_SERVICE_DID: ${OZONE_DID:-did:web:mod.${SUNABA_DOMAIN}}
@@ -103,7 +102,7 @@ services:
       test: [CMD, node, -e, "fetch('http://127.0.0.1:3000/_health').then(r=>{if(!r.ok)process.exitCode=1})"]
   pds:
     <<: *network
-    image: ghcr.io/bluesky-social/pds@sha256:56a265473c54e76aa69902f73a6ec6eb44d90b49a40526a725bcf69ec3e22f93
+    image: ghcr.io/bluesky-social/pds@sha256:3d8625e1294ccd4642fdc9a1e23eb6f502847e582f9599262761beaac57dbdfa
     depends_on:
       coredns: {condition: service_healthy}
       plc: {condition: service_healthy}
@@ -134,7 +133,7 @@ services:
     healthcheck: *node-health
   relay:
     <<: *network
-    image: sunaba-relay:c6fa5eee6ba5edfd8f07f6e99ae9b27f39071a65
+    image: sunaba-relay:1d18feb3822471dc3d2185a29e79d88bc8d4ae92
     pull_policy: never
     depends_on:
       postgres: {condition: service_healthy}
@@ -155,7 +154,7 @@ services:
       retries: 20
   tap:
     <<: *network
-    image: sunaba-tap:c6fa5eee6ba5edfd8f07f6e99ae9b27f39071a65
+    image: sunaba-tap:1d18feb3822471dc3d2185a29e79d88bc8d4ae92
     depends_on:
       relay: {condition: service_healthy}
       traefik: {condition: service_healthy}
@@ -178,7 +177,7 @@ services:
       retries: 20
   bsync:
     <<: *network
-    image: ghcr.io/bluesky-social/atproto@sha256:c49abbf03b4ba405f57f929656220b8c2cbc6e9224739ee32eb3983688b1fb86
+    image: ghcr.io/bluesky-social/atproto@sha256:298ee2739e263517c0a63f15a53d81ee044a6df4feffe07590e2ab7bc1f1b496
     depends_on:
       postgres: {condition: service_healthy}
     environment:
@@ -239,10 +238,10 @@ services:
   ozone:
     <<: *network
     profiles: [moderation]
-    image: ghcr.io/bluesky-social/atproto@sha256:7f999d41d1440e59c63aad8e2a4265504c284eb12f00420855f2c51dcfd9c9b4
+    image: ghcr.io/bluesky-social/atproto@sha256:5a8a12a58fecf2286b89622ad657fffe66caee89ed5af1b4d9b47eb16aab82c9
     depends_on:
       api: {condition: service_healthy}
-    environment:
+    environment: &ozone-env
       NODE_EXTRA_CA_CERTS: /ca.pem
       OZONE_DEV_MODE: ${OZONE_DEV_MODE:-false}
       OZONE_PORT: "3000"
@@ -253,11 +252,29 @@ services:
       OZONE_SIGNING_KEY_HEX: ${OZONE_SIGNING_KEY_HEX}
       OZONE_DID_PLC_URL: https://plc.${SUNABA_DOMAIN}
       OZONE_APPVIEW_URL: https://api.${SUNABA_DOMAIN}
+      OZONE_APPVIEW_PUSH_EVENTS: "true"
       OZONE_APPVIEW_DID: did:web:api.${SUNABA_DOMAIN}
       OZONE_DB_POSTGRES_URL: postgres://postgres:${POSTGRES_PASSWORD}@postgres/ozone
       OZONE_DB_MIGRATE: "1"
     volumes: [./certs/ca.pem:/ca.pem:ro]
     healthcheck: *node-health
+  ozone-daemon:
+    <<: *network
+    profiles: [moderation]
+    image: ghcr.io/bluesky-social/atproto@sha256:5a8a12a58fecf2286b89622ad657fffe66caee89ed5af1b4d9b47eb16aab82c9
+    command: [node, --enable-source-maps, --import=./tracer.ts, daemon.ts]
+    depends_on:
+      ozone: {condition: service_healthy}
+      pds: {condition: service_healthy}
+    environment:
+      <<: *ozone-env
+      OZONE_APPVIEW_URL: http://api:3000
+      OZONE_DB_MIGRATE: "0"
+      OZONE_DAEMON_METRICS_PORT: "3900"
+    volumes: [./certs/ca.pem:/ca.pem:ro]
+    healthcheck:
+      <<: *node-health
+      test: [CMD, node, -e, "fetch('http://127.0.0.1:3900/readyz').then(r=>{if(!r.ok)process.exitCode=1})"]
   labels:
     <<: *appview-ingest
     profiles: [moderation]
@@ -276,7 +293,7 @@ services:
   ozone-ui:
     <<: *network
     profiles: [ozone-ui]
-    image: sunaba-ozone:ad5f763c8b44565603468757659f10715032cb46
+    image: sunaba-ozone:c8d2d9e767135afb7b1a5a97f7b012d2892aa5d1
     pull_policy: never
     environment:
       OZONE_PUBLIC_URL: https://mod.${SUNABA_DOMAIN}
